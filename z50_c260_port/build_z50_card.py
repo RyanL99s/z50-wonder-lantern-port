@@ -1,0 +1,1338 @@
+# SPDX-License-Identifier: MIT
+"""Build Nikon Z50 C 2.60 resident loader (EG163026.BIN) and SD-card patch (Z50/WL.PATCH).
+
+Reuses Wonder Lantern Z30's own WLCP Format 2 packer, Thumb-2 assembler, 3-base
+relocator, and resident loader v2.5 -- strictly targeting verified Z50 C 2.60
+addresses with zero guessing.
+
+Included verified features in Z50/WL.PATCH:
+  1. bitrate-slowmo-uncap  (all 8 HIGH-quality movie bitrate rows @ 0x106459CC)
+  2. wifi-5ghz             (22 valid slots -> US/-1; preserves 11 Z50 reserved slots!)
+  3. video-rot             (mux_configure 0x102C4EDA + matrix_copy 0x102C42FA)
+  4. mtp-fast              (prop_list_object 0x1053C0DC)
+  5. grid3x3               (3x3 framing grid overlay @ ENTRY 0x1045B68E)
+  6. red-night             (LCD RGB gamma hook @ 0x102684F8; A:\\Z50\\REDNIGHT.ON)
+  7. soft-focus            (highlight glow on jpeg_encode @ 0x100A9EBA; A:\\Z50\\SOFT.ON)
+  8. photo-lut             (17^3 WL3L 3D LUT on jpeg_encode @ 0x100A9EBA; A:\\Z50\\LUT.BIN)
+  9. film-grain            (midtone xorshift32 Y grain @ 0x100A9EBA; A:\\Z50\\GRAIN.ON)
+ 10. date-stamp            (retro orange 'YY MM DD @ info+0x2538; A:\\Z50\\STAMP.ON)
+ 11. iso-double-click      (double-tap ISO -> Auto ISO 0x509 @ 0x102EFF4E; A:\\Z50\\ISODBL.ON)
+
+Output: output/z50_card/{EG163026.BIN, EG163026.json, Z50/WL.PATCH, README_SD_CARD.md}
+"""
+from __future__ import annotations
+
+import binascii
+import hashlib
+import json
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WL_SRC = ROOT / 'wonder-lantern-z30-main' / 'src'
+if str(WL_SRC) not in sys.path:
+    sys.path.insert(0, str(WL_SRC))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from z30_extensions import card as wl_card  # noqa: E402
+from z30_extensions.assembly import assemble, constant as c, invoke as n, jump  # noqa: E402
+from z30_extensions.features.card import loader as wl_loader  # noqa: E402
+from z30_extensions.features.video import bitrate as z30_bitrate, rotation as z30_rot  # noqa: E402
+from z30_extensions.features.connect import mtp_fast as z30_mtp  # noqa: E402
+
+import z50_260  # noqa: E402
+
+Z50_BIN = ROOT / 'firmware' / 'Z_50_0260.bin'
+Z50_EG_PATH = ROOT / 'firmware' / 'z50_unpacked' / 'eg1630_026000.bi'
+OUT_DIR = ROOT / 'output' / 'z50_card'
+
+BASE = z50_260.BASE
+SCATTER = z50_260.SCATTER
+CODE_LO, CODE_HI = z50_260.CODE_RANGE
+ALIAS = z50_260.ALIAS
+RAM_LO, RAM_HI = z50_260.RAM_RANGE
+
+# Strictly zero, unreferenced word at the very end of Z50 scatter[0] (0xC1800000..0xC1901A00).
+# Verified zero word-aligned references in eg1630_026000.bi; initial value in stock image is 0.
+Z50_LOADER_CELL = 0xC19019F0
+
+# Verified Z50 resident loader v2.5 addresses (from z50_260.py, all verified 1-of-1)
+Z50_IMU_SITE = 0x101B0190
+Z50_IMU_STOCK = bytes.fromhex('fff781fc0128c7d1')
+Z50_UI_PHASE = 0xC1822A0C
+Z50_DRAW_TARGET = 0xC180A6B4
+Z50_VIEW_KIND = 0xC182C574
+Z50_VG_RECT = 0x1045CEB0
+Z50_VG_IMAGE = 0x1045D710
+Z50_WRAP_ENTRY = 0x1045B68E
+Z50_WRAP_ENTRY_STOCK = bytes.fromhex('00b597b0016800914168')
+Z50_WRAP_SITE = 0x1045B720
+Z50_WRAP_SITE_STOCK = bytes.fromhex('01f0f6ff17b000bd')
+
+Z50_BITRATE_TABLE = 0x106459CC
+Z50_WIFI_TABLE = 0x112B6D0C
+Z50_WIFI_LITERAL = 0x101DB308
+Z50_MEMCPY_ARM = 0x1017306C
+
+
+class Z50StockImage:
+    """Minimal StockImage adapter matching Wonder Lantern's Plan interface for Z50 C 2.60."""
+
+    def __init__(self, data: bytes):
+        self.data = bytes(data)
+        if len(self.data) != z50_260.STOCK_SIZE or hashlib.sha256(self.data).hexdigest() != z50_260.STOCK_SHA256:
+            raise ValueError('Not unmodified Nikon Z50 C 2.60 eg1630_026000.bi')
+        if binascii.crc_hqx(self.data, 0) != 0:
+            raise ValueError('Z50 EG CRC-16 check failed')
+        if self.words(BASE + 0x14000, 4) != SCATTER:
+            raise ValueError('Unexpected Z50 scatter table')
+
+    def rom(self, address: int, size: int = 1) -> int:
+        src, dst, ln, _ = SCATTER
+        if dst <= address < dst + ln:
+            if address + size > dst + ln:
+                raise ValueError(f'Read crosses scatter[0]: {address:#x}+{size}')
+            return src + address - dst
+        if BASE <= address and address + size <= BASE + len(self.data) - 2:
+            return address
+        raise ValueError(f'Address outside Z50 EG: {address:#x}')
+
+    def read(self, address: int, size: int) -> bytes:
+        off = self.rom(address, size) - BASE
+        return self.data[off:off + size]
+
+    def words(self, address: int, count: int) -> tuple[int, ...]:
+        return struct.unpack('<' + 'I' * count, self.read(address, count * 4))
+
+
+class SimplePlan:
+    """Minimal Plan supporting alloc(), put(), edit(), finish() for resident & card builds."""
+
+    def __init__(self, image: Z50StockImage, profile, tail_base: int, card: bool = False):
+        self.image = image
+        self.source = image.data
+        self.profile = profile
+        self.tail_base = tail_base
+        self.tail = bytearray()
+        self.edits: list[tuple[int, bytes, bytes, str]] = []  # (addr, expected, replacement, name)
+        self.card = card
+        self.features: dict = {}
+
+    @property
+    def address(self) -> int:
+        return self.tail_base + len(self.tail)
+
+    def align(self, n: int = 4) -> None:
+        pad = (-len(self.tail)) % n
+        if pad:
+            self.tail.extend(bytes(pad))
+
+    def alloc(self, data: bytes, align: int = 4) -> int:
+        self.align(align)
+        addr = self.address
+        self.tail.extend(data)
+        self.align(4)
+        return addr
+
+    def put(self, addr: int, data: bytes) -> None:
+        off = addr - self.tail_base
+        if off < 0 or off + len(data) > len(self.tail):
+            raise ValueError(f'put out of bounds: {addr:#x} len={len(data)}')
+        self.tail[off:off + len(data)] = data
+
+    def edit(self, addr: int, replacement: bytes, name: str, expected: bytes | None = None) -> None:
+        if expected is None:
+            expected = self.image.read(addr, len(replacement))
+        actual = self.image.read(addr, len(expected))
+        if actual != expected:
+            raise ValueError(f'{name} @ {addr:#x}: expected {expected.hex()} got {actual.hex()}')
+        if len(replacement) != len(expected):
+            raise ValueError(f'{name} @ {addr:#x}: length mismatch {len(replacement)} != {len(expected)}')
+        self.edits.append((addr, expected, replacement, name))
+
+    def finish_eg(self) -> bytes:
+        # Append tail right before the 2-byte CRC-16 trailer.
+        body = bytearray(self.source[:-2])
+        for addr, expected, replacement, name in self.edits:
+            off = addr - BASE
+            if body[off:off + len(expected)] != expected:
+                raise ValueError(f'EG edit overlap/mismatch for {name} @ {addr:#x}')
+            body[off:off + len(replacement)] = replacement
+        # Pad to 4-byte alignment so tail_base matches
+        pad_len = (self.tail_base - BASE) - len(body)
+        if pad_len < 0:
+            raise ValueError('tail_base overlaps stock EG body')
+        body.extend(bytes(pad_len))
+        body.extend(self.tail)
+        crc = binascii.crc_hqx(body, 0)
+        body.extend(struct.pack('>H', crc))
+        return bytes(body)
+
+
+def _patch_loader_paths_z50():
+    """Temporarily point loader.py paths from Z30 to Z50 (restored via context manager)."""
+    saved = (wl_loader.PATH, wl_loader.PATH_SFN, wl_loader.PATH_PAT, wl_loader.SKIP_PATH, wl_loader.LOG_PATH)
+    wl_loader.PATH = b'A:\\Z50\\WL.PATCH\0'
+    wl_loader.PATH_SFN = b'A:\\Z50\\WL~1.PAT\0'
+    wl_loader.PATH_PAT = b'A:\\Z50\\WL.PAT\0'
+    wl_loader.SKIP_PATH = b'A:\\Z50\\WL.SKIP\0'
+    wl_loader.LOG_PATH = b'A:\\Z50\\WL.LOG\0'
+    return saved
+
+
+def _restore_loader_paths(saved):
+    wl_loader.PATH, wl_loader.PATH_SFN, wl_loader.PATH_PAT, wl_loader.SKIP_PATH, wl_loader.LOG_PATH = saved
+
+
+def _z50_complete_loader_profile():
+    """Create a CameraProfile with verified loader_cell so wl_loader.addresses() succeeds."""
+    base_p = z50_260.z50_c260()
+    data = dict(base_p.data)
+    data['loader_cell'] = Z50_LOADER_CELL
+    # Create a new frozen dataclass instance with updated data
+    from dataclasses import replace
+    return replace(base_p, data=data)
+
+
+def build_resident_eg(image: Z50StockImage, profile) -> tuple[bytes, dict]:
+    """Build minimal resident EG163026.BIN (stock + loader v2.5 only, ~30.0 MiB)."""
+    # Place tail right after stock EG body, 16-byte aligned.
+    tail_base = BASE + ((len(image.data) - 2 + 15) & ~15)
+    plan = SimplePlan(image, profile, tail_base=tail_base, card=False)
+
+    banner = (
+        f'Wonder Lantern Z50 - resident card loader v{wl_loader.VERSION} (SIMULATION BUILD)\n'.encode('ascii')
+        + b'Ported for Nikon Z50 C 2.60 from WonderLantern/wonder-lantern-z30\n'
+        + b'MIT License\0'
+    )
+    plan.alloc(banner)
+
+    # Pre-compute resident_id deterministically (CRC32 of stock + loader version + cell).
+    resident_id = zlib.crc32(
+        b'WL-Z50-C260-v' + wl_loader.VERSION.encode('ascii') + struct.pack('<I', Z50_LOADER_CELL)
+    ) & 0xFFFFFFFF
+
+    saved = _patch_loader_paths_z50()
+    try:
+        funcs = wl_loader.add(plan, resident_id)
+    finally:
+        _restore_loader_paths(saved)
+
+    eg_out = plan.finish_eg()
+    assert binascii.crc_hqx(eg_out, 0) == 0, 'EG163026.BIN CRC-16 invalid!'
+
+    # Reverse-edit restore check (must reproduce stock EG byte-for-byte!)
+    check_buf = bytearray(eg_out[:len(image.data) - 2])
+    for addr, expected, replacement, name in plan.edits:
+        off = addr - BASE
+        assert check_buf[off:off + len(replacement)] == replacement, f'Resident edit mismatch: {name}'
+        check_buf[off:off + len(expected)] = expected
+    assert bytes(check_buf) == image.data[:-2], 'Resident reverse restore check FAILED!'
+
+    report = {
+        'model': 'Nikon Z50',
+        'firmware': 'C 2.60',
+        'file': 'EG163026.BIN',
+        'stock_sha256': z50_260.STOCK_SHA256,
+        'stock_size': len(image.data),
+        'output_sha256': hashlib.sha256(eg_out).hexdigest(),
+        'output_size': len(eg_out),
+        'resident_id': hex(resident_id),
+        'loader_version': wl_loader.VERSION,
+        'loader_cell': hex(Z50_LOADER_CELL),
+        'imu_site': hex(Z50_IMU_SITE),
+        'paths': dict(patch='A:\\Z50\\WL.PATCH', skip='A:\\Z50\\WL.SKIP', log='A:\\Z50\\WL.LOG'),
+        'functions': plan.features['card_loader']['functions'],
+        'info': plan.features['card_loader']['info'],
+        'edits': [
+            dict(address=hex(a), expected=e.hex(), replacement=r.hex(), name=nm)
+            for a, e, r, nm in plan.edits
+        ],
+        'capabilities': dict(
+            format=wl_loader.FORMAT,
+            sections=list(wl_loader.SECTIONS),
+            code_range=[hex(CODE_LO), hex(CODE_HI)],
+            ram_range=[hex(RAM_LO), hex(RAM_HI)],
+            init_abi=wl_loader.INIT_ABI,
+            cjk_fonts_extended=False,
+        ),
+        'reverse_restore_verified': True,
+        'hardware_verified': False,
+    }
+    return eg_out, report
+
+
+def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tuple[SimplePlan, dict]:
+    """Assemble all verified Z50 C 2.60 Tier 1 features at TAIL_BASE."""
+    plan = SimplePlan(image, profile, tail_base=tail_base, card=True)
+    info = {}
+
+    # 1. bitrate-slowmo-uncap (HIGH rows @ 0x106459CC, 512/512B identical to Z30!)
+    changed_br = {}
+    for mode, pair in z30_bitrate.BITRATES_MBPS.items():
+        off = z30_bitrate.RECORDS[mode] * z30_bitrate.RECORD + z30_bitrate.RATES
+        exp = z30_bitrate.rates(z30_bitrate.STOCK_MBPS[mode])
+        rep = z30_bitrate.rates(pair)
+        plan.edit(Z50_BITRATE_TABLE + off, rep, f'bitrate:{mode}', exp)
+        changed_br[mode] = dict(max_mbps=pair[0], avg_mbps=pair[1])
+    info['bitrate_slowmo_uncap'] = dict(table=hex(Z50_BITRATE_TABLE), rows=changed_br, slowmo_limit_ported=False)
+
+    # 2. wifi-5ghz (RAM copy preserving Z50's 11 unique reserved slots!)
+    raw_wifi = bytearray(image.read(Z50_WIFI_TABLE, 34 * 12))
+    valid_slots = tuple(range(1, 11)) + tuple(range(14, 26))
+    req = struct.pack('<4si', b'US\0\0', -1)
+    for slot in valid_slots:
+        off = slot * 12
+        assert raw_wifi[off:off + 8] == struct.pack('<4sI', b'AA\0\0', slot), f'Unexpected Wi-Fi slot {slot}'
+        raw_wifi[off:off + 8] = req
+    wifi_copy = plan.alloc(bytes(raw_wifi))
+    plan.edit(Z50_WIFI_LITERAL, struct.pack('<I', wifi_copy), 'wifi-5ghz:table_ref',
+              struct.pack('<I', Z50_WIFI_TABLE))
+    info['wifi_5ghz'] = dict(
+        stock_table=hex(Z50_WIFI_TABLE), literal=hex(Z50_WIFI_LITERAL),
+        ram_copy=hex(wifi_copy), valid_slots=len(valid_slots), reserved_slots_preserved=11,
+    )
+
+    # 3. video-rot (mux_configure 0x102C4EDA + matrix_copy 0x102C42FA)
+    stock_mat_addr = 0x102C3904
+    orient_addr = 0x101AF4CE
+    cfg_addr = 0x102C4EDA
+    cfg_prefix = bytes.fromhex('2de9f041f8b1f1b10a68')
+    cfg_err = 0x102C4F20
+    copy_addr = 0x102C42FA
+    copy_prefix = bytes.fromhex('aff6f8110ba8aef658ee')
+    assert image.read(stock_mat_addr, 36) == z30_rot.EXPECTED_MATRIX, 'Z50 stock video matrix mismatch'
+    matrices = plan.alloc(b''.join(z30_rot.POSE_MATRICES))
+    cfg_code = assemble(f'''
+        push {{r3-r7,lr}}; mov r4,r0; bl body; mov r6,r0;
+        cmp r6,#0; bne done;
+        {n(orient_addr)}
+        cmp r0,#3; bls known; movs r0,#0;
+        known: movs r1,#36; mul r0,r0,r1;
+        {c('r1', matrices)} add r1,r0;
+        addw r0,r4,#{z30_rot.VIDEO_MATRIX_OFFSET}; movs r2,#36;
+        {n(Z50_MEMCPY_ARM, thumb=False)}
+        done: mov r0,r6; pop {{r3-r7,pc}};
+        body: push {{r4-r8,lr}};
+        cbz r0,invalid; cbz r1,invalid; ldr r2,[r1];
+        {c('r12', (cfg_addr + len(cfg_prefix)) | 1)} bx r12;
+        invalid: {c('r12', cfg_err | 1)} bx r12;
+    ''', plan.address, 192)
+    cfg_stub = plan.alloc(cfg_code)
+    copy_code = assemble(f'''
+        cbz r4,stock; addw r1,r4,#{z30_rot.VIDEO_MATRIX_OFFSET}; b copy;
+        stock: {c('r1', stock_mat_addr)}
+        copy: add r0,sp,#0x2c;
+        {n(Z50_MEMCPY_ARM, thumb=False)}
+        {c('r12', (copy_addr + len(copy_prefix)) | 1)} bx r12;
+    ''', plan.address, 64)
+    copy_stub = plan.alloc(copy_code)
+    plan.edit(cfg_addr, jump(cfg_addr, cfg_stub, len(cfg_prefix)), 'video-rot:mux_configure', cfg_prefix)
+    plan.edit(copy_addr, jump(copy_addr, copy_stub, len(copy_prefix)), 'video-rot:matrix_copy', copy_prefix)
+    info['video_rot'] = dict(
+        configure=hex(cfg_addr), configure_stub=hex(cfg_stub),
+        copy=hex(copy_addr), copy_stub=hex(copy_stub),
+        orientation=hex(orient_addr), matrices=hex(matrices),
+    )
+
+    # 4. mtp-fast (prop_list_object 0x1053C0DC)
+    mtp_builder = 0x1053C0DC
+    mtp_prefix = bytes.fromhex('2de9f05f92468346')
+    mtp_h2f = 0x1035139A
+    mtp_acq = 0x103537B0
+    mtp_rel = 0x10353490
+    mtp_count_only = 0xC2924858
+    displaced = ','.join(str(b) for b in mtp_prefix)
+    mtp_code = assemble(f'''
+        push {{r3-r7,lr}}; mov r4,r0; mov r5,r1; mov r6,r2; movs r7,#0;
+        lsrs r0,r4,#27; cmp r0,#{z30_mtp.FOLDER_KIND}; beq run; cmp r0,#{z30_mtp.VIRTUAL_KIND}; beq run;
+        {c('r0', mtp_count_only)} ldr r0,[r0]; cmp r0,#0; bne run;
+        mov r0,r4; {n(mtp_h2f)} {n(mtp_acq)} mov r7,r0;
+        run: mov r0,r4; mov r1,r5; mov r2,r6; bl body; mov r4,r0;
+        cmp r7,#0; beq done; mov r0,r7; {n(mtp_rel)}
+        done: mov r0,r4; pop {{r3-r7,pc}};
+        body: .byte {displaced}; {c('r12', (mtp_builder + len(mtp_prefix)) | 1)} bx r12;
+    ''', plan.address, 128)
+    mtp_stub = plan.alloc(mtp_code)
+    plan.edit(mtp_builder, jump(mtp_builder, mtp_stub, len(mtp_prefix)), 'mtp-fast:prop_list_object', mtp_prefix)
+    info['mtp_fast'] = dict(builder=hex(mtp_builder), stub=hex(mtp_stub), count_only=hex(mtp_count_only))
+
+    # 5. grid3x3 (9-grid framing guide @ live-patch-safe ENTRY 0x1045B68E)
+    # Four 1px translucent white lines (x=240, 480; y=160, 320) via Z50 vg_rect (0x1045CEB0).
+    # Only draws when UI phase in (1,2), view_kind==0 (photo LV), draw_target==2 (OSD).
+    # Each rect descriptor: <IIIIIII = (x, y_up, w, h, rgba, 0, 0).
+    GRID_RGBA = 0x80FFFFFF
+    rects_blob = (
+        struct.pack('<7I', 240, 0, 1, 480, GRID_RGBA, 0, 0)
+        + struct.pack('<7I', 480, 0, 1, 480, GRID_RGBA, 0, 0)
+        + struct.pack('<7I', 0, 160, 720, 1, GRID_RGBA, 0, 0)
+        + struct.pack('<7I', 0, 320, 720, 1, GRID_RGBA, 0, 0)
+    )
+    rects_addr = plan.alloc(rects_blob)
+    prologue = image.read(Z50_WRAP_ENTRY, Z50_WRAP_SITE - Z50_WRAP_ENTRY)  # 146B, identical to Z30!
+    grid_entry = plan.address
+    grid_body_space = plan.alloc(bytes(len(prologue) + 12))
+    # Reserve task-priority state & tick target early (populated in feature #13/#14 below)
+    # state words: +0 net_mode (0/1/2), +4 net_last_win, +8 af_mode (0/1), +12 af_applied (0/1)
+    pri_state_addr = plan.alloc(struct.pack('<4I', 0, 0xFFFFFFFF, 0, 0))
+    pri_tick_slot = plan.alloc(bytes(256))
+    grid_draw_code = assemble(f'''
+        {n(Z50_VG_IMAGE)}
+        push {{r4,r5}};
+        {c('r0', Z50_UI_PHASE)} ldrb r0,[r0]; cmp r0,#1; beq ok_phase; cmp r0,#2; bne done;
+        ok_phase:
+        {c('r12', pri_tick_slot | 1)} blx r12;
+        {c('r0', Z50_VIEW_KIND)} ldrb r0,[r0]; cmp r0,#0; bne done;
+        {c('r0', Z50_DRAW_TARGET)} ldr r0,[r0]; cmp r0,#2; bne done;
+        {c('r4', rects_addr)} movs r5,#4;
+        draw_loop: mov r0,r4; {n(Z50_VG_RECT)} adds r4,#28; subs r5,#1; bne draw_loop;
+        done: pop {{r4,r5}};
+        add sp,#0x5c; pop {{pc}};
+    ''', plan.address, 128)
+    grid_draw = plan.alloc(grid_draw_code)
+    after = grid_entry + len(prologue)
+    jlen = 8 if after % 4 == 0 else 10
+    plan.put(grid_entry, prologue + jump(after, grid_draw, jlen) + bytes(12 - jlen))
+    plan.edit(Z50_WRAP_ENTRY, jump(Z50_WRAP_ENTRY, grid_entry, len(Z50_WRAP_ENTRY_STOCK)),
+              'grid3x3:overlay_wrapper', Z50_WRAP_ENTRY_STOCK)
+    info['grid3x3'] = dict(
+        entry=hex(Z50_WRAP_ENTRY), site=hex(Z50_WRAP_SITE),
+        trampoline=hex(grid_entry), draw_stub=hex(grid_draw),
+        rects=hex(rects_addr), count=4, rgba=hex(GRID_RGBA),
+    )
+
+    # 6. red-night (DISP_SET_RGB_GAMMA @ 0x102684F8, LCD_MGR @ 0xC1809E48)
+    Z50_DISP_GAMMA = 0x102684F8
+    Z50_DISP_GAMMA_STOCK = bytes.fromhex('2de9ff4f424a0d46')
+    Z50_LCD_MGR = 0xC1809E48
+    rn_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1=256, 2=140, 3=72
+    rn_scales_addr = plan.alloc(struct.pack('<4I', 0, 256, 140, 72))
+    # 0x102684FC is `ldr r2, [pc, #0x108]` (=0x20141000) -> replay non-PC-relatively!
+    rn_wrap_code = assemble(f'''
+        push {{r0-r7, lr}};
+        {c('r4', Z50_LCD_MGR)} ldr r4, [r4, #0x1c];
+        cmp r0, r4; bne rn_pass;
+        cmp r2, #0; beq rn_pass;
+        cmp r3, #0; beq rn_pass;
+        {c('r4', rn_mode_addr)} ldr r5, [r4];
+        cmp r5, #1; blo rn_pass;
+        cmp r5, #3; bhi rn_pass;
+        {c('r0', rn_scales_addr)} ldr r5, [r0, r5, lsl #2];
+        sub sp, #144;
+        ldr r6, [sp, #152];
+        add r1, sp, #8;
+        add r2, sp, #76;
+        movs r3, #0; movs r7, #0;
+        rn_loop:
+        ldrh r0, [r6, r3, lsl #1]; mul r0, r0, r5; lsrs r0, r0, #8; strh r0, [r1, r3, lsl #1];
+        strh r7, [r2, r3, lsl #1];
+        adds r3, #1; cmp r3, #33; blo rn_loop;
+        str r2, [sp, #0];
+        ldr r0, [sp, #144];
+        ldr r1, [sp, #148];
+        mov r3, r2;
+        add r2, sp, #8;
+        bl rn_stock;
+        add sp, #144;
+        str r0, [sp, #0];
+        pop {{r0-r7, pc}};
+        rn_pass:
+        pop {{r0-r7, lr}};
+        rn_stock:
+        push.w {{r0-r11, lr}};
+        movw r2, #0x1000; movt r2, #0x2014;
+        mov r5, r1;
+        {c('r12', (Z50_DISP_GAMMA + 8) | 1)} bx r12;
+    ''', plan.address, 256)
+    rn_stub = plan.alloc(rn_wrap_code)
+    plan.edit(Z50_DISP_GAMMA, jump(Z50_DISP_GAMMA, rn_stub, 8), 'red-night:disp_set_rgb_gamma', Z50_DISP_GAMMA_STOCK)
+    info['red_night'] = dict(
+        hook=hex(Z50_DISP_GAMMA), stub=hex(rn_stub), lcd_mgr=hex(Z50_LCD_MGR),
+        mode_word=hex(rn_mode_addr), scales=hex(rn_scales_addr), config='A:\\Z50\\REDNIGHT.ON',
+    )
+
+    # 7 & 8. soft-focus + photo-lut (17^3 WL3L 3D LUT) chained on jpeg_encode @ 0x100A9EBA
+    Z50_JPEG = 0x100A9EBA
+    Z50_JPEG_STOCK = bytes.fromhex('2de9f041012605460021')
+    Z50_JPEG_CALLERS = (0x100B95C8, 0x100B971A, 0x100B995C, 0x100B9ACC, 0x100B9C66)
+    Z50_CACHE_INV = 0x101DB04C
+    Z50_CACHE_CLN = 0x101DB010
+    Z50_MEMSET = 0x10173018
+    Z50_SET_PATH = 0x102E3642
+    Z50_OPEN = 0x102E3646
+    Z50_READ = 0x102E37B8
+    Z50_CLOSE = 0x102E36D2
+    Z50_POOL_ALLOC = 0x10172348
+    Z50_FS_OK = 0x04370080
+
+    soft_mode_addr = plan.alloc(struct.pack('<I', 0))   # 0=off, 1..3 glow strength
+    lut_ptr_addr = plan.alloc(struct.pack('<I', 0))     # pointer to 17^3*3 u8 RGB payload (0=off)
+    grain_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1..3 grain strength
+    stamp_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1='YY MM DD, 2='YY MM DD HH:MM
+    FONT_5X7 = bytes([
+        0x0E,0x11,0x13,0x15,0x19,0x11,0x0E,  # 0
+        0x04,0x0C,0x04,0x04,0x04,0x04,0x0E,  # 1
+        0x0E,0x11,0x01,0x06,0x08,0x10,0x1F,  # 2
+        0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E,  # 3
+        0x02,0x06,0x0A,0x12,0x1F,0x02,0x02,  # 4
+        0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E,  # 5
+        0x06,0x08,0x10,0x1E,0x11,0x11,0x0E,  # 6
+        0x1F,0x01,0x02,0x04,0x08,0x08,0x08,  # 7
+        0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E,  # 8
+        0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C,  # 9
+        0x04,0x04,0x08,0x00,0x00,0x00,0x00,  # ' (10)
+        0x00,0x00,0x00,0x00,0x00,0x00,0x00,  # space (11)
+        0x00,0x04,0x04,0x00,0x04,0x04,0x00,  # : (12)
+    ])
+    font_addr = plan.alloc(FONT_5X7)
+    Z50_INFO_FIELD = 0x3AC
+    Z50_DATE_OFFSET = 0x2538
+
+    import re as _re
+    jpeg_asm_src = _re.sub(r'//[^\n]*', '', f'''
+        push {{r0-r5, lr}};
+        mov r5, lr;
+        {''.join(c('r1', s + 5) + 'cmp r5, r1; beq jp_hit;' for s in Z50_JPEG_CALLERS)}
+        b jp_out;
+        jp_hit:
+        {c('r0', soft_mode_addr)} ldr r2, [r0];
+        {c('r0', lut_ptr_addr)} ldr r3, [r0];
+        {c('r0', grain_mode_addr)} ldr r1, [r0];
+        orrs r0, r2, r3; orrs r0, r0, r1;
+        {c('r1', stamp_mode_addr)} ldr r1, [r1]; orrs r0, r0, r1;
+        beq jp_out;
+        ldr r0, [sp];
+        cmp r0, #0; beq jp_out;
+        mov r1, r4;
+        bl jp_process;
+        jp_out:
+        pop {{r0-r5, lr}};
+        push.w {{r4-r8, lr}}; movs r6, #1; mov r5, r0; movs r1, #0;
+        {c('r12', (Z50_JPEG + 10) | 1)} bx r12;
+
+        jp_process:
+        push {{r4-r11, lr}};
+        sub sp, #96;
+        mov r4, r0;
+        str r1, [sp, #36];
+        ldrb r0, [r4, #0]; cmp r0, #1; beq jp_fmt_ok; cmp r0, #2; bne jp_done;
+        jp_fmt_ok:
+        str r0, [sp, #24];
+        ldrh r0, [r4, #0xa]; cmp r0, #0; beq jp_done; str r0, [sp, #16];
+        ldrh r1, [r4, #0xc]; cmp r1, #0; beq jp_done; str r1, [sp, #20];
+        ldrh r5, [r4, #2]; cmp r5, r0; blo jp_done; str r5, [sp, #8];
+        ldrh r5, [r4, #4]; cmp r5, r0; blo jp_done; str r5, [sp, #12];
+        ldr r5, [r4, #0x14]; cmp r5, #0; beq jp_done; str r5, [sp, #0];
+        ldr r5, [r4, #0x18]; cmp r5, #0; beq jp_done; str r5, [sp, #4];
+        str r2, [sp, #28];
+        str r3, [sp, #32];
+        {c('r0', grain_mode_addr)} ldr r0, [r0]; str r0, [sp, #40];
+        {c('r0', stamp_mode_addr)} ldr r0, [r0]; str r0, [sp, #44];
+
+        {c('r0', Z50_CACHE_INV | 1)} bl jp_cache_rows;
+
+        ldr r8, [sp, #28];
+        cmp r8, #0; beq jp_lut_pass;
+        movs r5, #0;
+        sf_y:
+        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_lut_pass;
+        ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
+        movs r7, #1;
+        ldr r9, [sp, #16]; subs r9, #1;
+        sf_x:
+        cmp r7, r9; bhs sf_next_y;
+        ldrb r0, [r6, r7];
+        cmp r0, #160; bls sf_next_x;
+        sub r1, r7, #1; ldrb r1, [r6, r1];
+        add r2, r7, #1; ldrb r2, [r6, r2];
+        add r1, r1, r2; lsrs r1, r1, #1;
+        cmp r1, #160; bls sf_next_x;
+        subs r1, #160; mul r1, r1, r8; lsrs r1, r1, #2;
+        adds r0, r0, r1; cmp r0, #255; it hi; movhi r0, #255;
+        strb r0, [r6, r7];
+        sf_next_x: adds r7, #1; b sf_x;
+        sf_next_y: adds r5, #1; b sf_y;
+
+        jp_lut_pass:
+        ldr r0, [sp, #32];
+        cmp r0, #0; beq jp_grain_pass;
+        movs r5, #0;
+        lut_y:
+        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_grain_pass;
+        ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
+        ldr r0, [sp, #24]; cmp r0, #2; it eq; lsreq r1, r5, #1; it ne; movne r1, r5;
+        ldr r0, [sp, #4]; ldr r2, [sp, #12]; mla r7, r1, r2, r0;
+        movs r8, #0;
+        lut_x:
+        ldr r0, [sp, #16]; cmp r8, r0; bhs lut_next_y;
+        bic r1, r8, #1;
+        ldrb r10, [r7, r1];
+        adds r1, #1;
+        ldrb r11, [r7, r1];
+        sub r10, r10, #128;
+        sub r11, r11, #128;
+        ldr r9, [sp, #24]; cmp r9, #2; bne lut_single;
+        tst r5, #1; bne lut_next_y;
+        tst r8, #1; bne lut_next_x;
+        // NV12 2x2 block: read original Cb/Cr once, grade all 4 pixels BEFORE updating shared Cb/Cr!
+        // Save orig cb/cr in r10/r11 on stack slots [sp+88], [sp+92].
+        str r10, [sp, #88]; str r11, [sp, #92];
+        // Accumulate Cb'/Cr' for the 4 pixels in [sp+76], [sp+80] (average >> 2).
+        movs r0, #0; str r0, [sp, #76]; str r0, [sp, #80];
+        movs r4, #0;
+        nv12_py:
+        add r0, r5, r4; ldr r1, [sp, #20]; cmp r0, r1; bhs nv12_store_c;
+        ldr r1, [sp, #0]; ldr r2, [sp, #8]; mla r6, r0, r2, r1;
+        movs r9, #0;
+        nv12_px:
+        push {{r4, r5, r9}};
+        add r4, r8, r9;
+        ldrb r0, [r6, r4];
+        ldr r10, [sp, #12 + 88]; ldr r11, [sp, #12 + 92];
+        ldr r3, [sp, #12 + 32];
+        bl lut_ycbcr_to_rgb_and_sample;
+        movs r3, #77; mul r9, r0, r3; movs r3, #150; mla r9, r1, r3, r9; movs r3, #29; mla r9, r2, r3, r9;
+        lsrs r9, r9, #8; cmp r9, #255; it hi; movhi r9, #255;
+        strb r9, [r6, r4];
+        bl rgb_to_cbcr;
+        ldr r3, [sp, #12 + 76]; adds r3, r3, r0; str r3, [sp, #12 + 76];
+        ldr r3, [sp, #12 + 80]; adds r3, r3, r1; str r3, [sp, #12 + 80];
+        pop {{r4, r5, r9}};
+        adds r9, #1; cmp r9, #2; blo nv12_px;
+        adds r4, #1; cmp r4, #2; blo nv12_py;
+        nv12_store_c:
+        ldr r10, [sp, #76]; lsrs r10, r10, #2;
+        ldr r11, [sp, #80]; lsrs r11, r11, #2;
+        strb r10, [r7, r8];
+        adds r3, r8, #1;
+        strb r11, [r7, r3];
+        adds r8, #2; b lut_x;
+
+        lut_single:
+        ldrb r0, [r6, r8];
+        ldr r3, [sp, #32];
+        bl lut_ycbcr_to_rgb_and_sample;
+        movs r3, #77; mul r9, r0, r3; movs r3, #150; mla r9, r1, r3, r9; movs r3, #29; mla r9, r2, r3, r9;
+        lsrs r9, r9, #8; cmp r9, #255; it hi; movhi r9, #255;
+        strb r9, [r6, r8];
+        tst r8, #1; bne lut_next_x;
+        bl rgb_to_cbcr;
+        strb r0, [r7, r8];
+        adds r3, r8, #1;
+        strb r1, [r7, r3];
+        lut_next_x: adds r8, #1; b lut_x;
+        lut_next_y:
+        ldr r0, [sp, #24]; cmp r0, #2; it eq; addeq r5, r5, #2; it ne; addne r5, r5, #1;
+        b lut_y;
+
+        jp_grain_pass:
+        ldr r8, [sp, #40];
+        cmp r8, #0; beq jp_stamp_pass;
+        movs r0, #6; mul r8, r8, r0;
+        {c('r9', 0x6D2B79F5)}
+        movs r5, #0;
+        gr_y:
+        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
+        ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
+        movs r7, #0;
+        gr_x:
+        ldr r0, [sp, #16]; cmp r7, r0; bhs gr_next_y;
+        eor r9, r9, r9, lsl #13;
+        eor r9, r9, r9, lsr #17;
+        eor r9, r9, r9, lsl #5;
+        ldrb r0, [r6, r7];
+        cmp r0, #0; beq gr_next_x; cmp r0, #255; beq gr_next_x;
+        subs r1, r0, #128; cmp r1, #0; it lt; rsblt r1, r1, #0; rsb r1, r1, #128;
+        ubfx r2, r9, #0, #8; subs r2, r2, #128;
+        mul r2, r2, r8; mul r2, r2, r1; asrs r2, r2, #14;
+        adds r0, r0, r2;
+        cmp r0, #0; it lt; movlt r0, #0; cmp r0, #255; it gt; movgt r0, #255;
+        strb r0, [r6, r7];
+        gr_next_x:
+        adds r7, #1; b gr_x;
+        gr_next_y: adds r5, #1; b gr_y;
+
+        jp_stamp_pass:
+        ldr r8, [sp, #44];
+        cmp r8, #0; beq jp_clean;
+        ldr r0, [sp, #36]; cmp r0, #0; beq jp_clean;
+        ldr.w r5, [r0, #{Z50_INFO_FIELD}]; cmp r5, #0; beq jp_clean;
+        movw r0, #{Z50_DATE_OFFSET}; adds r5, r5, r0;
+        ldrh r0, [r5, #0]; subw r0, r0, #2000; cmp r0, #99; bhi jp_clean;
+        ldrb r1, [r5, #2]; subs r1, #1; cmp r1, #11; bhi jp_clean;
+        ldrb r1, [r5, #3]; subs r1, #1; cmp r1, #30; bhi jp_clean;
+        add r7, sp, #48;
+        movs r1, #10; strb r1, [r7], #1;
+        bl st_two;
+        movs r1, #11; strb r1, [r7], #1;
+        ldrb r0, [r5, #2]; bl st_two;
+        movs r1, #11; strb r1, [r7], #1;
+        ldrb r0, [r5, #3]; bl st_two;
+        cmp r8, #2; bne st_len_ok;
+        movs r1, #11; strb r1, [r7], #1;
+        ldrb r0, [r5, #4]; bl st_two;
+        movs r1, #12; strb r1, [r7], #1;
+        ldrb r0, [r5, #5]; bl st_two;
+        st_len_ok:
+        add r0, sp, #48; subs r9, r7, r0;
+        ldr r0, [sp, #16]; movw r1, #320; udiv r10, r0, r1;
+        cmp r10, #1; it lo; movlo r10, #1; cmp r10, #6; it hi; movhi r10, #6;
+        movs r0, #6; mul r0, r9, r0; mul r0, r0, r10;
+        movs r1, #7; mul r1, r10, r1;
+        ldr r2, [sp, #16]; subs r2, r2, r0; subs r2, r2, r10; cmp r2, #0; blt jp_clean;
+        ldr r3, [sp, #20]; subs r3, r3, r1; subs r3, r3, r10; cmp r3, #0; blt jp_clean;
+        bic r2, r2, #1; bic r3, r3, #1;
+        str r2, [sp, #88]; str r3, [sp, #92];
+        {c('r11', font_addr)}
+        movs r4, #0;
+        st_gl:
+        cmp r4, r9; bhs jp_clean;
+        add r0, sp, #48; ldrb r0, [r0, r4];
+        movs r1, #7; mul r0, r0, r1; add r0, r11, r0; str r0, [sp, #76];
+        movs r5, #0;
+        st_row:
+        cmp r5, #7; bhs st_next_gl;
+        ldr r0, [sp, #76]; ldrb r1, [r0, r5]; str r1, [sp, #80];
+        movs r6, #0;
+        st_col:
+        cmp r6, #5; bhs st_next_row;
+        ldr r1, [sp, #80]; rsb r2, r6, #4; lsrs r1, r1, r2; tst r1, #1; beq st_next_col;
+        push {{r4-r9, r11}};
+        movs r0, #6; mul r4, r4, r0; adds r4, r4, r6; mul r4, r4, r10;
+        ldr r0, [sp, #28 + 88]; adds r4, r4, r0;
+        mul r5, r5, r10;
+        ldr r0, [sp, #28 + 92]; adds r5, r5, r0;
+        movs r7, #0;
+        st_sy: cmp r7, r10; bhs st_blk_done;
+        add r8, r5, r7;
+        ldr r0, [sp, #28 + 0]; ldr r1, [sp, #28 + 8]; mla r9, r8, r1, r0;
+        ldr r0, [sp, #28 + 24]; cmp r0, #2; it eq; lsreq r1, r8, #1; it ne; movne r1, r8;
+        ldr r0, [sp, #28 + 4]; ldr r2, [sp, #28 + 12]; mla r11, r1, r2, r0;
+        movs r6, #0;
+        st_sx: cmp r6, r10; bhs st_sy_next;
+        add r0, r4, r6;
+        movs r1, #186; strb r1, [r9, r0];
+        bic r1, r0, #1; movs r2, #70; strb r2, [r11, r1]; adds r1, #1; movs r2, #194; strb r2, [r11, r1];
+        adds r6, #1; b st_sx;
+        st_sy_next: adds r7, #1; b st_sy;
+        st_blk_done:
+        pop {{r4-r9, r11}};
+        st_next_col: adds r6, #1; b st_col;
+        st_next_row: adds r5, #1; b st_row;
+        st_next_gl: adds r4, #1; b st_gl;
+
+        st_two:
+        movs r1, #10; udiv r2, r0, r1; mls r0, r2, r1, r0;
+        strb r2, [r7], #1; strb r0, [r7], #1; bx lr;
+
+        // Input: r0=Y, r10=cb(Cb-128), r11=cr(Cr-128). Output: r0=R', r1=G', r2=B'.
+        // Must NOT touch r4..r8!
+        lut_ycbcr_to_rgb_and_sample:
+        push {{r3, r9, lr}};
+        mov r9, r0;
+        movw r1, #359; mul r1, r11, r1; asrs r1, r1, #8; adds r0, r9, r1;
+        cmp r0, #0; it lt; movlt r0, #0; cmp r0, #255; it gt; movgt r0, #255;
+        movs r1, #88; mul r1, r10, r1; movs r2, #183; mla r1, r11, r2, r1; asrs r1, r1, #8; subs r1, r9, r1;
+        cmp r1, #0; it lt; movlt r1, #0; cmp r1, #255; it gt; movgt r1, #255;
+        movw r2, #454; mul r2, r10, r2; asrs r2, r2, #8; adds r2, r9, r2;
+        cmp r2, #0; it lt; movlt r2, #0; cmp r2, #255; it gt; movgt r2, #255;
+        ldr r3, [sp, #0];
+        bl lut_sample;
+        add sp, #4;
+        pop {{r9, pc}};
+
+        // Input: r0=R', r1=G', r2=B'. Output: r0=Cb', r1=Cr'.
+        rgb_to_cbcr:
+        push {{r3, r4, lr}};
+        movs r3, #43; mul r4, r0, r3; negs r4, r4;
+        movs r3, #85; mul r3, r1, r3; subs r4, r4, r3;
+        lsls r3, r2, #7; adds r4, r4, r3;
+        asrs r4, r4, #8; adds r4, #128;
+        cmp r4, #0; it lt; movlt r4, #0; cmp r4, #255; it gt; movgt r4, #255;
+        lsls r3, r0, #7;
+        movs r0, #107; mul r0, r1, r0; subs r3, r3, r0;
+        movs r0, #21; mul r0, r2, r0; subs r3, r3, r0;
+        asrs r3, r3, #8; adds r3, #128;
+        cmp r3, #0; it lt; movlt r3, #0; cmp r3, #255; it gt; movgt r3, #255;
+        mov r0, r4; mov r1, r3;
+        pop {{r3, r4, pc}};
+
+        jp_clean:
+        {c('r0', Z50_CACHE_CLN | 1)} bl jp_cache_rows;
+        jp_done:
+        add sp, #96;
+        pop {{r4-r11, pc}};
+
+        jp_cache_rows:
+        push {{r4-r7, lr}};
+        mov r4, r0;
+        movs r5, #0;
+        ldr r6, [sp, #20 + 20];
+        jcr_y: cmp r5, r6; bhs jcr_c_init;
+        ldr r0, [sp, #20 + 0]; ldr r1, [sp, #20 + 8]; mla r0, r5, r1, r0;
+        ldr r1, [sp, #20 + 16]; blx r4;
+        adds r5, #1; b jcr_y;
+        jcr_c_init:
+        movs r5, #0;
+        ldr r0, [sp, #20 + 24]; cmp r0, #2; itt eq; addeq r6, r6, #1; lsreq r6, r6, #1;
+        jcr_c: cmp r5, r6; bhs jcr_done;
+        ldr r0, [sp, #20 + 4]; ldr r1, [sp, #20 + 12]; mla r0, r5, r1, r0;
+        ldr r1, [sp, #20 + 16]; blx r4;
+        adds r5, #1; b jcr_c;
+        jcr_done: pop {{r4-r7, pc}};
+
+        lut_sample:
+        push {{r4-r11, lr}};
+        lsrs r4, r0, #4; and r5, r0, #15; cmp r4, #16; bne ls_r; movs r4, #15; movs r5, #16;
+        ls_r:
+        lsrs r6, r1, #4; and r7, r1, #15; cmp r6, #16; bne ls_g; movs r6, #15; movs r7, #16;
+        ls_g:
+        lsrs r8, r2, #4; and r9, r2, #15; cmp r8, #16; bne ls_b; movs r8, #15; movs r9, #16;
+        ls_b:
+        movs r0, #3; mla r10, r4, r0, r3;
+        movs r0, #51; mla r10, r6, r0, r10;
+        movw r0, #867; mla r10, r8, r0, r10;
+        sub sp, #12;
+        movs r11, #0;
+        ls_ch:
+        add r4, r10, r11;
+        rsb r6, r5, #16;
+        ldrb r0, [r4, #0]; ldrb r1, [r4, #3]; mul r0, r0, r6; mla r0, r1, r5, r0;
+        ldrb r2, [r4, #51]; ldrb r3, [r4, #54]; mul r2, r2, r6; mla r2, r3, r5, r2;
+        rsb r8, r7, #16;
+        mul r0, r0, r8; mla r0, r2, r7, r0;
+        addw r4, r4, #867;
+        ldrb r2, [r4, #0]; ldrb r3, [r4, #3]; mul r2, r2, r6; mla r2, r3, r5, r2;
+        ldrb r1, [r4, #51]; ldrb r12, [r4, #54]; mul r1, r1, r6; mla r1, r12, r5, r1;
+        mul r2, r2, r8; mla r2, r1, r7, r2;
+        rsb r8, r9, #16;
+        mul r0, r0, r8; mla r0, r2, r9, r0;
+        lsrs r0, r0, #12;
+        cmp r0, #255; it hi; movhi r0, #255;
+        str r0, [sp, r11, lsl #2];
+        adds r11, #1; cmp r11, #3; blo ls_ch;
+        pop {{r0, r1, r2}};
+        pop {{r4-r11, pc}};
+    ''')
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 2560)
+    jpeg_stub = plan.alloc(jpeg_pipe_code)
+    plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
+
+    # 11. iso-double-click (Auto ISO toggle on double-press of ISO button @ DEQUEUE 0x102EFF4E)
+    #     Scoped strictly to verified Photo Auto ISO (0x509) on shooting screen (UI_STATE == 0).
+    #     Z50 SHOOT_STATE/LOCKED were not matched 1-of-1, so movie Auto ISO (0xC08) & lock check are deferred.
+    Z50_DEQUEUE = 0x102EFF4E
+    Z50_DEQUEUE_STOCK = bytes.fromhex('70b504468548203082f63aff')
+    Z50_DEQUEUE_R0 = 0xC2012284
+    Z50_DEQUEUE_LOCK = 0x10172DCE
+    Z50_DEQUEUE_RETURN = 0x102EFF5A
+    Z50_ISO_MASK = 0x20000000
+    Z50_SW_DOWN, Z50_SW_CHANGED = 0x18, 0x20
+    Z50_DIALS = (0x54, 0x58, 0x5C, 0x60)
+    Z50_TAP_MS, Z50_PAIR_MS = 300, 450
+    Z50_MS_CLOCK = 0xC18FFFF0
+    Z50_UI_STATE = 0xC182C574
+    Z50_GET_SETTING = 0x1041E0F4
+    Z50_SET_SETTING = 0x1041E100
+    Z50_PHOTO_AUTO_ISO = 0x509
+
+    # state words: +0 mode (0/1), +4 phase (0/1), +8 press_ms, +12 last_down
+    isodbl_state_addr = plan.alloc(struct.pack('<4I', 0, 0, 0, 0))
+    isodbl_asm_src = _re.sub(r'//[^\n]*', '', f'''
+        push {{r4, lr}};
+        mov r4, r0;
+        bl isodbl_stock;
+        cbnz r4, isodbl_out;
+        cbz r0, isodbl_out;
+        push {{r0, r1}};
+        bl isodbl_gesture;
+        pop {{r0, r1}};
+        isodbl_out:
+        pop {{r4, pc}};
+
+        isodbl_stock:
+        push {{r4, r5, r6, lr}};
+        mov r4, r0;
+        {c('r0', Z50_DEQUEUE_R0)} adds r0, #0x20;
+        {n(Z50_DEQUEUE_LOCK)}
+        {c('r12', Z50_DEQUEUE_RETURN | 1)} bx r12;
+
+        isodbl_gesture:
+        push {{r4-r8, lr}};
+        mov r4, r0;
+        {c('r5', isodbl_state_addr)}
+        ldr r0, [r5, #0]; cmp r0, #0; beq ig_done;
+        ldr r0, [r4, #0]; cmp r0, #1; beq ig_done;
+        {c('r0', Z50_MS_CLOCK)} ldr r6, [r0];
+        ldr r7, [r4, #{Z50_SW_DOWN}]; and r7, r7, #{Z50_ISO_MASK};
+        ldr r8, [r5, #12]; str r7, [r5, #12];
+        ldr r0, [r4, #{Z50_DIALS[0]}]; ldr r1, [r4, #{Z50_DIALS[1]}]; orrs r0, r1;
+        ldr r1, [r4, #{Z50_DIALS[2]}]; orrs r0, r1;
+        ldr r1, [r4, #{Z50_DIALS[3]}]; orrs r0, r1;
+        ldr r1, [r4, #{Z50_SW_CHANGED}]; bic r2, r1, #{Z50_ISO_MASK}; orrs r0, r2;
+        bne ig_cancel;
+        cmp r7, #0; beq ig_up;
+        cmp r8, #0; beq ig_press;
+        tst r1, #{Z50_ISO_MASK}; beq ig_done;
+        ig_press:
+        ldr r0, [r5, #4]; cmp r0, #1; bne ig_first;
+        ldr r0, [r5, #8]; subs r0, r6, r0; cmp r0, #{Z50_PAIR_MS}; bhi ig_first;
+        movs r0, #0; str r0, [r5, #4];
+        {c('r0', Z50_UI_STATE)} ldrb r0, [r0]; cmp r0, #0; bne ig_done;
+        movw r0, #{Z50_PHOTO_AUTO_ISO}; {n(Z50_GET_SETTING)}
+        cmp r0, #1; ite eq; moveq r1, #0; movne r1, #1;
+        movw r0, #{Z50_PHOTO_AUTO_ISO}; {n(Z50_SET_SETTING)}
+        b ig_done;
+        ig_first:
+        movs r0, #1; str r0, [r5, #4]; str r6, [r5, #8]; b ig_done;
+        ig_up:
+        cmp r8, #0; beq ig_done;
+        ldr r0, [r5, #4]; cmp r0, #1; bne ig_done;
+        ldr r0, [r5, #8]; subs r0, r6, r0; cmp r0, #{Z50_TAP_MS}; bls ig_done;
+        ig_cancel:
+        movs r0, #0; str r0, [r5, #4];
+        ig_done:
+        pop {{r4-r8, pc}};
+    ''')
+    isodbl_stub = plan.alloc(assemble(isodbl_asm_src, plan.address, 512))
+    plan.edit(Z50_DEQUEUE, jump(Z50_DEQUEUE, isodbl_stub, 12), 'iso-double-click:switch_dequeue', Z50_DEQUEUE_STOCK)
+
+    # 12. starlight (Photo LV long-shutter timing @ 0x1010D9C0, caller 0x100BE793)
+    #     Verified exact 1-of-1 match to Z30 0x10117C30; only replaces Tv in a stack copy.
+    Z50_STAR_SITE = 0x1010D9C0
+    Z50_STAR_STOCK = bytes.fromhex('7cb50546e849e84c')
+    Z50_STAR_RESUME = Z50_STAR_SITE + 8
+    Z50_STAR_CALLER = 0x100BE793
+    Z50_STAR_REQUEST = 0xC18FAE0C
+    Z50_STAR_MESSAGE = 0xC237F424
+    Z50_STAR_TV = (0, 750, 576, 384)  # OFF, 1/15 s, 1/8 s, 1/4 s
+    star_mode_addr = plan.alloc(struct.pack('<I', 0))
+    star_tv_addr = plan.alloc(struct.pack('<4H', *Z50_STAR_TV))
+    star_asm_src = _re.sub(r'//[^\n]*', '', f'''
+        push {{r0-r6, lr}};
+        mov r4, r0;
+        {c('r1', Z50_STAR_CALLER)} cmp lr, r1; bne sl_stock;
+        {c('r0', star_mode_addr)} ldr r0, [r0]; subs r0, #1; cmp r0, #2; bhi sl_stock;
+        adds r5, r0, #1;
+        {c('r1', Z50_STAR_REQUEST)} ldrb r0, [r1]; cmp r0, #9; bne sl_stock;
+        {c('r1', Z50_UI_PHASE)} ldrb r0, [r1]; subs r0, #1; cmp r0, #1; bhi sl_stock;
+        {c('r1', Z50_VIEW_KIND)} ldrb r0, [r1]; cmp r0, #0; beq sl_view_ok; cmp r0, #7; bne sl_stock;
+        sl_view_ok:
+        {c('r1', Z50_STAR_MESSAGE)} cmp r1, r4; bne sl_stock;
+        {c('r1', star_tv_addr)} ldrh r5, [r1, r5, lsl #1];
+        sub sp, #64;
+        movs r1, #0;
+        sl_cp:
+        ldr r2, [r4, r1]; str r2, [sp, r1]; adds r1, #4; cmp r1, #60; blo sl_cp;
+        ldrb r0, [sp, #0x24]; cmp r0, #4; beq sl_rate_ok; cmp r0, #2; bne sl_reject;
+        sl_rate_ok:
+        ldrb r0, [sp, #0x38]; cmp r0, #0; bne sl_reject;
+        ldr r0, [sp, #8]; cmp r0, #192; bne sl_reject;
+        ldr r0, [sp, #12]; cmp r0, r5; ble sl_reject; cmp r0, #2496; bhi sl_reject;
+        str r5, [sp, #12];
+        mov r0, sp;
+        bl sl_replay;
+        add sp, #68;
+        pop {{r1-r6, pc}};
+        sl_reject:
+        add sp, #64;
+        sl_stock:
+        pop {{r0-r6, lr}};
+        sl_replay:
+        push {{r2-r6, lr}};
+        mov r5, r0;
+        {c('r1', Z50_STAR_REQUEST)}
+        mov r4, r1;
+        {c('r12', Z50_STAR_RESUME | 1)} bx r12;
+    ''')
+    star_stub = plan.alloc(assemble(star_asm_src, plan.address, 256))
+    plan.edit(Z50_STAR_SITE, jump(Z50_STAR_SITE, star_stub, 8), 'starlight:lv_timing', Z50_STAR_STOCK)
+
+    # 13 & 14. net-priority (15 Wi-Fi/PTP tasks) + af-priority (CONTAF/AF_AREA)
+    #          Both verified 1-of-1 in Z50 RTOS table (0x11E0B540, 279 entries) and use exact Z50 T-Kernel SVCs:
+    #          TD_REF_DSNAME = 0x10035D3D (Thumb veneer -> svc #9 0x802E0300)
+    #          TK_CHG_PRI    = 0x10035E48 (ARM stub -> svc #6 0x80090200)
+    Z50_TD_REF_DSNAME = 0x10035D3D
+    Z50_TK_CHG_PRI = 0x10035E48
+    Z50_NET_TASKS = [
+        (b'PTPSIC',   26, 25), (b'PTPPOS',   26, 25), (b'PTPPIP',   26, 25),
+        (b'PTPCMAIN', 26, 25), (b'WDCWIFI',  26, 25), (b'PCW_SEND', 26, 25),
+        (b'PTPCBRG',  28, 27), (b'PTPCMSG',  28, 27), (b'NETAMAIN', 28, 27),
+        (b'LSWIFI',   28, 27), (b'LSPTP',    28, 27), (b'LSMAIN',   28, 27),
+        (b'PCW_MAIN', 28, 27), (b'PCW_EVT',  28, 27), (b'PTPCCYC',  30, 29),
+    ]
+    Z50_AF_TASKS = [
+        (b'CONTAF',  15, 15), (b'AF_AREA', 15, 15),
+    ]
+    def _pack_tasks(rows):
+        out = bytearray()
+        for nm, p1, p2 in rows:
+            out.extend(nm.ljust(8, b'\0')[:8])
+            out.extend(bytes((p1, p2, 0, 0)))
+        return bytes(out)
+    net_tbl_addr = plan.alloc(_pack_tasks(Z50_NET_TASKS))
+    af_tbl_addr = plan.alloc(_pack_tasks(Z50_AF_TASKS))
+    # Populate pri_tick_slot (called from grid3x3 overlay wrapper + directly testable in Unicorn)
+    pri_tick_src = _re.sub(r'//[^\n]*', '', f'''
+        push {{r0-r11, lr}};
+        {c('r4', pri_state_addr)}
+        ldr r0, [r4, #0]; ldr r1, [r4, #8]; orrs r0, r1; beq pt_done;
+        {c('r0', Z50_MS_CLOCK)} ldr r5, [r0];
+        // AF priority (apply once when ms >= 3000)
+        ldr r0, [r4, #8]; cmp r0, #1; bne pt_net;
+        ldr r0, [r4, #12]; cmp r0, #0; bne pt_net;
+        {c('r0', 3000)} cmp r5, r0; blo pt_net;
+        movs r0, #1; str r0, [r4, #12];
+        {c('r0', af_tbl_addr)} movs r1, #{len(Z50_AF_TASKS)}; movs r2, #0; bl pt_apply_tbl;
+        // Network priority (apply once per 2.048 s window when ms >= 10000)
+        pt_net:
+        ldr r6, [r4, #0]; cmp r6, #1; blo pt_done; cmp r6, #2; bhi pt_done;
+        {c('r0', 10000)} cmp r5, r0; blo pt_done;
+        lsrs r7, r5, #11;
+        ldr r0, [r4, #4]; cmp r0, r7; beq pt_done;
+        str r7, [r4, #4];
+        {c('r0', net_tbl_addr)} movs r1, #{len(Z50_NET_TASKS)}; subs r2, r6, #1; bl pt_apply_tbl;
+        pt_done:
+        pop {{r0-r11, pc}};
+
+        // r0 = table, r1 = count, r2 = pri_idx (0 or 1)
+        pt_apply_tbl:
+        push {{r4-r11, lr}};
+        sub sp, #16;
+        mov r8, r0; mov r9, r1; mov r10, r2;
+        movs r4, #1;
+        pat_tid:
+        cmp r4, #512; bhi pat_end;
+        {c('r5', 0x01000000)} orrs r5, r4;
+        movs r0, #1; mov r1, r5; mov r2, sp;
+        {c('r12', Z50_TD_REF_DSNAME)} blx r12;
+        cmp r0, #0; bne pat_next_tid;
+        movs r6, #0;
+        pat_row:
+        cmp r6, r9; bhs pat_next_tid;
+        movs r0, #12; mla r7, r6, r0, r8;
+        movs r3, #0;
+        pat_cmp:
+        ldrb r0, [sp, r3]; ldrb r1, [r7, r3]; cmp r0, r1; bne pat_next_row;
+        cmp r0, #0; beq pat_match;
+        adds r3, #1; cmp r3, #8; blo pat_cmp;
+        pat_match:
+        adds r0, r7, #8; ldrb r1, [r0, r10]; mov r0, r5;
+        {c('r12', Z50_TK_CHG_PRI)} blx r12;
+        b pat_next_tid;
+        pat_next_row:
+        adds r6, #1; b pat_row;
+        pat_next_tid:
+        adds r4, #1; b pat_tid;
+        pat_end:
+        add sp, #16;
+        pop {{r4-r11, pc}};
+    ''')
+    plan.put(pri_tick_slot, assemble(pri_tick_src, pri_tick_slot, 256))
+
+    rn_path = plan.alloc(b'A:\\Z50\\REDNIGHT.ON\0')
+    sf_path = plan.alloc(b'A:\\Z50\\SOFT.ON\0')
+    gr_path = plan.alloc(b'A:\\Z50\\GRAIN.ON\0')
+    st_path = plan.alloc(b'A:\\Z50\\STAMP.ON\0')
+    id_path = plan.alloc(b'A:\\Z50\\ISODBL.ON\0')
+    sl_path = plan.alloc(b'A:\\Z50\\STAR.ON\0')
+    np_path = plan.alloc(b'A:\\Z50\\NETPR.ON\0')
+    ap_path = plan.alloc(b'A:\\Z50\\AFPRI.ON\0')
+    lut_path = plan.alloc(b'A:\\Z50\\LUT.BIN\0')
+    WL3L_MAGIC = 0x4C334C57
+    WL3L_FILE_BYTES = 8 + 17 * 17 * 17 * 3
+    init_asm_src = _re.sub(r'//[^\n]*', '', f'''
+        push {{r4-r7, lr}};
+        sub sp, #68;
+        {c('r0', rn_path)} bl read_1byte;
+        subs r0, r0, #48; cmp r0, #1; blo rn_off; cmp r0, #3; bhi rn_off; b rn_set;
+        rn_off: movs r0, #0;
+        rn_set: {c('r1', rn_mode_addr)} str r0, [r1];
+
+        {c('r0', sf_path)} bl read_1byte;
+        subs r0, r0, #48; cmp r0, #1; blo sf_off; cmp r0, #3; bhi sf_off; b sf_set;
+        sf_off: movs r0, #0;
+        sf_set: {c('r1', soft_mode_addr)} str r0, [r1];
+
+        {c('r0', gr_path)} bl read_1byte;
+        subs r0, r0, #48; cmp r0, #1; blo gr_off; cmp r0, #3; bhi gr_off; b gr_set;
+        gr_off: movs r0, #0;
+        gr_set: {c('r1', grain_mode_addr)} str r0, [r1];
+
+        {c('r0', st_path)} bl read_1byte;
+        subs r0, r0, #48; cmp r0, #1; blo st_off; cmp r0, #2; bhi st_off; b st_set;
+        st_off: movs r0, #0;
+        st_set: {c('r1', stamp_mode_addr)} str r0, [r1];
+
+        {c('r0', id_path)} bl read_1byte;
+        cmp r0, #49; ite eq; moveq r0, #1; movne r0, #0;
+        {c('r1', isodbl_state_addr)} str r0, [r1];
+
+        {c('r0', sl_path)} bl read_1byte;
+        subs r0, r0, #48; cmp r0, #1; blo sl_off; cmp r0, #3; bhi sl_off; b sl_set;
+        sl_off: movs r0, #0;
+        sl_set: {c('r1', star_mode_addr)} str r0, [r1];
+
+        {c('r0', np_path)} bl read_1byte;
+        subs r0, r0, #48; cmp r0, #1; blo np_off; cmp r0, #2; bhi np_off; b np_set;
+        np_off: movs r0, #0;
+        np_set: {c('r1', pri_state_addr)} str r0, [r1];
+
+        {c('r0', ap_path)} bl read_1byte;
+        cmp r0, #49; ite eq; moveq r0, #1; movne r0, #0;
+        {c('r1', pri_state_addr)} str r0, [r1, #8];
+
+        mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; {c('r1', lut_path)} {n(Z50_SET_PATH)}
+        mov r0, sp; movs r1, #0; movs r2, #0; {n(Z50_OPEN)}
+        {c('r1', Z50_FS_OK)} cmp r0, r1; bne init_ok;
+        {c('r0', WL3L_FILE_BYTES)} movs r1, #0; {n(Z50_POOL_ALLOC)}
+        cmp r0, #0; beq lut_close;
+        mov r4, r0; movs r5, #0;
+        lut_rd:
+        mov r0, sp; adds r1, r4, r5; {c('r2', WL3L_FILE_BYTES)} subs r2, r2, r5; beq lut_hdr;
+        add r3, sp, #48; movs r6, #0; str r6, [r3];
+        {n(Z50_READ)} {c('r1', Z50_FS_OK)} cmp r0, r1; bne lut_close;
+        ldr r0, [sp, #48]; cmp r0, #0; beq lut_close;
+        adds r5, r5, r0; b lut_rd;
+        lut_hdr:
+        ldr r0, [r4, #0]; {c('r1', WL3L_MAGIC)} cmp r0, r1; bne lut_close;
+        ldrh r0, [r4, #4]; cmp r0, #17; bne lut_close;
+        adds r0, r4, #8; {c('r1', lut_ptr_addr)} str r0, [r1];
+        lut_close:
+        mov r0, sp; {n(Z50_CLOSE)}
+        init_ok:
+        movs r0, #1;
+        add sp, #68;
+        pop {{r4-r7, pc}};
+
+        read_1byte:
+        push {{r4, lr}};
+        sub sp, #64;
+        mov r4, r0;
+        mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; mov r1, r4; {n(Z50_SET_PATH)}
+        mov r0, sp; movs r1, #0; movs r2, #0; {n(Z50_OPEN)}
+        {c('r1', Z50_FS_OK)} cmp r0, r1; bne r1b_fail;
+        movs r0, #0; str r0, [sp, #48]; str r0, [sp, #52];
+        mov r0, sp; add r1, sp, #52; movs r2, #1; add r3, sp, #48; {n(Z50_READ)}
+        {c('r1', Z50_FS_OK)} cmp r0, r1; bne r1b_close_fail;
+        mov r0, sp; {n(Z50_CLOSE)}
+        ldr r0, [sp, #48]; cmp r0, #1; bne r1b_fail;
+        ldrb r0, [sp, #52]; add sp, #64; pop {{r4, pc}};
+        r1b_close_fail: mov r0, sp; {n(Z50_CLOSE)}
+        r1b_fail: movs r0, #0; add sp, #64; pop {{r4, pc}};
+    ''')
+    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1024))
+    plan.init_offsets = [init_fn - plan.tail_base]
+
+    info['soft_focus'] = dict(hook=hex(Z50_JPEG), mode_word=hex(soft_mode_addr), config='A:\\Z50\\SOFT.ON')
+    info['photo_lut'] = dict(
+        hook=hex(Z50_JPEG), callers=[hex(x) for x in Z50_JPEG_CALLERS],
+        lut_ptr_word=hex(lut_ptr_addr), format='WL3L v1 (17x17x17 u8 RGB, 14,747 B)',
+        config='A:\\Z50\\LUT.BIN',
+    )
+    info['film_grain'] = dict(hook=hex(Z50_JPEG), mode_word=hex(grain_mode_addr), config='A:\\Z50\\GRAIN.ON')
+    info['date_stamp'] = dict(
+        hook=hex(Z50_JPEG), mode_word=hex(stamp_mode_addr),
+        info_field=hex(Z50_INFO_FIELD), date_offset=hex(Z50_DATE_OFFSET),
+        config='A:\\Z50\\STAMP.ON',
+    )
+    info['iso_double_click'] = dict(
+        hook=hex(Z50_DEQUEUE), state_addr=hex(isodbl_state_addr),
+        setting_id=hex(Z50_PHOTO_AUTO_ISO), scope='photo-only (UI_STATE == 0)',
+        tap_ms=Z50_TAP_MS, pair_ms=Z50_PAIR_MS,
+        config='A:\\Z50\\ISODBL.ON',
+    )
+    info['starlight'] = dict(
+        hook=hex(Z50_STAR_SITE), caller=hex(Z50_STAR_CALLER),
+        request=hex(Z50_STAR_REQUEST), message=hex(Z50_STAR_MESSAGE),
+        mode_word=hex(star_mode_addr), tv192=list(Z50_STAR_TV),
+        config='A:\\Z50\\STAR.ON',
+    )
+    info['net_priority'] = dict(
+        state_addr=hex(pri_state_addr), tick_addr=hex(pri_tick_slot),
+        td_ref_dsname=hex(Z50_TD_REF_DSNAME), tk_chg_pri=hex(Z50_TK_CHG_PRI),
+        tasks=len(Z50_NET_TASKS), config='A:\\Z50\\NETPR.ON',
+    )
+    info['af_priority'] = dict(
+        state_addr=hex(pri_state_addr), tick_addr=hex(pri_tick_slot),
+        tasks=[t[0].decode() for t in Z50_AF_TASKS],
+        config='A:\\Z50\\AFPRI.ON',
+    )
+    info['init'] = dict(offset=hex(init_fn - plan.tail_base), address=hex(init_fn))
+
+    return plan, info
+
+
+def find_relocs(base_bytes: bytes, check_bases: list[bytes]) -> list[tuple[int, int]]:
+    """Discover ABS32 and MOVT relocations by comparing 3 independent 64 KiB-aligned builds."""
+    b0 = base_bytes
+    b1, b2 = check_bases
+    assert len(b0) == len(b1) == len(b2), 'Tail size changed across link bases!'
+    d1 = wl_card.CHECK_BASES[0] - wl_card.LINK_BASE
+    d2 = wl_card.CHECK_BASES[1] - wl_card.LINK_BASE
+    relocs = []
+    i = 0
+    while i < len(b0):
+        if b0[i:i + 2] != b1[i:i + 2]:
+            # Check ABS32 at i (or starting at i - 2 when low 16 bits are unchanged because of 64 KiB alignment!)
+            for cand in (i, i - 2):
+                if cand >= 0 and cand % 2 == 0 and cand + 4 <= len(b0):
+                    w0 = struct.unpack_from('<I', b0, cand)[0]
+                    w1 = struct.unpack_from('<I', b1, cand)[0]
+                    w2 = struct.unpack_from('<I', b2, cand)[0]
+                    if ((w1 - w0) & 0xFFFFFFFF) == d1 and ((w2 - w0) & 0xFFFFFFFF) == d2:
+                        if (cand, wl_card.ABS32) not in relocs:
+                            relocs.append((cand, wl_card.ABS32))
+                        i = cand + 4
+                        break
+            else:
+                # Check Thumb-2 MOVT starting at i (4 bytes, halfword aligned)
+                if i % 2 == 0 and i + 4 <= len(b0):
+                    def _decode_movt(buf, off):
+                        hw1, hw2 = struct.unpack_from('<HH', buf, off)
+                        if (hw1 & 0xFBF0) != 0xF2C0:
+                            return None
+                        return ((hw1 & 0xF) << 12) | (((hw1 >> 10) & 1) << 11) | (((hw2 >> 12) & 7) << 8) | (hw2 & 0xFF)
+                    m0, m1, m2 = _decode_movt(b0, i), _decode_movt(b1, i), _decode_movt(b2, i)
+                    if m0 is not None and m1 is not None and m2 is not None:
+                        if ((m1 - m0) & 0xFFFF) == (d1 >> 16) and ((m2 - m0) & 0xFFFF) == (d2 >> 16):
+                            relocs.append((i, wl_card.MOVT))
+                            i += 4
+                            continue
+                raise ValueError(f'Unrecognized base-dependent bytes at tail+{i:#x}: {b0[i:i+4].hex()} vs {b1[i:i+4].hex()}')
+            continue
+        i += 2
+    return relocs
+
+
+def build_card_patch(image: Z50StockImage, profile, resident_id: int) -> tuple[bytes, dict]:
+    """Build WLCP Format 2 Z50/WL.PATCH with 3-base relocation proof."""
+    p0, info = _assemble_z50_features(image, profile, wl_card.LINK_BASE)
+    p1, _ = _assemble_z50_features(image, profile, wl_card.CHECK_BASES[0])
+    p2, _ = _assemble_z50_features(image, profile, wl_card.CHECK_BASES[1])
+
+    tail0 = bytes(p0.tail)
+    tail1 = bytes(p1.tail)
+    tail2 = bytes(p2.tail)
+    assert len(tail0) % 4 == 0
+    tail_relocs = find_relocs(tail0, [tail1, tail2])
+
+    # Prove relocation reproduces p2 byte-for-byte!
+    def _apply_relocs(buf: bytes, rels: list[tuple[int, int]], delta: int) -> bytes:
+        out = bytearray(buf)
+        for off, kind in rels:
+            if kind == wl_card.ABS32:
+                w = (struct.unpack_from('<I', out, off)[0] + delta) & 0xFFFFFFFF
+                struct.pack_into('<I', out, off, w)
+            else:
+                h1, h2 = struct.unpack_from('<HH', out, off)
+                val = ((h1 & 0xF) << 12) | (((h1 >> 10) & 1) << 11) | (((h2 >> 12) & 7) << 8) | (h2 & 0xFF)
+                val = (val + (delta >> 16)) & 0xFFFF
+                h1 = (h1 & ~0x040F) | (((val >> 11) & 1) << 10) | ((val >> 12) & 0xF)
+                h2 = (h2 & ~0x70FF) | (((val >> 8) & 7) << 12) | (val & 0xFF)
+                struct.pack_into('<HH', out, off, h1, h2)
+        return bytes(out)
+
+    assert _apply_relocs(tail0, tail_relocs, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == tail2, \
+        '3-base TAIL relocation check FAILED!'
+
+    # Collect edits & per-edit relocations
+    card_edits = []
+    for (a0, exp0, r0, nm), (_, _, r1, _), (_, _, r2, _) in zip(p0.edits, p1.edits, p2.edits):
+        erels = []
+        if r0 != r1:
+            # Find aligned 4B slots inside replacement (only ABS32 expected in jumps/literals)
+            for off in range(0, len(r0) - 3, 2):
+                if off + 4 <= len(r0):
+                    w0 = struct.unpack_from('<I', r0, off)[0]
+                    w1 = struct.unpack_from('<I', r1, off)[0]
+                    w2 = struct.unpack_from('<I', r2, off)[0]
+                    if ((w1 - w0) & 0xFFFFFFFF) == (wl_card.CHECK_BASES[0] - wl_card.LINK_BASE) and \
+                       ((w2 - w0) & 0xFFFFFFFF) == (wl_card.CHECK_BASES[1] - wl_card.LINK_BASE):
+                        erels.append((off, wl_card.ABS32))
+            assert _apply_relocs(r0, erels, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == r2, \
+                f'3-base EDIT relocation check FAILED for {nm}'
+        card_edits.append(wl_card.CardEdit(address=a0, expected=exp0, replacement=r0, relocs=erels, name=nm))
+
+    # Pack WLCP Format 2 body (TAIL, RELOCS, EDITS)
+    def _sec(kind: int, flags: int, payload: bytes) -> bytes:
+        assert len(payload) % 4 == 0
+        return wl_card.SECTION.pack(kind, flags, len(payload)) + payload
+
+    rel_payload = struct.pack(f'<{len(tail_relocs)}I', *((k << 28) | off for off, k in tail_relocs))
+    edits_buf = bytearray(struct.pack('<I', len(card_edits)))
+    for ce in card_edits:
+        edits_buf.extend(struct.pack('<IHH', ce.address, len(ce.replacement), len(ce.relocs)))
+        edits_buf.extend(ce.expected)
+        edits_buf.extend(ce.replacement)
+        edits_buf.extend(bytes((-2 * len(ce.replacement)) % 4))
+        edits_buf.extend(struct.pack(f'<{len(ce.relocs)}I', *((k << 28) | off for off, k in ce.relocs)))
+    if len(edits_buf) % 4:
+        edits_buf.extend(bytes(4 - (len(edits_buf) % 4)))
+
+    body = (
+        _sec(wl_card.TAIL, wl_card.REQUIRED, tail0)
+        + _sec(wl_card.RELOCS, wl_card.REQUIRED, rel_payload)
+        + _sec(wl_card.EDITS, wl_card.REQUIRED, bytes(edits_buf))
+    )
+    init_offs = list(getattr(p0, 'init_offsets', ()))
+    if init_offs:
+        body += _sec(wl_card.INIT, wl_card.REQUIRED, struct.pack(f'<{len(init_offs)}I', *init_offs))
+    crc32 = zlib.crc32(body) & 0xFFFFFFFF
+    header = wl_card.HEADER.pack(wl_card.MAGIC, wl_card.FORMAT, resident_id, wl_card.LINK_BASE, len(body), crc32)
+    blob = header + body
+
+    meta = dict(
+        file='Z50/WL.PATCH',
+        size=len(blob),
+        sha256=hashlib.sha256(blob).hexdigest(),
+        resident_id=hex(resident_id),
+        link_base=hex(wl_card.LINK_BASE),
+        tail_size=len(tail0),
+        tail_relocs=len(tail_relocs),
+        edits_count=len(card_edits),
+        init_count=len(init_offs),
+        body_crc32=hex(crc32),
+        relocation_3base_verified=True,
+        features=info,
+        edits=[dict(address=hex(ce.address), size=len(ce.replacement), relocs=len(ce.relocs), name=ce.name) for ce in card_edits],
+    )
+    return blob, meta
+
+
+def main() -> int:
+    print('=== Building Nikon Z50 C 2.60 SD-Card Kit ===')
+    eg_raw = Z50_EG_PATH.read_bytes()
+    image = Z50StockImage(eg_raw)
+    profile = _z50_complete_loader_profile()
+
+    # Safety check: loader_cell must be zero & unreferenced in stock EG
+    assert image.words(Z50_LOADER_CELL, 1) == (0,), 'Z50_LOADER_CELL is not zero!'
+    assert eg_raw.find(struct.pack('<I', Z50_LOADER_CELL)) < 0, 'Z50_LOADER_CELL is referenced!'
+
+    eg_out, res_report = build_resident_eg(image, profile)
+    rid = int(res_report['resident_id'], 16)
+    patch_blob, patch_meta = build_card_patch(image, profile, rid)
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / 'Z50').mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / 'EG163026.BIN').write_bytes(eg_out)
+    (OUT_DIR / 'EG163026.json').write_text(json.dumps(res_report, indent=2), encoding='utf-8')
+    (OUT_DIR / 'Z50' / 'WL.PATCH').write_bytes(patch_blob)
+    (OUT_DIR / 'Z50' / 'WL.PATCH.json').write_text(json.dumps(patch_meta, indent=2), encoding='utf-8')
+
+    print(f'  EG163026.BIN   : {len(eg_out):,} bytes (+{len(eg_out)-len(eg_raw):,} vs stock), CRC-16 OK, sha256={res_report["output_sha256"][:16]}...')
+    print(f'  resident_id    : {res_report["resident_id"]}')
+    print(f'  Z50/WL.PATCH   : {len(patch_blob):,} bytes, tail={patch_meta["tail_size"]}B, relocs={patch_meta["tail_relocs"]}, edits={patch_meta["edits_count"]}, 3-base verified!')
+    print(f'  Included       : {", ".join(patch_meta["features"].keys())}')
+    print(f'  Output dir     : {OUT_DIR}')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
