@@ -1,0 +1,2492 @@
+{
+  "custom-disp": {
+    "files": [
+      "liveview/custom_disp.py",
+      "liveview/full_info_windows.py",
+      "liveview/full_info.py"
+    ],
+    "total": 13,
+    "unique": 0,
+    "multi": 0,
+    "miss": 13,
+    "sites": [
+      {
+        "name": "HIST_DRAW_SITE",
+        "z30": "0x103245fe",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1044ff70",
+        "z30": "0x1044ff70",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1036e8b4",
+        "z30": "0x1036e8b4",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325878",
+        "z30": "0x10325878",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_103258aa",
+        "z30": "0x103258aa",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325a8c",
+        "z30": "0x10325a8c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325af6",
+        "z30": "0x10325af6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325b5e",
+        "z30": "0x10325b5e",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325bac",
+        "z30": "0x10325bac",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325be6",
+        "z30": "0x10325be6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10325c28",
+        "z30": "0x10325c28",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1032886c",
+        "z30": "0x1032886c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CYCLE_SITE",
+        "z30": "0x10372536",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "red-night": {
+    "files": [
+      "liveview/red_night.py",
+      "liveview/red_night_ui.py"
+    ],
+    "total": 3,
+    "unique": 2,
+    "multi": 0,
+    "miss": 1,
+    "sites": [
+      {
+        "name": "addr_1028a05c",
+        "z30": "0x1028a05c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102684f8"
+        ]
+      },
+      {
+        "name": "COMPUTE_LCD_GAMMA",
+        "z30": "0x10281b4c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "DISP_SET_RGB_GAMMA_RESUME",
+        "z30": "0x1028a064",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10268500"
+        ]
+      }
+    ]
+  },
+  "starlight": {
+    "files": [
+      "liveview/starlight.py"
+    ],
+    "total": 3,
+    "unique": 1,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "CALLER",
+        "z30": "0x10117c30",
+        "status": "UNIQUE",
+        "method": "MASK(12i)",
+        "z50": [
+          "0x1010d9c0"
+        ]
+      },
+      {
+        "name": "addr_10117edc",
+        "z30": "0x10117edc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_101e3914",
+        "z30": "0x101e3914",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "shutter-sound": {
+    "files": [
+      "sound/shutter_sound.py",
+      "sound/audio.py",
+      "sound/settings.py"
+    ],
+    "total": 12,
+    "unique": 12,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "CACHE_CLEAN",
+        "z30": "0x10204b0c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101db010"
+        ]
+      },
+      {
+        "name": "CACHE_CLEAN_INVALIDATE",
+        "z30": "0x10204b7c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101db080"
+        ]
+      },
+      {
+        "name": "addr_10199bdc",
+        "z30": "0x10199bdc",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10172fb4"
+        ]
+      },
+      {
+        "name": "addr_102c89ee",
+        "z30": "0x102c89ee",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1029247e"
+        ]
+      },
+      {
+        "name": "addr_10199c40",
+        "z30": "0x10199c40",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10173018"
+        ]
+      },
+      {
+        "name": "addr_1033829e",
+        "z30": "0x1033829e",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102e3642"
+        ]
+      },
+      {
+        "name": "addr_103382a2",
+        "z30": "0x103382a2",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102e3646"
+        ]
+      },
+      {
+        "name": "addr_10338414",
+        "z30": "0x10338414",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x102e37b8"
+        ]
+      },
+      {
+        "name": "addr_1033832e",
+        "z30": "0x1033832e",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x102e36d2"
+        ]
+      },
+      {
+        "name": "addr_10211f4c",
+        "z30": "0x10211f4c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10172348"
+        ]
+      },
+      {
+        "name": "addr_10096ca0",
+        "z30": "0x10096ca0",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100a9c74"
+        ]
+      },
+      {
+        "name": "addr_10211f5e",
+        "z30": "0x10211f5e",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1017235a"
+        ]
+      }
+    ]
+  },
+  "m900": {
+    "files": [
+      "photo/long_exposure.py"
+    ],
+    "total": 1,
+    "unique": 1,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "GETTER",
+        "z30": "0x100f303c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100c487c"
+        ]
+      }
+    ]
+  },
+  "mtp-fast": {
+    "files": [
+      "connect/mtp_fast.py"
+    ],
+    "total": 4,
+    "unique": 4,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "BUILDER",
+        "z30": "0x1059e1b8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1053c0dc"
+        ]
+      },
+      {
+        "name": "HANDLE_TO_FILE",
+        "z30": "0x10336526",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1035139a"
+        ]
+      },
+      {
+        "name": "ACQUIRE_RECORD",
+        "z30": "0x10461e40",
+        "status": "UNIQUE",
+        "method": "MASK(12i)",
+        "z50": [
+          "0x103537b0"
+        ]
+      },
+      {
+        "name": "RELEASE_RECORD",
+        "z30": "0x10461b20",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10353490"
+        ]
+      }
+    ]
+  },
+  "video-rot": {
+    "files": [
+      "video/rotation.py"
+    ],
+    "total": 6,
+    "unique": 5,
+    "multi": 0,
+    "miss": 1,
+    "sites": [
+      {
+        "name": "MATRIX_ADDRESS",
+        "z30": "0x102ede28",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102c3904"
+        ]
+      },
+      {
+        "name": "GET_ORIENTATION",
+        "z30": "0x1021b5f6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CONFIGURE",
+        "z30": "0x102ef402",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102c4eda"
+        ]
+      },
+      {
+        "name": "CONFIGURE_ERROR",
+        "z30": "0x102ef448",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102c4f20"
+        ]
+      },
+      {
+        "name": "VIDEO_MATRIX_COPY",
+        "z30": "0x102ee81e",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x102c42fa"
+        ]
+      },
+      {
+        "name": "MEMCPY",
+        "z30": "0x10199cf0",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1017306c"
+        ]
+      }
+    ]
+  },
+  "bitrate-slowmo-uncap": {
+    "files": [
+      "video/bitrate.py"
+    ],
+    "total": 4,
+    "unique": 1,
+    "multi": 0,
+    "miss": 3,
+    "sites": [
+      {
+        "name": "MODE_LITERAL",
+        "z30": "0x10355798",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10290428",
+        "z30": "0x10290428",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1029023a",
+        "z30": "0x1029023a",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_102a1fe6",
+        "z30": "0x102a1fe6",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1026e192"
+        ]
+      }
+    ]
+  },
+  "aspect-profiles": {
+    "files": [
+      "aspect/native_lv.py",
+      "aspect/frame.py",
+      "aspect/raw_playback.py",
+      "aspect/xmp_crop.py"
+    ],
+    "total": 12,
+    "unique": 6,
+    "multi": 0,
+    "miss": 6,
+    "sites": [
+      {
+        "name": "GET",
+        "z30": "0x10465984",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041e0f4"
+        ]
+      },
+      {
+        "name": "ELBY_FILL",
+        "z30": "0x10145752",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "LV_CROP_TBL",
+        "z30": "0x101449ce",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x10125248"
+        ]
+      },
+      {
+        "name": "ELBR",
+        "z30": "0x1020c1d0",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101e62ec"
+        ]
+      },
+      {
+        "name": "FIT_WRAP",
+        "z30": "0x1018af6c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "LV_MSG",
+        "z30": "0x1018ca30",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "PACK_SITE",
+        "z30": "0x103488b2",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "zero",
+        "z30": "0x10340b36",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x1031f3a2"
+        ]
+      },
+      {
+        "name": "CLOSE_SITE",
+        "z30": "0x101b86b4",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CLOSE_TEXT",
+        "z30": "0x101b8a04",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10199428"
+        ]
+      },
+      {
+        "name": "APPEND",
+        "z30": "0x101b86cc",
+        "status": "UNIQUE",
+        "method": "MASK(12i)",
+        "z50": [
+          "0x101992e4"
+        ]
+      },
+      {
+        "name": "CONTINUE",
+        "z30": "0x101b86bc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "photo-zebra": {
+    "files": [
+      "photo/zebra.py",
+      "photo/fn_zebra.py"
+    ],
+    "total": 14,
+    "unique": 3,
+    "multi": 0,
+    "miss": 11,
+    "sites": [
+      {
+        "name": "BUILDER",
+        "z30": "0x1044f3c2",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1044f398",
+        "z30": "0x1044f398",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1040d04a"
+        ]
+      },
+      {
+        "name": "addr_101777ec",
+        "z30": "0x101777ec",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10177916",
+        "z30": "0x10177916",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1044f42c",
+        "z30": "0x1044f42c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1017780c",
+        "z30": "0x1017780c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10177938",
+        "z30": "0x10177938",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10177820",
+        "z30": "0x10177820",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1017794c",
+        "z30": "0x1017794c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10164526",
+        "z30": "0x10164526",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1014a168"
+        ]
+      },
+      {
+        "name": "MODE_LITERAL",
+        "z30": "0x103696b0",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "SET",
+        "z30": "0x10465984",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041e0f4"
+        ]
+      },
+      {
+        "name": "ACTION_FILTER",
+        "z30": "0x103598ae",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "ACTION_FILTER_HOOK",
+        "z30": "0x103598ba",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "imenu-page2": {
+    "files": [
+      "photo/imenu_page2.py"
+    ],
+    "total": 14,
+    "unique": 8,
+    "multi": 0,
+    "miss": 6,
+    "sites": [
+      {
+        "name": "SET",
+        "z30": "0x10465984",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041e0f4"
+        ]
+      },
+      {
+        "name": "CURRENT",
+        "z30": "0x1042b52a",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "GRID_SUBSTATE",
+        "z30": "0x103e44bc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "REBUILD",
+        "z30": "0x103de6be",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10396236"
+        ]
+      },
+      {
+        "name": "UP",
+        "z30": "0x103df600",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "DOWN",
+        "z30": "0x103df620",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "DOWN_HOOK",
+        "z30": "0x103df626",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "DOWN_EQ7",
+        "z30": "0x103df642",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "BUILD",
+        "z30": "0x1042c76e",
+        "status": "UNIQUE",
+        "method": "MASK(12i)",
+        "z50": [
+          "0x103e6902"
+        ]
+      },
+      {
+        "name": "F1_MOVE",
+        "z30": "0x103d2e5a",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10358e88"
+        ]
+      },
+      {
+        "name": "F1_ICONS",
+        "z30": "0x103d301c",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1035904a"
+        ]
+      },
+      {
+        "name": "ACTIVE_PAGE",
+        "z30": "0x1046109a",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041e094"
+        ]
+      },
+      {
+        "name": "LOOKUP",
+        "z30": "0x103d2cda",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x10358d08"
+        ]
+      },
+      {
+        "name": "F1_UP",
+        "z30": "0x103d84d0",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1035ddae"
+        ]
+      }
+    ]
+  },
+  "wifi-5ghz": {
+    "files": [
+      "connect/wifi_5ghz.py"
+    ],
+    "total": 1,
+    "unique": 0,
+    "multi": 0,
+    "miss": 1,
+    "sites": [
+      {
+        "name": "TABLE_LITERAL",
+        "z30": "0x101f51ec",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "skin-soften": {
+    "files": [
+      "photo/skin_soften.py",
+      "photo/skin_soften_payload.py"
+    ],
+    "total": 3,
+    "unique": 1,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "DETECT_SITE",
+        "z30": "0x101944b0",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "DETECT_RETURN",
+        "z30": "0x101944b8",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10096ee6",
+        "z30": "0x10096ee6",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100a9eba"
+        ]
+      }
+    ]
+  },
+  "soft-focus": {
+    "files": [
+      "photo/soft_focus.py",
+      "photo/soft_focus_payload.py"
+    ],
+    "total": 1,
+    "unique": 1,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "addr_10096ee6",
+        "z30": "0x10096ee6",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100a9eba"
+        ]
+      }
+    ]
+  },
+  "photo-lut": {
+    "files": [
+      "photo/photo_lut.py",
+      "lut/core.py",
+      "photo/color_badge.py"
+    ],
+    "total": 14,
+    "unique": 8,
+    "multi": 0,
+    "miss": 6,
+    "sites": [
+      {
+        "name": "RTOS_SLEEP",
+        "z30": "0x1021994a",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x10172d3e"
+        ]
+      },
+      {
+        "name": "CACHE_CLEAN_INVALIDATE",
+        "z30": "0x10204b7c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101db080"
+        ]
+      },
+      {
+        "name": "CACHE_CLEAN",
+        "z30": "0x10204b0c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101db010"
+        ]
+      },
+      {
+        "name": "FS_OPEN",
+        "z30": "0x102c89c4",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10292454"
+        ]
+      },
+      {
+        "name": "FS_READ",
+        "z30": "0x102c8a3a",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x102924ca"
+        ]
+      },
+      {
+        "name": "FS_SEEK",
+        "z30": "0x102c8a98",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10292528"
+        ]
+      },
+      {
+        "name": "FS_CLOSE",
+        "z30": "0x102c89ee",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1029247e"
+        ]
+      },
+      {
+        "name": "POOL_INACTIVE",
+        "z30": "0x100cc4f2",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "POOL_ALLOC",
+        "z30": "0x100cc512",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "POOL_FREE",
+        "z30": "0x100cc588",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "POOL_AVAIL",
+        "z30": "0x100cc63c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "POOL_IS_EMPTY",
+        "z30": "0x100cc704",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "POOL_TEARDOWN",
+        "z30": "0x100cc710",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "LV_COMMIT",
+        "z30": "0x100aa664",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x100bd9c8"
+        ]
+      }
+    ]
+  },
+  "film-grain": {
+    "files": [
+      "photo/film_grain.py",
+      "photo/film_grain_payload.py"
+    ],
+    "total": 4,
+    "unique": 2,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "CRD_SITE",
+        "z30": "0x101b86b4",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CRD_CLOSE",
+        "z30": "0x101b8a04",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10199428"
+        ]
+      },
+      {
+        "name": "CRD_APPEND",
+        "z30": "0x101b86cc",
+        "status": "UNIQUE",
+        "method": "MASK(12i)",
+        "z50": [
+          "0x101992e4"
+        ]
+      },
+      {
+        "name": "CRD_ELEMENT",
+        "z30": "0x101b86de",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "date-stamp": {
+    "files": [
+      "photo/date_stamp.py"
+    ],
+    "total": 4,
+    "unique": 3,
+    "multi": 0,
+    "miss": 1,
+    "sites": [
+      {
+        "name": "ENCODE_GATEWAY",
+        "z30": "0x10096ee6",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100a9eba"
+        ]
+      },
+      {
+        "name": "CALL_SITES",
+        "z30": "0x100a6198",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CACHE_INVALIDATE",
+        "z30": "0x10204b48",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101db04c"
+        ]
+      },
+      {
+        "name": "CACHE_CLEAN",
+        "z30": "0x10204b0c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101db010"
+        ]
+      }
+    ]
+  },
+  "portrait-ui": {
+    "files": [
+      "portrait/layout.py",
+      "portrait/menu.py"
+    ],
+    "total": 14,
+    "unique": 12,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "RECT",
+        "z30": "0x1047743c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1045ceb0"
+        ]
+      },
+      {
+        "name": "CLEAR",
+        "z30": "0x1047797e",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045d3f2"
+        ]
+      },
+      {
+        "name": "FRAME",
+        "z30": "0x104777fc",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1045d270"
+        ]
+      },
+      {
+        "name": "IMAGE",
+        "z30": "0x10477c9c",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045d710"
+        ]
+      },
+      {
+        "name": "IMAGE2",
+        "z30": "0x104787f2",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045e266"
+        ]
+      },
+      {
+        "name": "IMAGE3",
+        "z30": "0x10479022",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045ea96"
+        ]
+      },
+      {
+        "name": "TEXT_CALL",
+        "z30": "0x1054e648",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x105087ac"
+        ]
+      },
+      {
+        "name": "LOAD_MATRIX",
+        "z30": "0x1050a336",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x104e1dd6"
+        ]
+      },
+      {
+        "name": "ORIENTATION",
+        "z30": "0x1021b5f6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "REFRESH_REQUEST",
+        "z30": "0x1032431c",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x103fa7fe"
+        ]
+      },
+      {
+        "name": "REDRAW",
+        "z30": "0x10453fac",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10412728"
+        ]
+      },
+      {
+        "name": "TRAVERSE_EXPECTED",
+        "z30": "0x102bd3ba",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x102acaea"
+        ]
+      },
+      {
+        "name": "REDRAW_NOW",
+        "z30": "0x10454226",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x104129a2"
+        ]
+      },
+      {
+        "name": "FULL_PAGE_REDRAW",
+        "z30": "0x1030b026",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "gyro-evr": {
+    "files": [
+      "gyro/evr.py",
+      "gyro/payload.py",
+      "gyro/imu_embedding.py"
+    ],
+    "total": 9,
+    "unique": 4,
+    "multi": 0,
+    "miss": 5,
+    "sites": [
+      {
+        "name": "addr_1015e6e4",
+        "z30": "0x1015e6e4",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "HOLDER_LITERALS",
+        "z30": "0x102cb3c0",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "RECORDER_LITERAL",
+        "z30": "0x102adaa4",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CTX_FN",
+        "z30": "0x102cb48e",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10294fe2"
+        ]
+      },
+      {
+        "name": "OPEN_CALL",
+        "z30": "0x102caaf6",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1029464a"
+        ]
+      },
+      {
+        "name": "OPEN_NEXT",
+        "z30": "0x102ca4c8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1029401c"
+        ]
+      },
+      {
+        "name": "FRAME_SITE",
+        "z30": "0x1015e6da",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "FRAME_ROUTINE",
+        "z30": "0x104762a8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10387454"
+        ]
+      },
+      {
+        "name": "FRAME_RESUME",
+        "z30": "0x1015e6f6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "3d-tracking": {
+    "files": [
+      "tracking3d/tracking.py",
+      "tracking3d/boxes.py"
+    ],
+    "total": 11,
+    "unique": 6,
+    "multi": 2,
+    "miss": 3,
+    "sites": [
+      {
+        "name": "ENTER_TRACKING_MODE",
+        "z30": "0x1045a1ae",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x10410858"
+        ]
+      },
+      {
+        "name": "SITE",
+        "z30": "0x101944b0",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "RETURN",
+        "z30": "0x101944b8",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "GET_SETTING",
+        "z30": "0x10465984",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041e0f4"
+        ]
+      },
+      {
+        "name": "TOUCH_TRACK",
+        "z30": "0x10466586",
+        "status": "MULTI",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10410e10",
+          "0x1041ecfe"
+        ]
+      },
+      {
+        "name": "LEAVE_TRACKING",
+        "z30": "0x1045a21c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "RENDER_SITE",
+        "z30": "0x104785d8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1045e04c"
+        ]
+      },
+      {
+        "name": "VG_SETIV",
+        "z30": "0x1050a47c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x104e1f1c"
+        ]
+      },
+      {
+        "name": "CLIP_RESET",
+        "z30": "0x10476f92",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1045ca06"
+        ]
+      },
+      {
+        "name": "FILL",
+        "z30": "0x1047743c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1045ceb0"
+        ]
+      },
+      {
+        "name": "VG_FILL_PATH",
+        "z30": "0x1050ad82",
+        "status": "MULTI",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x104e2632",
+          "0x104e2822",
+          "0x104e2858"
+        ]
+      }
+    ]
+  },
+  "af-frame-colour": {
+    "files": [
+      "photo/af_frame_colour.py"
+    ],
+    "total": 2,
+    "unique": 0,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "addr_1039c930",
+        "z30": "0x1039c930",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1039cc14",
+        "z30": "0x1039cc14",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "af-jump-confirm": {
+    "files": [
+      "photo/af_jump_confirm.py",
+      "photo/af_jump_confirm_payload.py"
+    ],
+    "total": 2,
+    "unique": 0,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "SITE",
+        "z30": "0x101b2518",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_101b3bc8",
+        "z30": "0x101b3bc8",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "af-tracker": {
+    "files": [
+      "photo/af_tracker.py",
+      "photo/af_tracker_payload.py"
+    ],
+    "total": 4,
+    "unique": 4,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "POOL_ALLOC",
+        "z30": "0x10211f4c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10172348"
+        ]
+      },
+      {
+        "name": "POOL_FREE",
+        "z30": "0x10211f5e",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1017235a"
+        ]
+      },
+      {
+        "name": "MEMCPY",
+        "z30": "0x10199bdc",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10172fb4"
+        ]
+      },
+      {
+        "name": "BZERO",
+        "z30": "0x10199c40",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10173018"
+        ]
+      }
+    ]
+  },
+  "focus-lock": {
+    "files": [
+      "photo/focus_lock.py",
+      "photo/focus_lock_payload.py"
+    ],
+    "total": 3,
+    "unique": 3,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "DRAW_SITE",
+        "z30": "0x103bc4d0",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1045b720"
+        ]
+      },
+      {
+        "name": "IMAGE",
+        "z30": "0x10477c9c",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045d710"
+        ]
+      },
+      {
+        "name": "addr_100f7cc4",
+        "z30": "0x100f7cc4",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1010244c"
+        ]
+      }
+    ]
+  },
+  "iso-double-click": {
+    "files": [
+      "photo/iso_double_click.py"
+    ],
+    "total": 4,
+    "unique": 3,
+    "multi": 0,
+    "miss": 1,
+    "sites": [
+      {
+        "name": "DEQUEUE",
+        "z30": "0x102f1412",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x102eff4e"
+        ]
+      },
+      {
+        "name": "DEQUEUE_RETURN",
+        "z30": "0x1021cd56",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10172dce"
+        ]
+      },
+      {
+        "name": "SET",
+        "z30": "0x10465984",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041e0f4"
+        ]
+      },
+      {
+        "name": "LOCKED",
+        "z30": "0x104bacbc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "focal-length": {
+    "files": [
+      "photo/focal_length.py"
+    ],
+    "total": 4,
+    "unique": 1,
+    "multi": 0,
+    "miss": 3,
+    "sites": [
+      {
+        "name": "camera",
+        "z30": "0x1032ac3e",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "SITE",
+        "z30": "0x1032ac50",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "RESUME",
+        "z30": "0x1032ac58",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "GATE",
+        "z30": "0x10326238",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x103fc68a"
+        ]
+      }
+    ]
+  },
+  "nef-menu": {
+    "files": [
+      "nef/compression.py",
+      "nef/menu.py"
+    ],
+    "total": 12,
+    "unique": 2,
+    "multi": 0,
+    "miss": 10,
+    "sites": [
+      {
+        "name": "addr_101e77b8",
+        "z30": "0x101e77b8",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101d0210"
+        ]
+      },
+      {
+        "name": "addr_10143468",
+        "z30": "0x10143468",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_101434b6",
+        "z30": "0x101434b6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_101536a0",
+        "z30": "0x101536a0",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10153a06",
+        "z30": "0x10153a06",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1015f956",
+        "z30": "0x1015f956",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "resume",
+        "z30": "0x101e77c0",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101d0218"
+        ]
+      },
+      {
+        "name": "resume",
+        "z30": "0x101536a8",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "resume",
+        "z30": "0x10153a12",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "resume",
+        "z30": "0x1015f960",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "address",
+        "z30": "0x101436c2",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "resume",
+        "z30": "0x101436cc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "pre-capture": {
+    "files": [
+      "research/precapture_core.py",
+      "research/precapture_capture.py",
+      "research/precapture_payload.py"
+    ],
+    "total": 12,
+    "unique": 7,
+    "multi": 0,
+    "miss": 5,
+    "sites": [
+      {
+        "name": "addr_10199c40",
+        "z30": "0x10199c40",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10173018"
+        ]
+      },
+      {
+        "name": "addr_10199d78",
+        "z30": "0x10199d78",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101730f4"
+        ]
+      },
+      {
+        "name": "addr_10219876",
+        "z30": "0x10219876",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10172c6a"
+        ]
+      },
+      {
+        "name": "addr_10199cd6",
+        "z30": "0x10199cd6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10199c90",
+        "z30": "0x10199c90",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10172e14"
+        ]
+      },
+      {
+        "name": "addr_10199cdc",
+        "z30": "0x10199cdc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1021994a",
+        "z30": "0x1021994a",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x10172d3e"
+        ]
+      },
+      {
+        "name": "addr_101e389c",
+        "z30": "0x101e389c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10188776",
+        "z30": "0x10188776",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101658d2"
+        ]
+      },
+      {
+        "name": "addr_1020bb8a",
+        "z30": "0x1020bb8a",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10061064",
+        "z30": "0x10061064",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1005f34c"
+        ]
+      },
+      {
+        "name": "addr_1020a630",
+        "z30": "0x1020a630",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "live-photo": {
+    "files": [
+      "research/live_photo.py",
+      "research/live_photo_payload.py"
+    ],
+    "total": 12,
+    "unique": 7,
+    "multi": 0,
+    "miss": 5,
+    "sites": [
+      {
+        "name": "LEAVE",
+        "z30": "0x10099434",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "TIMER",
+        "z30": "0x10145fc0",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_100edf18",
+        "z30": "0x100edf18",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10130568"
+        ]
+      },
+      {
+        "name": "addr_100a6e8c",
+        "z30": "0x100a6e8c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x100ba2e0"
+        ]
+      },
+      {
+        "name": "addr_102c9b8e",
+        "z30": "0x102c9b8e",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1029360c"
+        ]
+      },
+      {
+        "name": "addr_102c9db8",
+        "z30": "0x102c9db8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10293836"
+        ]
+      },
+      {
+        "name": "addr_10099228",
+        "z30": "0x10099228",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x100ac426"
+        ]
+      },
+      {
+        "name": "addr_1009adbc",
+        "z30": "0x1009adbc",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1009a9e8",
+        "z30": "0x1009a9e8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100adbfa"
+        ]
+      },
+      {
+        "name": "addr_1009af26",
+        "z30": "0x1009af26",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1009eb34",
+        "z30": "0x1009eb34",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_100e696c",
+        "z30": "0x100e696c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x100f61d8"
+        ]
+      }
+    ]
+  },
+  "open-gate": {
+    "files": [
+      "research/open_gate.py",
+      "research/native_og.py"
+    ],
+    "total": 12,
+    "unique": 8,
+    "multi": 0,
+    "miss": 4,
+    "sites": [
+      {
+        "name": "MARGINS",
+        "z30": "0x100ef10e",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "TILE_LIST",
+        "z30": "0x100ef90e",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100f7c5a"
+        ]
+      },
+      {
+        "name": "ENCODE",
+        "z30": "0x102c9b84",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10293602"
+        ]
+      },
+      {
+        "name": "MUX",
+        "z30": "0x102ef40c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102c4ee4"
+        ]
+      },
+      {
+        "name": "LEVEL",
+        "z30": "0x102dfc46",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102aa8fa"
+        ]
+      },
+      {
+        "name": "COVER",
+        "z30": "0x1009f888",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x100b2f44"
+        ]
+      },
+      {
+        "name": "MONITOR",
+        "z30": "0x100e6e0c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10127c8e"
+        ]
+      },
+      {
+        "name": "DETECT_START",
+        "z30": "0x100ab43a",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "SUBJECTS",
+        "z30": "0x100ab904",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "SUBJECT_POINT",
+        "z30": "0x10196328",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "DECODED_UV",
+        "z30": "0x1055edb8",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10518998"
+        ]
+      },
+      {
+        "name": "RESTART_FLAG",
+        "z30": "0x1053fe78",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x104f1664"
+        ]
+      }
+    ]
+  },
+  "oversampled-1080p": {
+    "files": [
+      "research/oversampled_1080p.py",
+      "research/oversampled_copy.py"
+    ],
+    "total": 14,
+    "unique": 9,
+    "multi": 0,
+    "miss": 5,
+    "sites": [
+      {
+        "name": "SIZE_LOOKUP_BFF2",
+        "z30": "0x1020bff2",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101e610e"
+        ]
+      },
+      {
+        "name": "SIZE_LOOKUP_BFFC",
+        "z30": "0x1020bffc",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101e6118"
+        ]
+      },
+      {
+        "name": "SIZE_LOOKUP_C006",
+        "z30": "0x1020c006",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101e6122"
+        ]
+      },
+      {
+        "name": "POOL_SITES",
+        "z30": "0x101469aa",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x101272e6"
+        ]
+      },
+      {
+        "name": "TRACE_SITE",
+        "z30": "0x1024c1a8",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "MODE0_SITE",
+        "z30": "0x1024e3be",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "JOB_SITE",
+        "z30": "0x100ef886",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "GATE",
+        "z30": "0x10099434",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "EXPAND",
+        "z30": "0x1009a9e8",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x100adbfa"
+        ]
+      },
+      {
+        "name": "SUBMIT",
+        "z30": "0x1009ed7c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "ENCODE",
+        "z30": "0x102c9b84",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10293602"
+        ]
+      },
+      {
+        "name": "LEVEL",
+        "z30": "0x102dfc46",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102aa8fa"
+        ]
+      },
+      {
+        "name": "MUX",
+        "z30": "0x102ef40c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102c4ee4"
+        ]
+      },
+      {
+        "name": "NCLX",
+        "z30": "0x102fef34",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x102ce518"
+        ]
+      }
+    ]
+  },
+  "battery-percent": {
+    "files": [
+      "photo/battery_percent.py"
+    ],
+    "total": 4,
+    "unique": 4,
+    "multi": 0,
+    "miss": 0,
+    "sites": [
+      {
+        "name": "SITE",
+        "z30": "0x103bc4d0",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1045b720"
+        ]
+      },
+      {
+        "name": "IMAGE",
+        "z30": "0x10477c9c",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045d710"
+        ]
+      },
+      {
+        "name": "RECT",
+        "z30": "0x1047743c",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1045ceb0"
+        ]
+      },
+      {
+        "name": "CLEAR",
+        "z30": "0x1047797e",
+        "status": "UNIQUE",
+        "method": "EXACT(24B)",
+        "z50": [
+          "0x1045d3f2"
+        ]
+      }
+    ]
+  },
+  "net-priority": {
+    "files": [
+      "connect/net_priority.py",
+      "connect/net_priority_payload.py"
+    ],
+    "total": 0,
+    "unique": 0,
+    "multi": 0,
+    "miss": 0,
+    "sites": []
+  },
+  "af-priority": {
+    "files": [
+      "photo/af_priority.py"
+    ],
+    "total": 0,
+    "unique": 0,
+    "multi": 0,
+    "miss": 0,
+    "sites": []
+  },
+  "subject-shield": {
+    "files": [
+      "photo/subject_shield.py",
+      "photo/subject_shield_payload.py"
+    ],
+    "total": 3,
+    "unique": 0,
+    "multi": 0,
+    "miss": 3,
+    "sites": [
+      {
+        "name": "SITE",
+        "z30": "0x101ac8f6",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "CALL_SITE",
+        "z30": "0x1012d632",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_101acb28",
+        "z30": "0x101acb28",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "track-recover": {
+    "files": [
+      "photo/track_recover.py",
+      "photo/track_recover_payload.py"
+    ],
+    "total": 4,
+    "unique": 2,
+    "multi": 0,
+    "miss": 2,
+    "sites": [
+      {
+        "name": "MATCHER",
+        "z30": "0x100ac81c",
+        "status": "UNIQUE",
+        "method": "MASK(10i)",
+        "z50": [
+          "0x100c3076"
+        ]
+      },
+      {
+        "name": "addr_100ac7e8",
+        "z30": "0x100ac7e8",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1019a3e2",
+        "z30": "0x1019a3e2",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x101066ea"
+        ]
+      },
+      {
+        "name": "addr_100ac82a",
+        "z30": "0x100ac82a",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  },
+  "menu-framework": {
+    "files": [
+      "menu/framework.py",
+      "menu/tab.py",
+      "menu/page.py",
+      "menu/images.py"
+    ],
+    "total": 14,
+    "unique": 7,
+    "multi": 0,
+    "miss": 7,
+    "sites": [
+      {
+        "name": "addr_1045e33c",
+        "z30": "0x1045e33c",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_104571fe",
+        "z30": "0x104571fe",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x1041468a"
+        ]
+      },
+      {
+        "name": "addr_10072592",
+        "z30": "0x10072592",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1006bede",
+        "z30": "0x1006bede",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_1006be90",
+        "z30": "0x1006be90",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_103ce804",
+        "z30": "0x103ce804",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "addr_10475a58",
+        "z30": "0x10475a58",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10386c88"
+        ]
+      },
+      {
+        "name": "addr_10454efe",
+        "z30": "0x10454efe",
+        "status": "UNIQUE",
+        "method": "MASK(16i)",
+        "z50": [
+          "0x10413658"
+        ]
+      },
+      {
+        "name": "addr_10454f5a",
+        "z30": "0x10454f5a",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x104136b4"
+        ]
+      },
+      {
+        "name": "ICON_SET_LITERALS",
+        "z30": "0x1045e958",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      },
+      {
+        "name": "IMAGE_LOOKUP",
+        "z30": "0x104ed4e2",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x1046323a"
+        ]
+      },
+      {
+        "name": "IMAGE_LOOKUP_END",
+        "z30": "0x104ed52e",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10463286"
+        ]
+      },
+      {
+        "name": "IMAGE_CLAMP",
+        "z30": "0x104ed418",
+        "status": "UNIQUE",
+        "method": "EXACT(32B)",
+        "z50": [
+          "0x10463170"
+        ]
+      },
+      {
+        "name": "STRIP_LITERAL",
+        "z30": "0x1045daec",
+        "status": "MISS",
+        "method": "NONE",
+        "z50": []
+      }
+    ]
+  }
+}
