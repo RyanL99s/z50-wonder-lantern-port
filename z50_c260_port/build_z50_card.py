@@ -271,14 +271,24 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     info = {}
 
     # 1. bitrate-slowmo-uncap (HIGH rows @ 0x106459CC, 512/512B identical to Z30!)
+    #    Safety cap per n510z/z50-firmware-re: avoid >= 180 Mbps on Z50 hardware!
+    Z50_SAFE_BITRATES_MBPS = {
+        **z30_bitrate.BITRATES_MBPS,
+        '4K 30p HIGH': (168, 144),
+        '4K 25p HIGH': (168, 144),
+        '4K 24p HIGH': (168, 144),
+    }
     changed_br = {}
-    for mode, pair in z30_bitrate.BITRATES_MBPS.items():
+    for mode, pair in Z50_SAFE_BITRATES_MBPS.items():
         off = z30_bitrate.RECORDS[mode] * z30_bitrate.RECORD + z30_bitrate.RATES
         exp = z30_bitrate.rates(z30_bitrate.STOCK_MBPS[mode])
         rep = z30_bitrate.rates(pair)
         plan.edit(Z50_BITRATE_TABLE + off, rep, f'bitrate:{mode}', exp)
         changed_br[mode] = dict(max_mbps=pair[0], avg_mbps=pair[1])
-    info['bitrate_slowmo_uncap'] = dict(table=hex(Z50_BITRATE_TABLE), rows=changed_br, slowmo_limit_ported=False)
+    info['bitrate_slowmo_uncap'] = dict(
+        table=hex(Z50_BITRATE_TABLE), rows=changed_br,
+        capped_below_180_mbps=True, slowmo_limit_ported=False,
+    )
 
     # 2. wifi-5ghz (RAM copy preserving Z50's 11 unique reserved slots!)
     raw_wifi = bytearray(image.read(Z50_WIFI_TABLE, 34 * 12))
@@ -360,18 +370,13 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     plan.edit(mtp_builder, jump(mtp_builder, mtp_stub, len(mtp_prefix)), 'mtp-fast:prop_list_object', mtp_prefix)
     info['mtp_fast'] = dict(builder=hex(mtp_builder), stub=hex(mtp_stub), count_only=hex(mtp_count_only))
 
-    # 5. grid3x3 (9-grid framing guide @ live-patch-safe ENTRY 0x1045B68E)
-    # Four 1px translucent white lines (x=240, 480; y=160, 320) via Z50 vg_rect (0x1045CEB0).
-    # Only draws when UI phase in (1,2), view_kind==0 (photo LV), draw_target==2 (OSD).
-    # Each rect descriptor: <IIIIIII = (x, y_up, w, h, rgba, 0, 0).
-    GRID_RGBA = 0x80FFFFFF
-    rects_blob = (
-        struct.pack('<7I', 240, 0, 1, 480, GRID_RGBA, 0, 0)
-        + struct.pack('<7I', 480, 0, 1, 480, GRID_RGBA, 0, 0)
-        + struct.pack('<7I', 0, 160, 720, 1, GRID_RGBA, 0, 0)
-        + struct.pack('<7I', 0, 320, 720, 1, GRID_RGBA, 0, 0)
-    )
-    rects_addr = plan.alloc(rects_blob)
+    # 5. grid3x3 (native d8 3x3 framing grid — camera-verified data-only patch!)
+    #    Matches Origami-Forever/nikon-z50-3x3-grid (6 x u16 counters: 03 00 -> 02 00).
+    #    Zero drawing hook needed; respects the stock d8 menu switch; reversible when card removed!
+    Z50_GRID_COUNT_ADDRS = (0x106627C2, 0x106627CE, 0x106627E2, 0x106627EE, 0x10662802, 0x1066280E)
+    for gaddr in Z50_GRID_COUNT_ADDRS:
+        plan.edit(gaddr, b'\x02\x00', f'grid3x3:d8_count_{gaddr:#x}', b'\x03\x00')
+    #    Keep 0x1045B68E wrapped purely as a lightweight tick caller for lazy net-priority / af-priority.
     prologue = image.read(Z50_WRAP_ENTRY, Z50_WRAP_SITE - Z50_WRAP_ENTRY)  # 146B, identical to Z30!
     grid_entry = plan.address
     grid_body_space = plan.alloc(bytes(len(prologue) + 12))
@@ -385,23 +390,19 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r0', Z50_UI_PHASE)} ldrb r0,[r0]; cmp r0,#1; beq ok_phase; cmp r0,#2; bne done;
         ok_phase:
         {c('r12', pri_tick_slot | 1)} blx r12;
-        {c('r0', Z50_VIEW_KIND)} ldrb r0,[r0]; cmp r0,#0; bne done;
-        {c('r0', Z50_DRAW_TARGET)} ldr r0,[r0]; cmp r0,#2; bne done;
-        {c('r4', rects_addr)} movs r5,#4;
-        draw_loop: mov r0,r4; {n(Z50_VG_RECT)} adds r4,#28; subs r5,#1; bne draw_loop;
         done: pop {{r4,r5}};
         add sp,#0x5c; pop {{pc}};
-    ''', plan.address, 128)
+    ''', plan.address, 64)
     grid_draw = plan.alloc(grid_draw_code)
     after = grid_entry + len(prologue)
     jlen = 8 if after % 4 == 0 else 10
     plan.put(grid_entry, prologue + jump(after, grid_draw, jlen) + bytes(12 - jlen))
     plan.edit(Z50_WRAP_ENTRY, jump(Z50_WRAP_ENTRY, grid_entry, len(Z50_WRAP_ENTRY_STOCK)),
-              'grid3x3:overlay_wrapper', Z50_WRAP_ENTRY_STOCK)
+              'pri_tick:overlay_wrapper', Z50_WRAP_ENTRY_STOCK)
     info['grid3x3'] = dict(
-        entry=hex(Z50_WRAP_ENTRY), site=hex(Z50_WRAP_SITE),
-        trampoline=hex(grid_entry), draw_stub=hex(grid_draw),
-        rects=hex(rects_addr), count=4, rgba=hex(GRID_RGBA),
+        method='native-d8-data-only (6 x u16: 3 -> 2)',
+        addresses=[hex(a) for a in Z50_GRID_COUNT_ADDRS],
+        tick_wrapper=hex(Z50_WRAP_ENTRY),
     )
 
     # 6. red-night (DISP_SET_RGB_GAMMA @ 0x102684F8, LCD_MGR @ 0xC1809E48)
