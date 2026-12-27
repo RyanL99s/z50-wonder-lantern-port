@@ -551,7 +551,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         add r1, r1, r2; lsrs r1, r1, #1;
         cmp r1, #160; bls sf_next_x;
         subs r1, #160; mul r1, r1, r8; lsrs r1, r1, #2;
-        adds r0, r0, r1; cmp r0, #255; it hi; movhi r0, #255;
+        adds r0, r0, r1; usat r0, #8, r0;
         strb r0, [r6, r7];
         sf_next_x: adds r7, #1; b sf_x;
         sf_next_y: adds r5, #1; b sf_y;
@@ -563,7 +563,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_y:
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_grain_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
-        ldr r0, [sp, #24]; cmp r0, #2; it eq; lsreq r1, r5, #1; it ne; movne r1, r5;
+        ldr r0, [sp, #24]; mov r1, r5; cmp r0, #2; bne lut_cy_ok; lsrs r1, r5, #1;
+        lut_cy_ok:
         ldr r0, [sp, #4]; ldr r2, [sp, #12]; mla r7, r1, r2, r0;
         movs r8, #0;
         lut_x:
@@ -595,7 +596,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r3, [sp, #12 + 32];
         bl lut_ycbcr_to_rgb_and_sample;
         movs r3, #77; mul r9, r0, r3; movs r3, #150; mla r9, r1, r3, r9; movs r3, #29; mla r9, r2, r3, r9;
-        lsrs r9, r9, #8; cmp r9, #255; it hi; movhi r9, #255;
+        lsrs r9, r9, #8; usat r9, #8, r9;
         strb r9, [r6, r4];
         bl rgb_to_cbcr;
         ldr r3, [sp, #12 + 76]; adds r3, r3, r0; str r3, [sp, #12 + 76];
@@ -616,7 +617,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r3, [sp, #32];
         bl lut_ycbcr_to_rgb_and_sample;
         movs r3, #77; mul r9, r0, r3; movs r3, #150; mla r9, r1, r3, r9; movs r3, #29; mla r9, r2, r3, r9;
-        lsrs r9, r9, #8; cmp r9, #255; it hi; movhi r9, #255;
+        lsrs r9, r9, #8; usat r9, #8, r9;
         strb r9, [r6, r8];
         tst r8, #1; bne lut_next_x;
         bl rgb_to_cbcr;
@@ -625,7 +626,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         strb r1, [r7, r3];
         lut_next_x: adds r8, #1; b lut_x;
         lut_next_y:
-        ldr r0, [sp, #24]; cmp r0, #2; it eq; addeq r5, r5, #2; it ne; addne r5, r5, #1;
+        ldr r0, [sp, #24]; adds r5, #1; cmp r0, #2; bne lut_y; adds r5, #1;
         b lut_y;
 
         jp_grain_pass:
@@ -645,11 +646,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         eor r9, r9, r9, lsl #5;
         ldrb r0, [r6, r7];
         cmp r0, #0; beq gr_next_x; cmp r0, #255; beq gr_next_x;
-        subs r1, r0, #128; cmp r1, #0; it lt; rsblt r1, r1, #0; rsb r1, r1, #128;
+        subs r1, r0, #128; asrs r2, r1, #31; eors r1, r1, r2; subs r1, r1, r2; rsb r1, r1, #128;
         ubfx r2, r9, #0, #8; subs r2, r2, #128;
         mul r2, r2, r8; mul r2, r2, r1; asrs r2, r2, #14;
-        adds r0, r0, r2;
-        cmp r0, #0; it lt; movlt r0, #0; cmp r0, #255; it gt; movgt r0, #255;
+        adds r0, r0, r2; usat r0, #8, r0;
         strb r0, [r6, r7];
         gr_next_x:
         adds r7, #1; b gr_x;
@@ -679,7 +679,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         st_len_ok:
         add r0, sp, #48; subs r9, r7, r0;
         ldr r0, [sp, #16]; movw r1, #320; udiv r10, r0, r1;
-        cmp r10, #1; it lo; movlo r10, #1; cmp r10, #6; it hi; movhi r10, #6;
+        cmp r10, #1; bhs st_sc_lo_ok; movs r10, #1;
+        st_sc_lo_ok: cmp r10, #6; bls st_sc_ok; movs r10, #6;
+        st_sc_ok:
         movs r0, #6; mul r0, r9, r0; mul r0, r0, r10;
         movs r1, #7; mul r1, r10, r1;
         ldr r2, [sp, #16]; subs r2, r2, r0; subs r2, r2, r10; cmp r2, #0; blt jp_clean;
@@ -709,7 +711,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         st_sy: cmp r7, r10; bhs st_blk_done;
         add r8, r5, r7;
         ldr r0, [sp, #28 + 0]; ldr r1, [sp, #28 + 8]; mla r9, r8, r1, r0;
-        ldr r0, [sp, #28 + 24]; cmp r0, #2; it eq; lsreq r1, r8, #1; it ne; movne r1, r8;
+        ldr r0, [sp, #28 + 24]; mov r1, r8; cmp r0, #2; bne st_cy_ok; lsrs r1, r8, #1;
+        st_cy_ok:
         ldr r0, [sp, #28 + 4]; ldr r2, [sp, #28 + 12]; mla r11, r1, r2, r0;
         movs r6, #0;
         st_sx: cmp r6, r10; bhs st_sy_next;
@@ -733,12 +736,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_ycbcr_to_rgb_and_sample:
         push {{r3, r9, lr}};
         mov r9, r0;
-        movw r1, #359; mul r1, r11, r1; asrs r1, r1, #8; adds r0, r9, r1;
-        cmp r0, #0; it lt; movlt r0, #0; cmp r0, #255; it gt; movgt r0, #255;
-        movs r1, #88; mul r1, r10, r1; movs r2, #183; mla r1, r11, r2, r1; asrs r1, r1, #8; subs r1, r9, r1;
-        cmp r1, #0; it lt; movlt r1, #0; cmp r1, #255; it gt; movgt r1, #255;
-        movw r2, #454; mul r2, r10, r2; asrs r2, r2, #8; adds r2, r9, r2;
-        cmp r2, #0; it lt; movlt r2, #0; cmp r2, #255; it gt; movgt r2, #255;
+        movw r1, #359; mul r1, r11, r1; asrs r1, r1, #8; adds r0, r9, r1; usat r0, #8, r0;
+        movs r1, #88; mul r1, r10, r1; movs r2, #183; mla r1, r11, r2, r1; asrs r1, r1, #8; subs r1, r9, r1; usat r1, #8, r1;
+        movw r2, #454; mul r2, r10, r2; asrs r2, r2, #8; adds r2, r9, r2; usat r2, #8, r2;
         ldr r3, [sp, #0];
         bl lut_sample;
         add sp, #4;
@@ -750,13 +750,11 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         movs r3, #43; mul r4, r0, r3; negs r4, r4;
         movs r3, #85; mul r3, r1, r3; subs r4, r4, r3;
         lsls r3, r2, #7; adds r4, r4, r3;
-        asrs r4, r4, #8; adds r4, #128;
-        cmp r4, #0; it lt; movlt r4, #0; cmp r4, #255; it gt; movgt r4, #255;
+        asrs r4, r4, #8; adds r4, #128; usat r4, #8, r4;
         lsls r3, r0, #7;
         movs r0, #107; mul r0, r1, r0; subs r3, r3, r0;
         movs r0, #21; mul r0, r2, r0; subs r3, r3, r0;
-        asrs r3, r3, #8; adds r3, #128;
-        cmp r3, #0; it lt; movlt r3, #0; cmp r3, #255; it gt; movgt r3, #255;
+        asrs r3, r3, #8; adds r3, #128; usat r3, #8, r3;
         mov r0, r4; mov r1, r3;
         pop {{r3, r4, pc}};
 
@@ -777,7 +775,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcr_y;
         jcr_c_init:
         movs r5, #0;
-        ldr r0, [sp, #20 + 24]; cmp r0, #2; itt eq; addeq r6, r6, #1; lsreq r6, r6, #1;
+        ldr r0, [sp, #20 + 24]; cmp r0, #2; bne jcr_c; adds r6, r6, #1; lsrs r6, r6, #1;
         jcr_c: cmp r5, r6; bhs jcr_done;
         ldr r0, [sp, #20 + 4]; ldr r1, [sp, #20 + 12]; mla r0, r5, r1, r0;
         ldr r1, [sp, #20 + 16]; blx r4;
@@ -810,8 +808,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         mul r2, r2, r8; mla r2, r1, r7, r2;
         rsb r8, r9, #16;
         mul r0, r0, r8; mla r0, r2, r9, r0;
-        lsrs r0, r0, #12;
-        cmp r0, #255; it hi; movhi r0, #255;
+        lsrs r0, r0, #12; usat r0, #8, r0;
         str r0, [sp, r11, lsl #2];
         adds r11, #1; cmp r11, #3; blo ls_ch;
         pop {{r0, r1, r2}};
@@ -883,7 +880,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         movs r0, #0; str r0, [r5, #4];
         {c('r0', Z50_UI_STATE)} ldrb r0, [r0]; cmp r0, #0; bne ig_done;
         movw r0, #{Z50_PHOTO_AUTO_ISO}; {n(Z50_GET_SETTING)}
-        cmp r0, #1; ite eq; moveq r1, #0; movne r1, #1;
+        cmp r0, #1; beq ig_set0; movs r1, #1; b ig_set;
+        ig_set0: movs r1, #0;
+        ig_set:
         movw r0, #{Z50_PHOTO_AUTO_ISO}; {n(Z50_SET_SETTING)}
         b ig_done;
         ig_first:
@@ -1068,8 +1067,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         st_set: {c('r1', stamp_mode_addr)} str r0, [r1];
 
         {c('r0', id_path)} bl read_1byte;
-        cmp r0, #49; ite eq; moveq r0, #1; movne r0, #0;
-        {c('r1', isodbl_state_addr)} str r0, [r1];
+        cmp r0, #49; bne id_off; movs r0, #1; b id_set;
+        id_off: movs r0, #0;
+        id_set: {c('r1', isodbl_state_addr)} str r0, [r1];
 
         {c('r0', sl_path)} bl read_1byte;
         subs r0, r0, #48; cmp r0, #1; blo sl_off; cmp r0, #3; bhi sl_off; b sl_set;
@@ -1082,8 +1082,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         np_set: {c('r1', pri_state_addr)} str r0, [r1];
 
         {c('r0', ap_path)} bl read_1byte;
-        cmp r0, #49; ite eq; moveq r0, #1; movne r0, #0;
-        {c('r1', pri_state_addr)} str r0, [r1, #8];
+        cmp r0, #49; bne ap_off; movs r0, #1; b ap_set;
+        ap_off: movs r0, #0;
+        ap_set: {c('r1', pri_state_addr)} str r0, [r1, #8];
 
         mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {c('r1', lut_path)} {n(Z50_SET_PATH)}
