@@ -14,7 +14,7 @@ Repo: `<YOUR_REPO_URL>`
 
 ### Current status (UNTESTED on physical Z50 hardware — Unicorn only!)
 - No Nikon firmware binaries are included; users build locally from their own official `Z_50_0260.bin` (SHA-256 `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`).
-- Resident loader v2.5 + WLCP Format 2 (`Z50/WL.PATCH`, 5,608 B, 3-base relocation proof + `wl_card.parse()` OK).
+- Resident loader v2.5 + WLCP Format 2 (`Z50/WL.PATCH`, 5,692 B, 3-base relocation proof + `wl_card.parse()` OK).
 - `EG163026.BIN` grows +5,040 B vs stock (`31,409,130 B`, stock fonts kept, CRC-16 OK).
 - **14 features implemented, 49 / 49 Unicorn ARMv7 simulation tests passing**:
   `bitrate-slowmo-uncap`, `wifi-5ghz` (11 Z50 reserved slots preserved), `video-rot`, `mtp-fast`, `grid3x3`, `red-night`, `soft-focus`, `photo-lut` (17³ `WL3L` NV16 & NV12), `film-grain`, `date-stamp`, `iso-double-click` (photo-only `0x509`), `starlight`, `net-priority` (15 tasks), `af-priority` (`CONTAF`, `AF_AREA`).
