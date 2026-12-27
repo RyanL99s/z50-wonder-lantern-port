@@ -1,0 +1,21 @@
+# NEVER commit Nikon firmware binaries, patches containing stock bytes, or personal files!
+*.bin
+*.BIN
+*.bi
+*.BI
+*.PATCH
+*.LOG
+*.SKIP
+*.ON
+*.cube
+*.c.gz
+firmware/
+output/
+wonder-lantern-z30-main/
+Fenestra-main/
+nikon-z50-firmware-tools-main/
+open-camera-firmware-main/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
