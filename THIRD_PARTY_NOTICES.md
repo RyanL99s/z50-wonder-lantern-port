@@ -14,8 +14,12 @@ Users must supply their own legally obtained official firmware (`Z_50_0260.bin` 
   - Referenced Issue #22 (`[Device Support] Nikon Z50 (1630, FW C 2.60)`).
 - **open-camera-firmware** (`https://github.com/iampaulc/open-camera-firmware`)
   - Used for container decryption and CRC-16 verification during local analysis.
-- **nikon-z50-firmware-tools**
+- **nikon-z50-firmware-tools** (`https://github.com/ocf-archive/nikon-z50-firmware-tools`)
   - Referenced Ghidra 12.2 decompilation index for cross-checking Z50 C 2.60 structures.
+- **z50-firmware-re** (`https://github.com/n510z/z50-firmware-re`)
+  - Referenced for camera-verified Z50 C 2.60 bare-EG CRC-16 acceptance, appended-bytes + hook validation, and the `<180 Mbps` bitrate safety recommendation.
+- **nikon-z50-3x3-grid** (`https://github.com/Origami-Forever/nikon-z50-3x3-grid`)
+  - Referenced for the camera-verified 6-byte native `d8` 3×3 framing-grid counters (`0x106627C2..0x1066280E`).
 
 ## Trademarks & Firmware
 
