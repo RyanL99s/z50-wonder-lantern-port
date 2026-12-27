@@ -559,9 +559,12 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         jp_lut_pass:
         ldr r0, [sp, #32];
         cmp r0, #0; beq jp_grain_pass;
+        // Fuse film-grain directly into the LUT pass (single Y read + single Y write!)
+        ldr r0, [sp, #40]; movs r1, #6; mul r0, r0, r1; str r0, [sp, #48];
+        {c('r0', 0x6D2B79F5)} str r0, [sp, #84];
         movs r5, #0;
         lut_y:
-        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_grain_pass;
+        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         ldr r0, [sp, #24]; mov r1, r5; cmp r0, #2; bne lut_cy_ok; lsrs r1, r5, #1;
         lut_cy_ok:
@@ -597,10 +600,13 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         bl lut_ycbcr_to_rgb_and_sample;
         movs r3, #77; mul r9, r0, r3; movs r3, #150; mla r9, r1, r3, r9; movs r3, #29; mla r9, r2, r3, r9;
         lsrs r9, r9, #8; usat r9, #8, r9;
-        strb r9, [r6, r4];
         bl rgb_to_cbcr;
         ldr r3, [sp, #12 + 76]; adds r3, r3, r0; str r3, [sp, #12 + 76];
         ldr r3, [sp, #12 + 80]; adds r3, r3, r1; str r3, [sp, #12 + 80];
+        ldr r3, [sp, #12 + 48]; cbz r3, nv_st_y;
+        add r0, sp, #12; bl gr_mod_r9;
+        nv_st_y:
+        strb r9, [r6, r4];
         pop {{r4, r5, r9}};
         adds r9, #1; cmp r9, #2; blo nv12_px;
         adds r4, #1; cmp r4, #2; blo nv12_py;
@@ -618,16 +624,42 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         bl lut_ycbcr_to_rgb_and_sample;
         movs r3, #77; mul r9, r0, r3; movs r3, #150; mla r9, r1, r3, r9; movs r3, #29; mla r9, r2, r3, r9;
         lsrs r9, r9, #8; usat r9, #8, r9;
-        strb r9, [r6, r8];
-        tst r8, #1; bne lut_next_x;
+        tst r8, #1; bne ls_odd_c;
+        // Even pixel: defer writing (Cb', Cr') until AFTER odd pixel reads original (Cb, Cr)!
         bl rgb_to_cbcr;
-        strb r0, [r7, r8];
-        adds r3, r8, #1;
-        strb r1, [r7, r3];
+        str r0, [sp, #76]; str r1, [sp, #80];
+        // Edge case: odd image width (no following odd pixel) -> store immediately
+        adds r3, r8, #1; ldr r2, [sp, #16]; cmp r3, r2; blo ls_no_c;
+        strb r0, [r7, r8]; strb r1, [r7, r3];
+        b ls_no_c;
+        ls_odd_c:
+        // Odd pixel just read untouched original (Cb, Cr); now commit deferred pair to [r7, x-1..x]
+        ldr r0, [sp, #76]; ldr r1, [sp, #80];
+        bic r2, r8, #1; strb r0, [r7, r2]; adds r2, #1; strb r1, [r7, r2];
+        ls_no_c:
+        ldr r3, [sp, #48]; cbz r3, ls_st_y;
+        mov r0, sp; bl gr_mod_r9;
+        ls_st_y:
+        strb r9, [r6, r8];
         lut_next_x: adds r8, #1; b lut_x;
         lut_next_y:
         ldr r0, [sp, #24]; adds r5, #1; cmp r0, #2; bne lut_y; adds r5, #1;
         b lut_y;
+
+        // Leaf helper: r0 = frame sp (rng @ +84), r3 = grain_strength, r9 = Y'.
+        // Preserves r4..r8, r10, r11. Zero push/pop!
+        gr_mod_r9:
+        ldr r1, [r0, #84];
+        eor r1, r1, r1, lsl #13;
+        eor r1, r1, r1, lsr #17;
+        eor r1, r1, r1, lsl #5;
+        str r1, [r0, #84];
+        cmp r9, #0; beq gm_ret; cmp r9, #255; beq gm_ret;
+        subs r2, r9, #128; asrs r12, r2, #31; eors r2, r2, r12; subs r2, r2, r12; rsb r2, r2, #128;
+        ubfx r1, r1, #0, #8; subs r1, r1, #128;
+        mul r1, r1, r3; mul r1, r1, r2; asrs r1, r1, #14;
+        adds r9, r9, r1; usat r9, #8, r9;
+        gm_ret: bx lr;
 
         jp_grain_pass:
         ldr r8, [sp, #40];
@@ -744,9 +776,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         add sp, #4;
         pop {{r9, pc}};
 
-        // Input: r0=R', r1=G', r2=B'. Output: r0=Cb', r1=Cr'.
+        // Input: r0=R', r1=G', r2=B'. Output: r0=Cb', r1=Cr'. Leaf (saves only r4!).
         rgb_to_cbcr:
-        push {{r3, r4, lr}};
+        push {{r4}};
         movs r3, #43; mul r4, r0, r3; negs r4, r4;
         movs r3, #85; mul r3, r1, r3; subs r4, r4, r3;
         lsls r3, r2, #7; adds r4, r4, r3;
@@ -756,7 +788,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         movs r0, #21; mul r0, r2, r0; subs r3, r3, r0;
         asrs r3, r3, #8; adds r3, #128; usat r3, #8, r3;
         mov r0, r4; mov r1, r3;
-        pop {{r3, r4, pc}};
+        pop {{r4}}; bx lr;
 
         jp_clean:
         {c('r0', Z50_CACHE_CLN | 1)} bl jp_cache_rows;
