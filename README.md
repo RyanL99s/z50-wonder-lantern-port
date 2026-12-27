@@ -18,11 +18,11 @@
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
-| 1 | `bitrate-slowmo-uncap` | Always on (`0x106459CC`, 512/512B match) | Unicorn PASS (all 8 HIGH rows) |
+| 1 | `bitrate-slowmo-uncap` | Always on (`0x106459CC`, 512/512B match) | Unicorn PASS (all 8 HIGH rows; **4K capped 168/144 Mbps < 180 Mbps** per `n510z/z50-firmware-re`) |
 | 2 | `wifi-5ghz` | Always on (`0x112B6D0C` -> RAM copy) | Unicorn PASS (22 valid `US/-1`, 11 Z50 reserved slots intact) |
 | 3 | `video-rot` | Always on (`0x102C4EDA` / `0x102C42FA`) | Unicorn PASS (poses 0/1/2/3) |
 | 4 | `mtp-fast` | Always on (`0x1053C0DC`) | Unicorn PASS (object/folder/`count_only`) |
-| 5 | `grid3x3` | Always on (`0x1045B68E` live-patch-safe entry) | Unicorn PASS (4 exact rule-of-thirds lines in LV only) |
+| 5 | `grid3x3` | Native `d8` toggle (`0x106627C2..0x1066280E`, 6×u16 `3→2`) | Unicorn PASS (data-only, matches camera-verified `Origami-Forever/nikon-z50-3x3-grid`) |
 | 6 | `red-night` | `Z50/REDNIGHT.ON` (`1`/`2`/`3`) | Unicorn PASS (LCD scaled, non-LCD untouched) |
 | 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | Unicorn PASS (`jpeg_encode` `0x100A9EBA`) |
 | 8 | `photo-lut` | `Z50/LUT.BIN` (`WL3L` 17³ 3D LUT) | Unicorn PASS (NV16 & NV12 true 3D channel-swap) |
