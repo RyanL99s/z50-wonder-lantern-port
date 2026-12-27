@@ -605,8 +605,9 @@ def main() -> int:
     y_nc, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, STOP_ADDR | 1)
     check('jpeg_encode non-capture caller untouched', list(y_nc) == y_sf_in)
 
-    # 16: TRUE 3D WL3L LUT (disable soft-focus, enable channel-swap LUT R'=B, G'=R, B'=G!)
+    # 16: TRUE 3D WL3L LUT (disable soft-focus, grain; enable channel-swap LUT R'=B, G'=R, B'=G!)
     sim2.uc.mem_write(sf2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
     # Pure RED pixel (BT.601: R=255, G=0, B=0 -> Y=76, Cb=85, Cr=255)
     # Channel-swap (R'=B, G'=R, B'=G) turns pure RED into pure GREEN (R'=0, G'=255, B'=0)!
@@ -614,14 +615,30 @@ def main() -> int:
     y_red = [76, 76, 76, 76]
     c_red = [85, 255, 85, 255]
     y_out, c_out = _run_jpeg(y_red, c_red, 4, 1, 1, 0x100B971A + 5)
-    check('photo-lut 3D WL3L swaps pure RED -> GREEN (NV16)',
-          abs(y_out[0] - 150) <= 3 and abs(c_out[0] - 43) <= 3 and abs(c_out[1] - 21) <= 3,
-          f'Y={y_out[0]} Cb={c_out[0]} Cr={c_out[1]}')
+    check('photo-lut 3D WL3L swaps ALL pixels RED -> GREEN (NV16, even+odd!)',
+          all(abs(v - 150) <= 3 for v in y_out)
+          and abs(c_out[0] - 43) <= 3 and abs(c_out[1] - 21) <= 3
+          and abs(c_out[2] - 43) <= 3 and abs(c_out[3] - 21) <= 3,
+          f'Y={list(y_out)} C={list(c_out)}')
     # Also test NV12 (fmt=2, 4x2)!
     y_nv12, c_nv12 = _run_jpeg([76]*8, [85, 255, 85, 255], 4, 2, 2, 0x100B995C + 5)
-    check('photo-lut 3D WL3L swaps pure RED -> GREEN (NV12)',
-          abs(y_nv12[0] - 150) <= 3 and abs(y_nv12[4] - 150) <= 3 and abs(c_nv12[0] - 43) <= 3 and abs(c_nv12[1] - 21) <= 3,
-          f'Y0={y_nv12[0]} Y4={y_nv12[4]} Cb={c_nv12[0]} Cr={c_nv12[1]}')
+    check('photo-lut 3D WL3L swaps ALL pixels RED -> GREEN (NV12, 2x2!)',
+          all(abs(v - 150) <= 3 for v in y_nv12)
+          and abs(c_nv12[0] - 43) <= 3 and abs(c_nv12[1] - 21) <= 3
+          and abs(c_nv12[2] - 43) <= 3 and abs(c_nv12[3] - 21) <= 3,
+          f'Y={list(y_nv12)} C={list(c_nv12)}')
+    # Also test FUSED photo-lut + film-grain (single Y pass!) on both NV16 & NV12!
+    sim2.uc.mem_write(gr2, struct.pack('<I', 2))
+    y_fg16, c_fg16 = _run_jpeg([76]*16, [85, 255]*8, 16, 1, 1, 0x100B971A + 5)
+    check('fused photo-lut + film-grain (NV16 single-pass, no odd-col bug)',
+          all(abs(v - 148) <= 15 for v in y_fg16) and len(set(y_fg16)) > 1
+          and c_fg16[0] == 43 and c_fg16[1] == 22,
+          f'Y=[{min(y_fg16)}..{max(y_fg16)}] Cb={c_fg16[0]} Cr={c_fg16[1]}')
+    y_fg12, c_fg12 = _run_jpeg([76]*32, [85, 255]*8, 16, 2, 2, 0x100B995C + 5)
+    check('fused photo-lut + film-grain (NV12 single-pass)',
+          all(abs(v - 148) <= 15 for v in y_fg12) and len(set(y_fg12)) > 1
+          and c_fg12[0] == 43 and c_fg12[1] == 22,
+          f'Y=[{min(y_fg12)}..{max(y_fg12)}] Cb={c_fg12[0]} Cr={c_fg12[1]}')
 
     # --- Test 17: film-grain real Thumb-2 execution ---
     sim2.uc.mem_write(lp2, struct.pack('<I', 0))
