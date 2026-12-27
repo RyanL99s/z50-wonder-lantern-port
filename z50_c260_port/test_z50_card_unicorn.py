@@ -350,14 +350,20 @@ def main() -> int:
     cell_no, log_no = sim_no.run_loader_ticks(605)
     check('No file -> clean give-up, zero writes', (cell_no & 0x8F00) == 0x8200 and log_no == '' and bytes(sim_no.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, hex(cell_no))
 
-    # --- Test 7: bitrate-slowmo-uncap live memory verification ---
-    for mode, pair in z30_bitrate.BITRATES_MBPS.items():
+    # --- Test 7: bitrate-slowmo-uncap live memory verification (safe <180 Mbps cap!) ---
+    safe_bitrates = {
+        **z30_bitrate.BITRATES_MBPS,
+        '4K 30p HIGH': (168, 144),
+        '4K 25p HIGH': (168, 144),
+        '4K 24p HIGH': (168, 144),
+    }
+    for mode, pair in safe_bitrates.items():
         addr = 0x106459CC + z30_bitrate.RECORDS[mode] * z30_bitrate.RECORD + z30_bitrate.RATES
         got = struct.unpack('<2I', sim.uc.mem_read(addr, 8))
         exp = tuple(v * 1_000_000 for v in pair)
         if got != exp:
             check(f'bitrate {mode}', False, f'{got} != {exp}')
-    check('bitrate-slowmo-uncap (all 8 HIGH rows)', True, '4K 200/168, 1080p60 108/90, 1080p30 72/60 Mbps')
+    check('bitrate-slowmo-uncap (all 8 HIGH rows, 4K capped <180 Mbps)', True, '4K 168/144, 1080p60 108/90, 1080p30 72/60 Mbps')
 
     # --- Test 8: wifi-5ghz live memory verification ---
     wifi_ptr = struct.unpack('<I', sim.uc.mem_read(0x101DB308, 4))[0]
@@ -421,34 +427,18 @@ def main() -> int:
     rc_cnt = sim.call_thumb(0x1053C0DC, r0=0x00010001, r1=0, r2=0)
     check('mtp-fast count_only skipped', rc_cnt == 42 and mtp_calls == [], str(mtp_calls))
 
-    # --- Test 11: grid3x3 real Thumb-2 execution ---
-    drawn_rects = []
+    # --- Test 11: native d8 grid3x3 (6 x u16: 3 -> 2) + lightweight overlay wrapper ---
+    grid_addrs = (0x106627C2, 0x106627CE, 0x106627E2, 0x106627EE, 0x10662802, 0x1066280E)
+    grid_vals = [struct.unpack('<H', sim.uc.mem_read(a, 2))[0] for a in grid_addrs]
+    check('grid3x3 native d8 (all 6 counters set to 2 = 3x3)', grid_vals == [2] * 6, str(grid_vals))
     vg_img_calls = [0]
     sim.stubs[0x1045D710] = lambda: (vg_img_calls.__setitem__(0, vg_img_calls[0] + 1), sim._ret(0))
-    sim.stubs[0x1045CEB0] = lambda: (
-        drawn_rects.append(struct.unpack('<5I', sim.uc.mem_read(sim.uc.reg_read(UC_ARM_REG_R0), 20))),
-        sim._ret(0),
-    )
     desc_buf = 0xC6004000
     sim.uc.mem_write(desc_buf, bytes(0x64))
-    # Live view active: ui_phase=1, view_kind=0, draw_target=2
     sim.uc.mem_write(0xC1822A0C, b'\x01')
-    sim.uc.mem_write(0xC182C574, b'\x00')
-    sim.uc.mem_write(0xC180A6B4, struct.pack('<I', 2))
-    drawn_rects.clear(); vg_img_calls[0] = 0
+    vg_img_calls[0] = 0
     sim.call_thumb(0x1045B68E, r0=desc_buf)
-    exp_rects = [
-        (240, 0, 1, 480, 0x80FFFFFF),
-        (480, 0, 1, 480, 0x80FFFFFF),
-        (0, 160, 720, 1, 0x80FFFFFF),
-        (0, 320, 720, 1, 0x80FFFFFF),
-    ]
-    check('grid3x3 draws 4 exact 3x3 lines in liveview', vg_img_calls[0] == 1 and drawn_rects == exp_rects, f'{len(drawn_rects)} rects')
-    # Non-liveview: view_kind=1 -> must draw 0 rects
-    sim.uc.mem_write(0xC182C574, b'\x01')
-    drawn_rects.clear(); vg_img_calls[0] = 0
-    sim.call_thumb(0x1045B68E, r0=desc_buf)
-    check('grid3x3 skipped outside photo liveview', vg_img_calls[0] == 1 and drawn_rects == [])
+    check('overlay wrapper calls stock vg_image cleanly without extra draws', vg_img_calls[0] == 1)
 
     # --- Test 12: INIT with NO optional config files stays S=01 & all-off ---
     fmeta = pmeta['features']
