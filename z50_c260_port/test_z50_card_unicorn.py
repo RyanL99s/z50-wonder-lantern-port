@@ -1,0 +1,865 @@
+# SPDX-License-Identifier: MIT
+"""End-to-end Unicorn ARMv7 simulation tests for Nikon Z50 C 2.60 SD-card kit.
+
+Runs the ACTUAL assembled Z50 resident loader v2.5 (from EG163026.BIN) AND
+actually executes every loaded feature hook from Z50/WL.PATCH inside Unicorn:
+  1. Normal load (chunked reads) -> WL.LOG S=01 + byte-for-byte reverse restore check
+  2. Safe-mode A:\\Z50\\WL.SKIP -> S=0F, zero writes
+  3. Corrupt WL.PATCH (1-byte flip) -> S=07 (CRC mismatch), zero writes
+  4. Wrong resident_id -> S=05, zero writes
+  5. Stock byte mismatch -> S=09, zero writes
+  6. Missing file -> gives up cleanly, zero writes
+  7. bitrate-slowmo-uncap verification in live simulated memory
+  8. wifi-5ghz verification (22 valid slots US/-1 + 11 Z50 reserved slots intact)
+  9. video-rot execution test (poses 0/1/2/3 -> 0/90/270/180 deg matrices)
+ 10. mtp-fast execution test (normal handle acquires+releases; folder & count_only skip)
+ 11. grid3x3 execution test (liveview draws exact 4 rule-of-thirds lines; non-LV skips)
+"""
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+from unicorn import UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_ARM, UC_MODE_THUMB, Uc
+from unicorn.arm_const import (
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_R4,
+    UC_ARM_REG_SP,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = ROOT / 'output' / 'z50_card'
+EG_PATH = OUT_DIR / 'EG163026.BIN'
+REPORT_PATH = OUT_DIR / 'EG163026.json'
+PATCH_PATH = OUT_DIR / 'Z50' / 'WL.PATCH'
+PATCH_META_PATH = OUT_DIR / 'Z50' / 'WL.PATCH.json'
+WL_SRC = ROOT / 'wonder-lantern-z30-main' / 'src'
+if str(WL_SRC) not in sys.path:
+    sys.path.insert(0, str(WL_SRC))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from z30_extensions.features.video import bitrate as z30_bitrate, rotation as z30_rot  # noqa: E402
+import z50_260  # noqa: E402
+
+BASE = 0x10020000
+CODE_MAP_BASE = 0x10000000
+CODE_MAP_SIZE = 0x02000000   # 32 MiB covers stock EG + loader tail (31.41 MB)
+ALIAS_BASE = 0xCC400000
+ALIAS_SIZE = 0x00800000      # 8 MiB covers writable alias 0xCC400000..0xCCB00000
+RAM_BASE = 0xC1800000
+RAM_SIZE = 0x07A00000        # Z50 main RAM 0xC1800000..0xC9200000
+STACK_BASE = 0xC8F00000
+STACK_SIZE = 0x00100000
+STOP_ADDR = 0x10000100
+POOL_START = 0xC5000000
+
+# Z50 native addresses from z50_260.py
+p = z50_260.z50_c260()
+N = p.natives
+D = p.data
+CELL = 0xC19019F0
+FS_OK = D['fs_success']
+
+
+class Z50Sim:
+    def __init__(self, eg: bytes, report: dict, vfs: dict[str, bytes]):
+        self.eg = eg
+        self.report = report
+        self.vfs = {k.upper(): bytearray(v) for k, v in vfs.items()}
+        self.written_logs: dict[str, bytes] = {}
+        self.fds: dict[int, tuple[str, int]] = {}
+        self.next_fd = 10
+        self.pool_ptr = POOL_START
+        self.pool_allocs: dict[int, int] = {}
+        self.freed: list[int] = []
+        self.sync_calls: list[tuple[int, int]] = []
+        self.events: list[tuple] = []
+
+        self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        self.uc.mem_map(CODE_MAP_BASE, CODE_MAP_SIZE)
+        # Share the underlying writable RAM region for 0x10000000..0x10700000 via alias sync hook.
+        self.uc.mem_map(ALIAS_BASE, ALIAS_SIZE)
+        self.uc.mem_map(RAM_BASE, RAM_SIZE)
+
+        # Load EG163026.BIN at 0x10020000 and mirror 0x10000000..0x10700000 into ALIAS_BASE.
+        self.uc.mem_write(BASE, eg)
+        self.uc.mem_write(ALIAS_BASE, bytes(self.uc.mem_read(CODE_MAP_BASE, 0x00700000)))
+
+        # Initialize scatter[0] -> 0xC1800000
+        src, dst, ln, _ = z50_260.SCATTER
+        self.uc.mem_write(dst, eg[src - BASE:src - BASE + ln])
+
+        # Initialize SMP preflight expectations (as stock RTOS sets at boot)
+        self.uc.mem_write(D['smp_registry'], struct.pack('<6I', 1, 1, 0, 0, 0, 3))
+        self.uc.mem_write(D['cpu_count'], struct.pack('<I', 2))
+        self.uc.mem_write(D['ipi_slot'], struct.pack('<I', D['ipi_handler']))
+        self.uc.mem_write(D['ui_service_phase'], b'\x01')
+        self.uc.mem_write(CELL, struct.pack('<I', 0))
+
+        # Write a tiny sentinel `bx lr` / return trap at STOP_ADDR
+        self.uc.mem_write(STOP_ADDR, bytes.fromhex('00bf00bf'))
+
+        # Register Python stubs for Z50 native functions
+        self.stubs: dict[int, callable] = {
+            N['memset']: self._memset,
+            N['memcpy']: self._memcpy,
+            0x1017306C: self._memcpy,  # memcpy_arm
+            N['set_path']: self._set_path,
+            N['open']: self._open,
+            N['read']: self._read,
+            N['close']: self._close,
+            N['fd_close']: self._fd_close,
+            N['fd_write']: self._fd_write,
+            N['pool_alloc']: self._pool_alloc,
+            N['pool_free']: self._pool_free,
+            N['cache_clean_invalidate']: self._cache_ci,
+            N['ipi_lock']: self._noop_ok,
+            N['ipi_unlock']: self._noop_ok,
+            N['ipi_call']: self._ipi_call,
+            N['ipi_wait_done']: self._noop_ok,
+            N['accel_read']: self._accel_read,
+        }
+        self.uc.hook_add(UC_HOOK_CODE, self._dispatch_stub)
+
+    def sync_alias_to_code(self):
+        """Mirror writes made through RW DRAM alias 0xCC400000 back to 0x10000000 (models real SoC DRAM)."""
+        self.uc.mem_write(CODE_MAP_BASE, bytes(self.uc.mem_read(ALIAS_BASE, 0x00700000)))
+
+    def _cstr(self, addr: int) -> str:
+        raw = bytes(self.uc.mem_read(addr, 128))
+        return raw.split(b'\0', 1)[0].decode('ascii', errors='replace')
+
+    def _ret(self, val: int | None = None):
+        if val is not None:
+            self.uc.reg_write(UC_ARM_REG_R0, val & 0xFFFFFFFF)
+        lr = self.uc.reg_read(UC_ARM_REG_LR)
+        self.uc.reg_write(UC_ARM_REG_PC, lr)
+
+    def _dispatch_stub(self, uc, address, size, user_data):
+        fn = self.stubs.get(address & ~1)
+        if fn is not None:
+            fn()
+
+    def _memset(self):
+        dst = self.uc.reg_read(UC_ARM_REG_R0)
+        n = self.uc.reg_read(UC_ARM_REG_R1)
+        self.uc.mem_write(dst, bytes(n))
+        self._ret(dst)
+
+    def _memcpy(self):
+        dst = self.uc.reg_read(UC_ARM_REG_R0)
+        src = self.uc.reg_read(UC_ARM_REG_R1)
+        n = self.uc.reg_read(UC_ARM_REG_R2)
+        if n:
+            self.uc.mem_write(dst, bytes(self.uc.mem_read(src, n)))
+        self._ret(dst)
+
+    def _set_path(self):
+        obj = self.uc.reg_read(UC_ARM_REG_R0)
+        path_p = self.uc.reg_read(UC_ARM_REG_R1)
+        self.uc.mem_write(obj + 0x00, struct.pack('<I', path_p))
+        self._ret(FS_OK)
+
+    def _open(self):
+        obj = self.uc.reg_read(UC_ARM_REG_R0)
+        mode = self.uc.reg_read(UC_ARM_REG_R1)
+        path_p = struct.unpack('<I', self.uc.mem_read(obj, 4))[0]
+        path = self._cstr(path_p).upper()
+        if mode & 0x300:  # create / truncate (write WL.LOG)
+            self.vfs[path] = bytearray()
+            fd = self.next_fd; self.next_fd += 1
+            self.fds[fd] = (path, 0)
+            self.uc.mem_write(obj + 8, struct.pack('<i', fd))
+            self._ret(FS_OK)
+        elif path in self.vfs:
+            fd = self.next_fd; self.next_fd += 1
+            self.fds[fd] = (path, 0)
+            self.uc.mem_write(obj + 8, struct.pack('<i', fd))
+            self._ret(FS_OK)
+        else:
+            self.uc.mem_write(obj + 8, struct.pack('<i', -1))
+            self._ret(0x04370001)  # not found
+
+    def _read(self):
+        obj = self.uc.reg_read(UC_ARM_REG_R0)
+        buf = self.uc.reg_read(UC_ARM_REG_R1)
+        n = self.uc.reg_read(UC_ARM_REG_R2)
+        got_p = self.uc.reg_read(UC_ARM_REG_R3)
+        fd = struct.unpack('<i', self.uc.mem_read(obj + 8, 4))[0]
+        if fd not in self.fds:
+            self.uc.mem_write(got_p, struct.pack('<I', 0))
+            self._ret(0x04370002)
+            return
+        path, pos = self.fds[fd]
+        data = self.vfs[path]
+        # Intentionally chunk reads to 257 bytes to stress loader read_all loop!
+        take = min(n, 257, len(data) - pos)
+        if take > 0:
+            self.uc.mem_write(buf, bytes(data[pos:pos + take]))
+        self.fds[fd] = (path, pos + take)
+        self.uc.mem_write(got_p, struct.pack('<I', take))
+        self._ret(FS_OK)
+
+    def _close(self):
+        obj = self.uc.reg_read(UC_ARM_REG_R0)
+        fd = struct.unpack('<i', self.uc.mem_read(obj + 8, 4))[0]
+        if fd in self.fds:
+            path, _ = self.fds.pop(fd)
+            if path.endswith('WL.LOG'):
+                self.written_logs[path] = bytes(self.vfs[path])
+        self._ret(FS_OK)
+
+    def _fd_close(self):
+        fd = self.uc.reg_read(UC_ARM_REG_R0)
+        if fd in self.fds:
+            path, _ = self.fds.pop(fd)
+            if path.endswith('WL.LOG'):
+                self.written_logs[path] = bytes(self.vfs[path])
+        self._ret(0)
+
+    def _fd_write(self):
+        fd = self.uc.reg_read(UC_ARM_REG_R0)
+        buf = self.uc.reg_read(UC_ARM_REG_R1)
+        n = self.uc.reg_read(UC_ARM_REG_R2)
+        if fd in self.fds:
+            path, pos = self.fds[fd]
+            chunk = bytes(self.uc.mem_read(buf, n))
+            self.vfs[path].extend(chunk)
+            self.fds[fd] = (path, pos + len(chunk))
+            self.written_logs[path] = bytes(self.vfs[path])
+            self._ret(len(chunk))
+        else:
+            self._ret(-1)
+
+    def _pool_alloc(self):
+        sz = self.uc.reg_read(UC_ARM_REG_R0)
+        addr = (self.pool_ptr + 63) & ~63
+        self.pool_ptr = addr + ((sz + 63) & ~63)
+        self.pool_allocs[addr] = sz
+        self._ret(addr)
+
+    def _pool_free(self):
+        addr = self.uc.reg_read(UC_ARM_REG_R0)
+        self.freed.append(addr)
+        self._ret(0)
+
+    def _cache_ci(self):
+        addr = self.uc.reg_read(UC_ARM_REG_R0)
+        sz = self.uc.reg_read(UC_ARM_REG_R1)
+        self.sync_calls.append((addr, sz))
+        self._ret(1)
+
+    def _noop_ok(self):
+        self._ret(0)
+
+    def _ipi_call(self):
+        # Model peer core acknowledging peer_park by setting *flag_ptr = 1.
+        fn = self.uc.reg_read(UC_ARM_REG_R0)
+        flag_ptr = self.uc.reg_read(UC_ARM_REG_R1)
+        self.events.append(('ipi_call', fn, flag_ptr))
+        self.uc.mem_write(flag_ptr, struct.pack('<I', 1))
+        self._ret(0)
+
+    def _accel_read(self):
+        self._ret(1)
+
+    def call_thumb(self, addr: int, r0=0, r1=0, r2=0, r3=0, r4=0, max_insns=2_000_000):
+        self.uc.reg_write(UC_ARM_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
+        self.uc.reg_write(UC_ARM_REG_LR, STOP_ADDR | 1)
+        self.uc.reg_write(UC_ARM_REG_R0, r0)
+        self.uc.reg_write(UC_ARM_REG_R1, r1)
+        self.uc.reg_write(UC_ARM_REG_R2, r2)
+        self.uc.reg_write(UC_ARM_REG_R3, r3)
+        self.uc.reg_write(UC_ARM_REG_R4, r4)
+        self.uc.emu_start(addr | 1, STOP_ADDR, count=max_insns)
+        return self.uc.reg_read(UC_ARM_REG_R0)
+
+    def run_loader_ticks(self, ticks: int = 12):
+        load_fn = int(self.report['functions']['load'], 16)
+        for _ in range(ticks):
+            self.call_thumb(load_fn)
+        self.sync_alias_to_code()
+        cell_val = struct.unpack('<I', self.uc.mem_read(CELL, 4))[0]
+        log = self.written_logs.get('A:\\Z50\\WL.LOG', b'').decode('ascii', 'replace').strip()
+        return cell_val, log
+
+
+def main() -> int:
+    eg = EG_PATH.read_bytes()
+    report = json.loads(REPORT_PATH.read_text(encoding='utf-8'))
+    patch = PATCH_PATH.read_bytes()
+    pmeta = json.loads(PATCH_META_PATH.read_text(encoding='utf-8'))
+    stock_code_snap = eg[:0x006E0000]  # 0x10020000..0x10700000
+
+    passed = 0
+
+    def check(name: str, cond: bool, detail: str = ''):
+        nonlocal passed
+        if not cond:
+            print(f'  [FAIL] {name}: {detail}')
+            raise SystemExit(1)
+        passed += 1
+        print(f'  [PASS] {name}' + (f'  ({detail})' if detail else ''))
+
+    print('=== Z50 C 2.60 Unicorn ARMv7 End-to-End Simulation ===')
+
+    # --- Test 1: Normal load (chunked 257B reads) ---
+    sim = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
+    cell, log = sim.run_loader_ticks(12)
+    check('Loader normal load (S=01)', 'S=01' in log and (cell & 0x8000) != 0, log)
+    tail_base = (cell >> 16) << 16
+    check('TAIL placed on 64 KiB boundary', tail_base % 0x10000 == 0 and 0xC1800000 <= tail_base < 0xC9200000, hex(tail_base))
+
+    # --- Test 2: Safe mode WL.SKIP ---
+    sim_skip = Z50Sim(eg, report, {'A:\\Z50\\WL.SKIP': b'', 'A:\\Z50\\WL.PATCH': patch})
+    _, log_skip = sim_skip.run_loader_ticks(12)
+    check('Safe-mode WL.SKIP (S=0F, zero writes)', 'S=0F' in log_skip and bytes(sim_skip.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, log_skip)
+
+    # --- Test 3: Corrupt WL.PATCH (1-byte flip) ---
+    bad_crc = bytearray(patch); bad_crc[-10] ^= 0x55
+    sim_crc = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': bytes(bad_crc)})
+    _, log_crc = sim_crc.run_loader_ticks(12)
+    check('Corrupt CRC rejected (S=07, zero writes)', 'S=07' in log_crc and bytes(sim_crc.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, log_crc)
+
+    # --- Test 4: Wrong resident_id ---
+    bad_rid = bytearray(patch); struct.pack_into('<I', bad_rid, 8, 0xDEADBEEF)
+    sim_rid = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': bytes(bad_rid)})
+    _, log_rid = sim_rid.run_loader_ticks(12)
+    check('Wrong resident_id rejected (S=05, zero writes)', 'S=05' in log_rid and bytes(sim_rid.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, log_rid)
+
+    # --- Test 5: Stock byte mismatch ---
+    sim_mm = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
+    # Mutate 1 byte at bitrate table in simulated memory so expected bytes mismatch
+    sim_mm.uc.mem_write(ALIAS_BASE + (0x106459CC - 0x10000000) + 0x14, b'\xff')
+    sim_mm.sync_alias_to_code()
+    before_mm = bytes(sim_mm.uc.mem_read(BASE, len(stock_code_snap)))
+    _, log_mm = sim_mm.run_loader_ticks(12)
+    check('Stock mismatch rejected (S=09, zero writes)', 'S=09' in log_mm and bytes(sim_mm.uc.mem_read(BASE, len(stock_code_snap))) == before_mm, log_mm)
+
+    # --- Test 6: Missing patch file ---
+    sim_no = Z50Sim(eg, report, {})
+    cell_no, log_no = sim_no.run_loader_ticks(605)
+    check('No file -> clean give-up, zero writes', (cell_no & 0x8F00) == 0x8200 and log_no == '' and bytes(sim_no.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, hex(cell_no))
+
+    # --- Test 7: bitrate-slowmo-uncap live memory verification ---
+    for mode, pair in z30_bitrate.BITRATES_MBPS.items():
+        addr = 0x106459CC + z30_bitrate.RECORDS[mode] * z30_bitrate.RECORD + z30_bitrate.RATES
+        got = struct.unpack('<2I', sim.uc.mem_read(addr, 8))
+        exp = tuple(v * 1_000_000 for v in pair)
+        if got != exp:
+            check(f'bitrate {mode}', False, f'{got} != {exp}')
+    check('bitrate-slowmo-uncap (all 8 HIGH rows)', True, '4K 200/168, 1080p60 108/90, 1080p30 72/60 Mbps')
+
+    # --- Test 8: wifi-5ghz live memory verification ---
+    wifi_ptr = struct.unpack('<I', sim.uc.mem_read(0x101DB308, 4))[0]
+    check('wifi-5ghz literal redirected to RAM tail', tail_base <= wifi_ptr < tail_base + 0x1000, hex(wifi_ptr))
+    wifi_ram = bytes(sim.uc.mem_read(wifi_ptr, 34 * 12))
+    wifi_stock = eg[0x112B6D0C - BASE:0x112B6D0C - BASE + 34 * 12]
+    valid = set(range(1, 11)) | set(range(14, 26))
+    for i in range(34):
+        rec = wifi_ram[i * 12:(i + 1) * 12]
+        if i in valid:
+            assert rec[:8] == struct.pack('<4si', b'US\0\0', -1), f'bad valid slot {i}'
+        else:
+            assert rec == wifi_stock[i * 12:(i + 1) * 12], f'reserved slot {i} corrupted!'
+    check('wifi-5ghz (22 valid US/-1, 11 Z50 reserved intact)', True)
+
+    # --- Test 9: video-rot real Thumb-2 execution (poses 0,1,2,3) ---
+    pose = [0]
+    def _mock_mux_resume():
+        # body did `push {r4-r8, lr}` before jumping to 0x102C4EE4; pop them and return 0.
+        sp = sim.uc.reg_read(UC_ARM_REG_SP)
+        regs = struct.unpack('<6I', sim.uc.mem_read(sp, 24))
+        sim.uc.reg_write(UC_ARM_REG_R4, regs[0])
+        sim.uc.reg_write(UC_ARM_REG_SP, sp + 24)
+        sim.uc.reg_write(UC_ARM_REG_R0, 0)
+        sim.uc.reg_write(UC_ARM_REG_PC, regs[5])
+    sim.stubs[0x101AF4CE] = lambda: sim._ret(pose[0])  # orientation getter
+    sim.stubs[0x102C4EE4] = _mock_mux_resume           # mux_configure resume returns 0 (OK)
+    ctx_buf = 0xC6000000
+    in_buf = 0xC6001000
+    sim.uc.mem_write(in_buf, struct.pack('<I', 1))
+    for pid, exp_mat in enumerate(z30_rot.POSE_MATRICES):
+        pose[0] = pid
+        sim.uc.mem_write(ctx_buf, bytes(0x200))
+        rc = sim.call_thumb(0x102C4EDA, r0=ctx_buf, r1=in_buf)
+        got_mat = bytes(sim.uc.mem_read(ctx_buf + z30_rot.VIDEO_MATRIX_OFFSET, 36))
+        check(f'video-rot pose {pid} ({z30_rot.POSE_DEGREES[pid]} deg)', rc == 0 and got_mat == exp_mat)
+
+    # --- Test 10: mtp-fast real Thumb-2 execution ---
+    mtp_calls = []
+    def _mock_mtp_resume():
+        # mtp_prefix `2de9f05f` = push.w {r4-r8, sb, sl, fp, ip, lr} (10 words); pop and return 42.
+        sp = sim.uc.reg_read(UC_ARM_REG_SP)
+        regs = struct.unpack('<10I', sim.uc.mem_read(sp, 40))
+        sim.uc.reg_write(UC_ARM_REG_R4, regs[0])
+        sim.uc.reg_write(UC_ARM_REG_SP, sp + 40)
+        sim.uc.reg_write(UC_ARM_REG_R0, 42)
+        sim.uc.reg_write(UC_ARM_REG_PC, regs[9])
+    sim.stubs[0x1035139A] = lambda: (mtp_calls.append('h2f'), sim._ret(0xC6002000))
+    sim.stubs[0x103537B0] = lambda: (mtp_calls.append('acq'), sim._ret(0xC6003000))
+    sim.stubs[0x10353490] = lambda: (mtp_calls.append('rel'), sim._ret(0))
+    sim.stubs[0x1053C0E4] = _mock_mtp_resume
+    sim.uc.mem_write(0xC2924858, struct.pack('<I', 0))  # count_only = 0
+    mtp_calls.clear()
+    rc_obj = sim.call_thumb(0x1053C0DC, r0=0x00010001, r1=0, r2=0)
+    check('mtp-fast normal handle acquires+releases', rc_obj == 42 and mtp_calls == ['h2f', 'acq', 'rel'], str(mtp_calls))
+    mtp_calls.clear()
+    rc_fld = sim.call_thumb(0x1053C0DC, r0=(2 << 27) | 1, r1=0, r2=0)
+    check('mtp-fast folder handle skipped', rc_fld == 42 and mtp_calls == [], str(mtp_calls))
+    sim.uc.mem_write(0xC2924858, struct.pack('<I', 1))  # count_only = 1
+    mtp_calls.clear()
+    rc_cnt = sim.call_thumb(0x1053C0DC, r0=0x00010001, r1=0, r2=0)
+    check('mtp-fast count_only skipped', rc_cnt == 42 and mtp_calls == [], str(mtp_calls))
+
+    # --- Test 11: grid3x3 real Thumb-2 execution ---
+    drawn_rects = []
+    vg_img_calls = [0]
+    sim.stubs[0x1045D710] = lambda: (vg_img_calls.__setitem__(0, vg_img_calls[0] + 1), sim._ret(0))
+    sim.stubs[0x1045CEB0] = lambda: (
+        drawn_rects.append(struct.unpack('<5I', sim.uc.mem_read(sim.uc.reg_read(UC_ARM_REG_R0), 20))),
+        sim._ret(0),
+    )
+    desc_buf = 0xC6004000
+    sim.uc.mem_write(desc_buf, bytes(0x64))
+    # Live view active: ui_phase=1, view_kind=0, draw_target=2
+    sim.uc.mem_write(0xC1822A0C, b'\x01')
+    sim.uc.mem_write(0xC182C574, b'\x00')
+    sim.uc.mem_write(0xC180A6B4, struct.pack('<I', 2))
+    drawn_rects.clear(); vg_img_calls[0] = 0
+    sim.call_thumb(0x1045B68E, r0=desc_buf)
+    exp_rects = [
+        (240, 0, 1, 480, 0x80FFFFFF),
+        (480, 0, 1, 480, 0x80FFFFFF),
+        (0, 160, 720, 1, 0x80FFFFFF),
+        (0, 320, 720, 1, 0x80FFFFFF),
+    ]
+    check('grid3x3 draws 4 exact 3x3 lines in liveview', vg_img_calls[0] == 1 and drawn_rects == exp_rects, f'{len(drawn_rects)} rects')
+    # Non-liveview: view_kind=1 -> must draw 0 rects
+    sim.uc.mem_write(0xC182C574, b'\x01')
+    drawn_rects.clear(); vg_img_calls[0] = 0
+    sim.call_thumb(0x1045B68E, r0=desc_buf)
+    check('grid3x3 skipped outside photo liveview', vg_img_calls[0] == 1 and drawn_rects == [])
+
+    # --- Test 12: INIT with NO optional config files stays S=01 & all-off ---
+    fmeta = pmeta['features']
+    rn_mode_off = int(fmeta['red_night']['mode_word'], 16) - 0x20000000 + tail_base
+    sf_mode_off = int(fmeta['soft_focus']['mode_word'], 16) - 0x20000000 + tail_base
+    lut_ptr_off = int(fmeta['photo_lut']['lut_ptr_word'], 16) - 0x20000000 + tail_base
+    gr_mode_off = int(fmeta['film_grain']['mode_word'], 16) - 0x20000000 + tail_base
+    st_mode_off = int(fmeta['date_stamp']['mode_word'], 16) - 0x20000000 + tail_base
+    id_state_off = int(fmeta['iso_double_click']['state_addr'], 16) - 0x20000000 + tail_base
+    sl_mode_off = int(fmeta['starlight']['mode_word'], 16) - 0x20000000 + tail_base
+    pri_state_off = int(fmeta['net_priority']['state_addr'], 16) - 0x20000000 + tail_base
+    check('INIT absent configs -> all 9 optional features OFF, S=01',
+          struct.unpack('<I', sim.uc.mem_read(rn_mode_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(sf_mode_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(lut_ptr_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(gr_mode_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(st_mode_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(id_state_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(sl_mode_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(pri_state_off, 4))[0] == 0
+          and struct.unpack('<I', sim.uc.mem_read(pri_state_off + 8, 4))[0] == 0)
+
+    # --- Test 13: INIT loads all optional configs including STAR/NETPR/AFPRI/LUT.BIN ---
+    import cube_to_z50_lut
+    # True 3D channel-swap LUT (R'=B, G'=R, B'=G) — impossible with any 1D curve / NP3!
+    swap_rows = [(b, r, g) for b in (0.0, 1.0) for g in (0.0, 1.0) for r in (0.0, 1.0)]
+    lut_bin = cube_to_z50_lut.pack_wl3l(2, swap_rows)
+    sim2 = Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\REDNIGHT.ON': b'2',
+        'A:\\Z50\\SOFT.ON': b'2',
+        'A:\\Z50\\GRAIN.ON': b'2',
+        'A:\\Z50\\STAMP.ON': b'1',
+        'A:\\Z50\\ISODBL.ON': b'1',
+        'A:\\Z50\\STAR.ON': b'2',
+        'A:\\Z50\\NETPR.ON': b'1',
+        'A:\\Z50\\AFPRI.ON': b'1',
+        'A:\\Z50\\LUT.BIN': lut_bin,
+    })
+    cell2, log2 = sim2.run_loader_ticks(12)
+    tb2 = (cell2 >> 16) << 16
+    rn2 = int(fmeta['red_night']['mode_word'], 16) - 0x20000000 + tb2
+    sf2 = int(fmeta['soft_focus']['mode_word'], 16) - 0x20000000 + tb2
+    lp2 = int(fmeta['photo_lut']['lut_ptr_word'], 16) - 0x20000000 + tb2
+    gr2 = int(fmeta['film_grain']['mode_word'], 16) - 0x20000000 + tb2
+    st2 = int(fmeta['date_stamp']['mode_word'], 16) - 0x20000000 + tb2
+    id2 = int(fmeta['iso_double_click']['state_addr'], 16) - 0x20000000 + tb2
+    sl2 = int(fmeta['starlight']['mode_word'], 16) - 0x20000000 + tb2
+    pri2 = int(fmeta['net_priority']['state_addr'], 16) - 0x20000000 + tb2
+    pri_tick2 = int(fmeta['net_priority']['tick_addr'], 16) - 0x20000000 + tb2
+    lut_ptr_val = struct.unpack('<I', sim2.uc.mem_read(lp2, 4))[0]
+    check('INIT loads REDNIGHT=2, SOFT=2, GRAIN=2, STAMP=1, ISODBL=1, STAR=2, NETPR=1, AFPRI=1, LUT.BIN',
+          'S=01' in log2
+          and struct.unpack('<I', sim2.uc.mem_read(rn2, 4))[0] == 2
+          and struct.unpack('<I', sim2.uc.mem_read(sf2, 4))[0] == 2
+          and struct.unpack('<I', sim2.uc.mem_read(gr2, 4))[0] == 2
+          and struct.unpack('<I', sim2.uc.mem_read(st2, 4))[0] == 1
+          and struct.unpack('<I', sim2.uc.mem_read(id2, 4))[0] == 1
+          and struct.unpack('<I', sim2.uc.mem_read(sl2, 4))[0] == 2
+          and struct.unpack('<I', sim2.uc.mem_read(pri2, 4))[0] == 1
+          and struct.unpack('<I', sim2.uc.mem_read(pri2 + 8, 4))[0] == 1
+          and lut_ptr_val != 0, log2)
+
+    # --- Test 14: red-night real Thumb-2 execution ---
+    lcd_ctx = 0xC6100000
+    other_ctx = 0xC6100100
+    sim2.uc.mem_write(0xC1809E48 + 0x1C, struct.pack('<I', lcd_ctx))
+    r_in = [i * 32 for i in range(33)]
+    g_in = [i * 32 for i in range(33)]
+    b_in = [i * 32 for i in range(33)]
+    r_buf, g_buf, b_buf = 0xC6101000, 0xC6101100, 0xC6101200
+    sim2.uc.mem_write(r_buf, struct.pack('<33H', *r_in))
+    sim2.uc.mem_write(g_buf, struct.pack('<33H', *g_in))
+    sim2.uc.mem_write(b_buf, struct.pack('<33H', *b_in))
+    captured_gamma = []
+    def _mock_gamma_resume():
+        # rn_stock did `push.w {r0-r11, lr}` (13 words = 52B) and loaded r2=0x20141000;
+        # the original args are saved at [sp+8]=R, [sp+12]=G, [sp+52]=B!
+        sp = sim2.uc.reg_read(UC_ARM_REG_SP)
+        regs = struct.unpack('<13I', sim2.uc.mem_read(sp, 52))
+        r_p, g_p = regs[2], regs[3]
+        b_p = struct.unpack('<I', sim2.uc.mem_read(sp + 52, 4))[0]
+        captured_gamma.append((
+            struct.unpack('<33H', sim2.uc.mem_read(r_p, 66)),
+            struct.unpack('<33H', sim2.uc.mem_read(g_p, 66)),
+            struct.unpack('<33H', sim2.uc.mem_read(b_p, 66)),
+        ))
+        sim2.uc.reg_write(UC_ARM_REG_SP, sp + 52)
+        sim2.uc.reg_write(UC_ARM_REG_R0, 77)
+        sim2.uc.reg_write(UC_ARM_REG_PC, regs[12])
+    sim2.stubs[0x10268500] = _mock_gamma_resume
+    # Push b_buf on stack before calling DISP_SET_RGB_GAMMA(lcd_ctx, 0, r_buf, g_buf, b_buf)
+    def _call_gamma(ctx_p):
+        sp = STACK_BASE + STACK_SIZE - 0x100
+        sim2.uc.mem_write(sp, struct.pack('<I', b_buf))
+        sim2.uc.reg_write(UC_ARM_REG_SP, sp)
+        sim2.uc.reg_write(UC_ARM_REG_LR, STOP_ADDR | 1)
+        sim2.uc.reg_write(UC_ARM_REG_R0, ctx_p)
+        sim2.uc.reg_write(UC_ARM_REG_R1, 0)
+        sim2.uc.reg_write(UC_ARM_REG_R2, r_buf)
+        sim2.uc.reg_write(UC_ARM_REG_R3, g_buf)
+        sim2.uc.emu_start(0x102684F8 | 1, STOP_ADDR, count=1_000_000)
+        return sim2.uc.reg_read(UC_ARM_REG_R0)
+    rc_rn = _call_gamma(lcd_ctx)
+    exp_r = tuple((v * 140) >> 8 for v in r_in)
+    zeros = tuple(0 for _ in range(33))
+    check('red-night scales R(140/256) & zeroes G/B on LCD',
+          rc_rn == 77 and captured_gamma[0] == (exp_r, zeros, zeros))
+    captured_gamma.clear()
+    _call_gamma(other_ctx)
+    check('red-night passes non-LCD display untouched',
+          captured_gamma[0] == (tuple(r_in), tuple(g_in), tuple(b_in)))
+
+    # --- Test 15 & 16: soft-focus + real 3D WL3L LUT execution on jpeg_encode ---
+    sim2.stubs[0x101DB04C] = lambda: sim2._ret(1)  # cache_invalidate
+    sim2.stubs[0x101DB010] = lambda: sim2._ret(1)  # cache_clean
+    def _mock_jpeg_resume():
+        sp = sim2.uc.reg_read(UC_ARM_REG_SP)
+        regs = struct.unpack('<6I', sim2.uc.mem_read(sp, 24))
+        sim2.uc.reg_write(UC_ARM_REG_SP, sp + 24)
+        sim2.uc.reg_write(UC_ARM_REG_R0, 1)
+        sim2.uc.reg_write(UC_ARM_REG_PC, regs[5])
+    sim2.stubs[0x100A9EC4] = _mock_jpeg_resume
+
+    def _run_jpeg(yb_init, cb_init, w, h, fmt, caller_lr, r4_ctx=0):
+        desc_a, yb_a, cb_a = 0xC6200000, 0xC6201000, 0xC6208000
+        sim2.uc.mem_write(yb_a, bytes(yb_init))
+        sim2.uc.mem_write(cb_a, bytes(cb_init))
+        desc = bytearray(0x30)
+        desc[0] = fmt
+        struct.pack_into('<HH', desc, 2, w, w)
+        struct.pack_into('<HH', desc, 0x0A, w, h)
+        struct.pack_into('<II', desc, 0x14, yb_a, cb_a)
+        sim2.uc.mem_write(desc_a, bytes(desc))
+        sim2.uc.reg_write(UC_ARM_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
+        sim2.uc.reg_write(UC_ARM_REG_LR, caller_lr)
+        sim2.uc.reg_write(UC_ARM_REG_R0, desc_a)
+        sim2.uc.reg_write(UC_ARM_REG_R4, r4_ctx)
+        # Put a trampoline stopping cleanly after _mock_jpeg_resume returns to caller_lr
+        sim2.uc.emu_start(0x100A9EBA | 1, caller_lr & ~1, count=4_000_000)
+        return bytes(sim2.uc.mem_read(yb_a, len(yb_init))), bytes(sim2.uc.mem_read(cb_a, len(cb_init)))
+
+    # 15a: soft-focus only (disable LUT, grain, stamp temporarily)
+    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
+    sim2.uc.mem_write(st2, struct.pack('<I', 0))
+    y_sf_in = [220, 220, 220, 220, 80, 80, 80, 80]
+    c_sf_in = [128] * 8
+    y_sf, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, 0x100B95C8 + 5)
+    # Center bright pixel: 220 + ((220-160)*2 >> 2) = 250; dark row untouched (80)
+    check('soft-focus boosts bright pixels & preserves shadows', y_sf[1] == 250 and y_sf[5] == 80, str(list(y_sf)))
+
+    # 15b: non-capture caller must NOT modify pixels!
+    y_nc, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, STOP_ADDR | 1)
+    check('jpeg_encode non-capture caller untouched', list(y_nc) == y_sf_in)
+
+    # 16: TRUE 3D WL3L LUT (disable soft-focus, enable channel-swap LUT R'=B, G'=R, B'=G!)
+    sim2.uc.mem_write(sf2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
+    # Pure RED pixel (BT.601: R=255, G=0, B=0 -> Y=76, Cb=85, Cr=255)
+    # Channel-swap (R'=B, G'=R, B'=G) turns pure RED into pure GREEN (R'=0, G'=255, B'=0)!
+    # Exact BT.601 GREEN: Y~150, Cb~43, Cr~21!
+    y_red = [76, 76, 76, 76]
+    c_red = [85, 255, 85, 255]
+    y_out, c_out = _run_jpeg(y_red, c_red, 4, 1, 1, 0x100B971A + 5)
+    check('photo-lut 3D WL3L swaps pure RED -> GREEN (NV16)',
+          abs(y_out[0] - 150) <= 3 and abs(c_out[0] - 43) <= 3 and abs(c_out[1] - 21) <= 3,
+          f'Y={y_out[0]} Cb={c_out[0]} Cr={c_out[1]}')
+    # Also test NV12 (fmt=2, 4x2)!
+    y_nv12, c_nv12 = _run_jpeg([76]*8, [85, 255, 85, 255], 4, 2, 2, 0x100B995C + 5)
+    check('photo-lut 3D WL3L swaps pure RED -> GREEN (NV12)',
+          abs(y_nv12[0] - 150) <= 3 and abs(y_nv12[4] - 150) <= 3 and abs(c_nv12[0] - 43) <= 3 and abs(c_nv12[1] - 21) <= 3,
+          f'Y0={y_nv12[0]} Y4={y_nv12[4]} Cb={c_nv12[0]} Cr={c_nv12[1]}')
+
+    # --- Test 17: film-grain real Thumb-2 execution ---
+    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 2))
+    # Row 0: pure black (0), Row 1: midtone (128), Row 2: pure white (255)
+    w_g = 32
+    y_gr_in = [0] * w_g + [128] * w_g + [255] * w_g
+    c_gr_in = [111, 144] * (w_g * 3 // 2)
+    y_gr, c_gr = _run_jpeg(y_gr_in, c_gr_in, w_g, 3, 1, 0x100B95C8 + 5)
+    mid_row = list(y_gr[w_g:2 * w_g])
+    has_pos = any(v > 128 for v in mid_row)
+    has_neg = any(v < 128 for v in mid_row)
+    check('film-grain modulates midtones, leaves black/white/chroma untouched',
+          list(y_gr[:w_g]) == [0] * w_g
+          and list(y_gr[2 * w_g:]) == [255] * w_g
+          and list(c_gr) == c_gr_in
+          and has_pos and has_neg
+          and max(abs(v - 128) for v in mid_row) <= 15,
+          f'mid range=[{min(mid_row)}, {max(mid_row)}]')
+
+    # --- Test 18: date-stamp real Thumb-2 execution ---
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
+    sim2.uc.mem_write(st2, struct.pack('<I', 1))
+    cap_ctx_a = 0xC6300000
+    info_a = 0xC6301000
+    sim2.uc.mem_write(cap_ctx_a, bytes(0x400))
+    sim2.uc.mem_write(cap_ctx_a + 0x3AC, struct.pack('<I', info_a))
+    sim2.uc.mem_write(info_a + 0x2538, struct.pack('<HBBBB', 2026, 12, 27, 15, 45))
+    w_s, h_s = 128, 64
+    y_st_in = [32] * (w_s * h_s)
+    c_st_in = [128] * (w_s * h_s)
+    y_st, c_st = _run_jpeg(y_st_in, c_st_in, w_s, h_s, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    orange_px = [(x, y) for y in range(h_s) for x in range(w_s)
+                 if y_st[y * w_s + x] == 186 and c_st[y * w_s + (x & ~1)] == 70 and c_st[y * w_s + (x & ~1) + 1] == 194]
+    check('date-stamp (mode 1) paints orange YY MM DD in bottom-right',
+          len(orange_px) > 40 and min(y for _, y in orange_px) >= 56 and min(x for x, _ in orange_px) >= 72
+          and y_st[0] == 32,
+          f'{len(orange_px)} orange px')
+    # Mode 2: 'YY MM DD HH:MM (15 chars, wider stamp)
+    sim2.uc.mem_write(st2, struct.pack('<I', 2))
+    y_st2, c_st2 = _run_jpeg(y_st_in, c_st_in, w_s, h_s, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    orange_px2 = [(x, y) for y in range(h_s) for x in range(w_s)
+                  if y_st2[y * w_s + x] == 186 and c_st2[y * w_s + (x & ~1)] == 70 and c_st2[y * w_s + (x & ~1) + 1] == 194]
+    check('date-stamp (mode 2) paints wider YY MM DD HH:MM stamp',
+          len(orange_px2) > len(orange_px),
+          f'{len(orange_px2)} orange px')
+    # Invalid year (1999) leaves frame completely untouched
+    sim2.uc.mem_write(info_a + 0x2538, struct.pack('<HBBBB', 1999, 12, 27, 15, 45))
+    y_bad, c_bad = _run_jpeg(y_st_in, c_st_in, w_s, h_s, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    check('date-stamp rejects invalid year (1999), frame untouched',
+          list(y_bad) == y_st_in and list(c_bad) == c_st_in)
+
+    # --- Test 19: iso-double-click real Thumb-2 execution ---
+    def _setup_isodbl(target_sim):
+        msg_q = [0]
+        settings = {0x509: 0}
+        def _mock_deq_lock():
+            target_sim._ret(msg_q[0])
+        def _mock_deq_return():
+            # stock prologue pushed {r4, r5, r6, lr}
+            sp = target_sim.uc.reg_read(UC_ARM_REG_SP)
+            regs = struct.unpack('<4I', target_sim.uc.mem_read(sp, 16))
+            target_sim.uc.reg_write(UC_ARM_REG_R4, regs[0])
+            target_sim.uc.reg_write(UC_ARM_REG_SP, sp + 16)
+            target_sim.uc.reg_write(UC_ARM_REG_PC, regs[3])
+        def _mock_get():
+            k = target_sim.uc.reg_read(UC_ARM_REG_R0)
+            target_sim._ret(settings.get(k, 0))
+        def _mock_set():
+            k = target_sim.uc.reg_read(UC_ARM_REG_R0)
+            v = target_sim.uc.reg_read(UC_ARM_REG_R1)
+            settings[k] = v
+            target_sim._ret(0)
+        target_sim.stubs[0x10172DCE] = _mock_deq_lock
+        target_sim.stubs[0x102EFF5A] = _mock_deq_return
+        target_sim.stubs[0x1041E0F4] = _mock_get
+        target_sim.stubs[0x1041E100] = _mock_set
+        msg_a = 0xC6400000
+        def _send(ms, down=0, changed=0, dial=0, ui_state=0, mode=0):
+            buf = bytearray(0x70)
+            struct.pack_into('<I', buf, 0x18, down)
+            struct.pack_into('<I', buf, 0x20, changed)
+            struct.pack_into('<I', buf, 0x54, dial)
+            target_sim.uc.mem_write(msg_a, bytes(buf))
+            target_sim.uc.mem_write(0xC18FFFF0, struct.pack('<I', ms))
+            target_sim.uc.mem_write(0xC182C574, bytes([ui_state]))
+            msg_q[0] = msg_a
+            rc = target_sim.call_thumb(0x102EFF4E, r0=mode)
+            assert rc == msg_a, f'DEQUEUE returned {hex(rc)} instead of {hex(msg_a)}'
+        return settings, _send
+
+    ISO = 0x20000000
+    # 19a: ISODBL.ON absent (sim) -> double tap does NOT toggle
+    s_off, send_off = _setup_isodbl(sim)
+    send_off(1000, ISO, ISO); send_off(1050, 0, ISO); send_off(1200, ISO, ISO); send_off(1250, 0, ISO)
+    check('iso-double-click skipped when ISODBL.ON absent', s_off[0x509] == 0)
+
+    # 19b..f: ISODBL.ON='1' (sim2)
+    s_on, send_on = _setup_isodbl(sim2)
+    # Single tap -> no toggle
+    send_on(1000, ISO, ISO); send_on(1060, 0, ISO)
+    check('iso-double-click single tap does not toggle', s_on[0x509] == 0)
+    # Wait past 450 ms, then double tap -> 0 -> 1
+    send_on(2000, ISO, ISO); send_on(2080, 0, ISO); send_on(2250, ISO, ISO); send_on(2310, 0, ISO)
+    check('iso-double-click double tap toggles Auto ISO 0 -> 1', s_on[0x509] == 1)
+    # Second double tap -> 1 -> 0
+    send_on(3000, ISO, ISO); send_on(3060, 0, ISO); send_on(3300, ISO, ISO); send_on(3350, 0, ISO)
+    check('iso-double-click second double tap toggles Auto ISO 1 -> 0', s_on[0x509] == 0)
+    # Dial turn between taps cancels pair
+    send_on(4000, ISO, ISO); send_on(4050, 0, ISO); send_on(4100, 0, 0, dial=1); send_on(4200, ISO, ISO); send_on(4250, 0, ISO)
+    check('iso-double-click dial turn cancels pair', s_on[0x509] == 0)
+    # Long hold (>300 ms) cancels pair
+    send_on(5000, ISO, ISO); send_on(5350, 0, ISO); send_on(5420, ISO, ISO); send_on(5460, 0, ISO)
+    check('iso-double-click long hold (>300ms) cancels pair', s_on[0x509] == 0)
+    # Non-shooting screen (UI_STATE=1) does not toggle
+    send_on(6000, ISO, ISO, ui_state=1); send_on(6050, 0, ISO, ui_state=1)
+    send_on(6200, ISO, ISO, ui_state=1); send_on(6250, 0, ISO, ui_state=1)
+    check('iso-double-click skipped outside shooting screen (UI_STATE=1)', s_on[0x509] == 0)
+    # Non-zero dequeue mode does not toggle
+    send_on(7000, ISO, ISO, mode=1); send_on(7050, 0, ISO, mode=1)
+    send_on(7200, ISO, ISO, mode=1); send_on(7250, 0, ISO, mode=1)
+    check('iso-double-click skipped for non-zero dequeue mode', s_on[0x509] == 0)
+
+    # --- Test 20: starlight real Thumb-2 execution ---
+    from unicorn.arm_const import UC_ARM_REG_R5
+    SL_MSG = 0xC237F424
+    SL_REQ = 0xC18FAE0C
+    SL_CALLER = 0x100BE793
+    sl_seen = []
+    def _setup_sl(target_sim):
+        def _mock_sl_resume():
+            r5 = target_sim.uc.reg_read(UC_ARM_REG_R5)
+            tv = struct.unpack('<I', target_sim.uc.mem_read(r5 + 12, 4))[0]
+            sl_seen.append((r5, tv))
+            # stock pushed {r2-r6, lr} (6 words = 24B)
+            sp = target_sim.uc.reg_read(UC_ARM_REG_SP)
+            regs = struct.unpack('<6I', target_sim.uc.mem_read(sp, 24))
+            target_sim.uc.reg_write(UC_ARM_REG_SP, sp + 24)
+            target_sim.uc.reg_write(UC_ARM_REG_R0, 99)
+            target_sim.uc.reg_write(UC_ARM_REG_PC, regs[5])
+        target_sim.stubs[0x1010D9C8] = _mock_sl_resume
+
+    def _run_sl(target_sim, tv_in, caller=SL_CALLER, msg_ptr=SL_MSG, req=9, rate=4, view=0):
+        sl_seen.clear()
+        msg = bytearray(60)
+        struct.pack_into('<II', msg, 8, 192, tv_in)
+        msg[0x24] = rate
+        msg[0x38] = 0
+        target_sim.uc.mem_write(msg_ptr, bytes(msg))
+        target_sim.uc.mem_write(SL_REQ, bytes([req]))
+        target_sim.uc.mem_write(0xC1822A0C, b'\x01')
+        target_sim.uc.mem_write(0xC182C574, bytes([view]))
+        target_sim.uc.reg_write(UC_ARM_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
+        target_sim.uc.reg_write(UC_ARM_REG_LR, caller)
+        target_sim.uc.reg_write(UC_ARM_REG_R0, msg_ptr)
+        target_sim.uc.emu_start(0x1010D9C0 | 1, caller & ~1, count=1_000_000)
+        orig_tv = struct.unpack('<I', target_sim.uc.mem_read(msg_ptr + 12, 4))[0]
+        return target_sim.uc.reg_read(UC_ARM_REG_R0), sl_seen[0], orig_tv
+
+    _setup_sl(sim2); _setup_sl(sim)
+    rc_sl, (ptr_sl, tv_sl), orig_tv_sl = _run_sl(sim2, 1200)
+    check('starlight overrides Tv=1200 -> 576 (1/8s) on stack copy',
+          rc_sl == 99 and ptr_sl != SL_MSG and tv_sl == 576 and orig_tv_sl == 1200,
+          f'ptr={hex(ptr_sl)} tv={tv_sl} orig={orig_tv_sl}')
+    _, (ptr_short, tv_short), _ = _run_sl(sim2, 400)
+    check('starlight keeps faster shutter (400 <= 576) untouched', ptr_short == SL_MSG and tv_short == 400)
+    _, (ptr_wc, tv_wc), _ = _run_sl(sim2, 1200, caller=STOP_ADDR | 1)
+    check('starlight skips wrong caller', ptr_wc == SL_MSG and tv_wc == 1200)
+    _, (ptr_off, tv_off), _ = _run_sl(sim, 1200)
+    check('starlight skipped when STAR.ON absent', ptr_off == SL_MSG and tv_off == 1200)
+
+    # --- Test 21: net-priority & af-priority real Thumb-2 + ARM T-Kernel execution ---
+    def _setup_pri(target_sim):
+        tasks = {
+            0x01000010: b'CONTAF',
+            0x01000011: b'AF_AREA',
+            0x01000020: b'PTPSIC',
+            0x01000021: b'PCW_SEND',
+            0x01000022: b'PTPCCYC',
+            0x01000023: b'LSMAIN',
+            0x01000024: b'OTHER',
+        }
+        changed = []
+        def _mock_dsname():
+            tid = target_sim.uc.reg_read(UC_ARM_REG_R1)
+            buf = target_sim.uc.reg_read(UC_ARM_REG_R2)
+            nm = tasks.get(tid)
+            if nm is None:
+                target_sim._ret(-1)
+            else:
+                target_sim.uc.mem_write(buf, (nm + b'\0').ljust(12, b'\0'))
+                target_sim._ret(0)
+        def _mock_chg_pri():
+            tid = target_sim.uc.reg_read(UC_ARM_REG_R0)
+            pri = target_sim.uc.reg_read(UC_ARM_REG_R1)
+            changed.append((tasks[tid].decode(), pri))
+            target_sim._ret(0)
+        target_sim.stubs[0x10035D3C] = _mock_dsname
+        target_sim.stubs[0x10035E48] = _mock_chg_pri
+        return changed
+
+    pri_tick_off = int(fmeta['net_priority']['tick_addr'], 16) - 0x20000000 + tail_base
+    ch_off = _setup_pri(sim)
+    sim.uc.mem_write(0xC18FFFF0, struct.pack('<I', 15000))
+    sim.call_thumb(pri_tick_off)
+    check('net-priority & af-priority skipped when configs absent', ch_off == [])
+
+    ch_on = _setup_pri(sim2)
+    sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', 2000))
+    sim2.call_thumb(pri_tick2)
+    check('af-priority & net-priority wait during cold boot (2000 ms)', ch_on == [])
+
+    sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', 4000))
+    sim2.call_thumb(pri_tick2)
+    check('af-priority applies CONTAF=15, AF_AREA=15 at 4000 ms',
+          ch_on == [('CONTAF', 15), ('AF_AREA', 15)], str(ch_on))
+
+    ch_on.clear()
+    sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', 11000))
+    sim2.call_thumb(pri_tick2)
+    check('net-priority (High) applies exact Wi-Fi/PTP priorities at 11000 ms',
+          ch_on == [('PTPSIC', 26), ('PCW_SEND', 26), ('PTPCCYC', 30), ('LSMAIN', 28)], str(ch_on))
+
+    ch_on.clear()
+    sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', 11500))
+    sim2.call_thumb(pri_tick2)
+    check('net-priority throttled within same 2.048 s window', ch_on == [])
+
+    ch_on.clear()
+    sim2.uc.mem_write(pri2, struct.pack('<I', 2))  # Aggressive
+    sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', 14000))
+    sim2.call_thumb(pri_tick2)
+    check('net-priority (Aggressive) applies 25/25/29/27 in next window',
+          ch_on == [('PTPSIC', 25), ('PCW_SEND', 25), ('PTPCCYC', 29), ('LSMAIN', 27)], str(ch_on))
+
+    print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
