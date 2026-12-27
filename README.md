@@ -4,7 +4,7 @@
 
 > **WARNING: UNTESTED ON PHYSICAL NIKON Z50 HARDWARE — BRICK RISK!**
 >
-> All 14 implemented features pass **49 / 49 offline Unicorn ARMv7 simulation tests**, 3-base relocation checks, CRC-16 checks, and reverse-restore checks, **but this port has NOT been flashed to or tested on a physical Nikon Z50 camera.**
+> All 14 implemented features pass **51 / 51 offline Unicorn ARMv7 simulation tests**, 3-base relocation checks, CRC-16 checks, and reverse-restore checks, **but this port has NOT been flashed to or tested on a physical Nikon Z50 camera.**
 >
 > **Do NOT flash this on a primary camera.** This repository is published specifically to request **static code review and hardware safety feedback** from experienced Nikon / Wonder Lantern reverse engineers.
 >
@@ -14,7 +14,7 @@
 
 ---
 
-## Status Summary (14 / 37 Implemented, 49 / 49 Unicorn Tests Passed)
+## Status Summary (14 / 37 Implemented, 51 / 51 Unicorn Tests Passed)
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
