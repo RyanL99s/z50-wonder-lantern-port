@@ -1,0 +1,91 @@
+# 非官方 Nikon Z50 (C 2.60) Wonder Lantern 移植 — WIP（仅离线仿真通过）
+
+[English](README.md) | **简体中文**
+
+> **⚠️ 严重警告：尚未在任何实体尼康 Z50 真机上测试，存在变砖风险！**
+>
+> 当前已实现的 **14 项功能**均通过 **49 / 49 项 Unicorn ARMv7 离线仿真**、3 基址重定位校验、CRC-16 校验及反向还原校验，**但尚未在实体 Nikon Z50 机身上刷写或验证**。
+>
+> **请勿在唯一主力机上刷入！** 本仓库仅用于向熟悉尼康固件逆向 / Wonder Lantern 架构的开发者征求**静态代码审阅与硬件安全评估**。
+>
+> **本仓库不包含任何尼康原厂固件或二进制补丁**。使用者必须自行从尼康官网获取官方 `Z_50_0260.bin`（及可选 `Z_30_0120.bin`）并在本地构建。
+>
+> 本项目为**非官方社区 WIP 衍生移植**，并非 Wonder Lantern 官方发布。遵循 [Wonder Lantern Community License](LICENSE)（免费、开源、不含尼康固件权利）。
+
+---
+
+## 一、工作方式（功能层 SD 卡加载、拔卡即还原）
+
+沿用 Wonder Lantern Z30 的常驻加载器 v2.5 架构：
+- **常驻 `EG163026.BIN`**：仅在原厂固件末尾增加 **`+5,040 B`** 加载器底座（保留原厂字库，`31,409,130 B` / `0x1DF43EA`，CRC-16 OK），不含任何功能补丁。
+- **`Z50/WL.PATCH`**：全部 14 项功能代码放在 SD 卡中（WLCP Format 2，`5,608 B`，`tail=4,936 B`，`relocs=37`，`edits=17`），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
+- **拔卡 / 安全模式还原**：拔掉 SD 卡，或放入空文件 `Z50/WL.SKIP`，重启即恢复原厂逻辑；内置 CRC (`S=07`)、`resident_id` (`S=05`)、原厂字节比对 (`S=09`) 三道保护，异常时零写入退出。
+- **说明**：尼康 Z30 / Z50 目前没有已知的“完全零刷机纯 SD 卡冷启动（autoboot）”入口，因此必须先刷一次 5 KB 常驻加载器底座；**全部变砖风险也集中在首次刷入 `EG163026.BIN` 这一步**。
+
+---
+
+## 二、当前状态总览（14 / 37 已实现，49 / 49 Unicorn 仿真通过）
+
+| # | 功能 | 控制方式 | 仿真状态 |
+| :---: | :--- | :--- | :--- |
+| 1 | 高码率录像 (`bitrate-slowmo-uncap`) | 常开（表 `0x106459CC`，512/512B 一致） | PASS（全部 8 行 HIGH 档） |
+| 2 | Wi-Fi 5 GHz (`wifi-5ghz`) | 常开（表 `0x112B6D0C` → RAM 副本） | PASS（22 有效槽 `US/-1`，11 个 Z50 保留槽原样保留） |
+| 3 | 视频自动方向 (`video-rot`) | 常开（`0x102C4EDA` / `0x102C42FA`） | PASS（0° / 90° / 270° / 180° 四种姿态） |
+| 4 | MTP 加速 (`mtp-fast`) | 常开（`0x1053C0DC`） | PASS（普通句柄/文件夹/`count_only`） |
+| 5 | 九宫格 3×3 (`grid3x3`) | 常开（安全入口 `0x1045B68E`） | PASS（取景绘制 4 条三分线，非取景不绘制） |
+| 6 | 星空红光 (`red-night`) | `Z50/REDNIGHT.ON`（`1`/`2`/`3`） | PASS（仅缩放 LCD 通道 R 并归零 G/B） |
+| 7 | 柔焦 (`soft-focus`) | `Z50/SOFT.ON`（`1`/`2`/`3`） | PASS（挂 `jpeg_encode` `0x100A9EBA`） |
+| 8 | 真 3D LUT 直出 JPEG (`photo-lut`) | `Z50/LUT.BIN`（`WL3L` 17³） | PASS（NV16 与 NV12 均通过真 3D 通道互换测试） |
+| 9 | 胶片颗粒 (`film-grain`) | `Z50/GRAIN.ON`（`1`/`2`/`3`） | PASS（中间调双向调制，`Y=0`/`Y=255`/色度不变） |
+| 10 | 日期水印 (`date-stamp`) | `Z50/STAMP.ON`（`1`/`2`） | PASS（`[r4+0x3AC]+0x2538`，非法年份 1999 拒绝） |
+| 11 | 双击 ISO 切换自动 ISO (`iso-double-click`) | `Z50/ISODBL.ON`（`1`） | PASS（**仅限照片 `0x509` 且 `UI_STATE==0`**；`SHOOT_STATE`/`LOCKED` 待确认） |
+| 12 | 星光视图 (`starlight`) | `Z50/STAR.ON`（`1`/`2`/`3`） | PASS（`0x1010D9C0`，仅栈副本替换 `Tv`） |
+| 13 | 网络任务优先级 (`net-priority`) | `Z50/NETPR.ON`（`1`/`2`） | PASS（15 个 Wi-Fi/PTP 任务，T-Kernel `0x10035D3D`/`0x10035E48`） |
+| 14 | AF 优先级 (`af-priority`) | `Z50/AFPRI.ON`（`1`） | PASS（`CONTAF` 24→15，`AF_AREA` 18→15） |
+
+### 暂未打包的功能（坚持零猜地址原则）
+- **已找到部分核心锚点，待补外围地址**：`shutter-sound`（已确认 `PCM_PLAY`/`AUDIO_CFG`/`DATA_HOOK`/`SHOT_HOOK`）、`focus-lock`（已确认镜头命令 `0x48`/`0x49`）、`nef-compression`（已确认 1/6 站点 `0x101D0210`）、`battery-percent`（已确认绘制入口 `0x1045B720`，待补电压 mV RAM）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
+- **大型多钩子专属系统（待逐项 Ghidra 逆向）**：`menu-framework`、`imenu-page2`、`portrait-ui`、`open-gate`、`oversampled-1080p`、`pre-capture`、`live-photo`、`3d-tracking`、`track-recover`、`gyro-evr`、`aspect-profiles`、`af-tracker`、`custom-disp`、`photo-zebra`、`skin-soften`、`focal-length`、`af-frame-colour`、`af-jump-confirm`、`subject-shield`。
+- **原厂差异确认无法直接移植**：`m900`（`movw r0, #0x11a3` 在 Z30 出现 7 次，在 Z50 出现 **0 次**）。
+
+---
+
+## 三、已完成静态安全审计发现（欢迎开发者复核）
+
+1. **`ex1630_021000.bi` 不是固件更新器**：该文件（`524,290 B`，Cortex-M 向量表位于 `0x08000000`）中对 `EG1630`、`BIN`、`CRC`、`Z_50`、`UPDATE`、`FLASH` 均为 **0 命中**，是副/电源 MCU 固件。真正的更新器位于 **`EG` (`eg1630_026000.bi`) 内部**：分发表 `0x113683F0` / `0x11368550` 明确列出 `EX1630??.BIN`、`EG1630??.BIN`、`Z_50_???.BIN`，校验回调 `0x101B7EA2` / `0x101B7EA6` / `0x101B7EAA` 均为 `movs r0, #1; bx lr`。
+2. **`loader_cell = 0xC19019F0` 静态检查非常干净**：
+   - `scatter[0]`（`0xC1800000..0xC1901A00`）最后一个非零字节位于 `0xC19014DC`，距 `0xC19019F0` 有 **`0x514` B（1,300 字节）全零空白**。
+   - 下方最近的活动对象 `0xC1901520`（间隔 `0x4D0` B）在 `0x105508BC` 中仅作为 8 字节懒初始化句柄使用。
+   - `0xC1901600`（`0x1020703C`）传入的 `0x1020E03E` 经反汇编确认为**空函数 `bx lr`**。
+   - 全镜像对 `0xC19019F0` 均为 **0 静态引用**，位于末尾 1 KiB 全零填充区内（距 `0xC1901A00` 边界 16 B）。
+3. **IMU 触发钩子（`0x101B0190`）与 Z30 同构**：Z50 `fff781fc 0128 c7d1` vs Z30 `0x1021C360` `fff76afc 0128 c7d1`。
+4. **容量边界**：输出 `EG163026.BIN` 为 `31,409,130 B`（`0x1DF43EA`），距 `0x1E00000`（30 MiB）仍有约 **47 KiB** 余量，距 32 MiB 仍有约 **2.05 MiB** 余量。
+
+### 仍请审阅者重点帮忙核查的问题
+1. `EG` 更新器刷写流程中，在 `movs r0, #1; bx lr` 回调之外是否还有隐藏签名/Gen 2 摘要校验？
+2. Z50 物理 EG Flash 分区真实上限是否确定高于 `0x1DF43EA`？
+3. `0xC19019F0` 在运行期（Wi-Fi / 录像 / 连拍高负载）是否可能被任何动态指针越界覆盖？
+4. `z50_c260_port/build_z50_card.py` 中的关键钩子（`starlight`、`iso-double-click`、`date-stamp`、T-Kernel `0x10035D3D` / `0x10035E48`）是否存在 ABI 或竞态隐患？
+5. 如有人已掌握 Z50 C 2.60 的电池包电压 mV RAM、镜头状态（`DIST`/`POS`/`SERIAL`）、`SHOOT_STATE`/`LOCKED` 或直方图绘制入口地址，欢迎补充！
+
+---
+
+## 四、本地构建与 Unicorn 仿真复现
+
+环境依赖：Python 3.11+、`capstone`、`keystone-engine`、`unicorn`，同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
+- `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`
+- `Z_30_0120.bin`（SHA-256：`1a5449ef505f1f347ed4e066a6a3f588ea542240680e83f4ebcae3b16da3434a`）→ `firmware/z30_unpacked/eg2090_0120a0.bi`
+
+```powershell
+# 1. 校验 CameraProfile 锚点（0 错误）
+python z50_c260_port/verify_z50_profile.py
+
+# 2. 本地构建 EG163026.BIN 与 Z50/WL.PATCH（3 基址重定位 + CRC-16 + 反向还原校验）
+python z50_c260_port/build_z50_card.py
+
+# 3. 执行全部 49 项 Unicorn ARMv7 端到端仿真测试
+python z50_c260_port/test_z50_card_unicorn.py
+
+# 4. 可选：将任意 Adobe .cube 3D LUT 转换为 17x17x17 WL3L（Z50/LUT.BIN）
+python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.BIN
+```
