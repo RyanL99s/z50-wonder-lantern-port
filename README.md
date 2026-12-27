@@ -1,5 +1,7 @@
 # Unofficial Nikon Z50 (C 2.60) Wonder Lantern Port — WIP (Simulation Only)
 
+**English** | [简体中文](README.zh-CN.md)
+
 > **WARNING: UNTESTED ON PHYSICAL NIKON Z50 HARDWARE — BRICK RISK!**
 >
 > All 14 implemented features pass **49 / 49 offline Unicorn ARMv7 simulation tests**, 3-base relocation checks, CRC-16 checks, and reverse-restore checks, **but this port has NOT been flashed to or tested on a physical Nikon Z50 camera.**
@@ -40,9 +42,9 @@
 
 ## Specific Questions for Reviewers (Help Wanted!)
 
-1. **Standalone `EG163026.BIN` updater checks (`ex1630_021000.bi`)**: Does Z50's updater perform any additional signature, Gen 2 digest (`0x00..0x20` `K8`), or partition-size check beyond the table entry (`0x113683F0`/`0x11368550`) that maps `EG1630??.BIN` to `movs r0, #1; bx lr` (`0x101B7EA2`)?
-2. **EG Flash physical capacity**: Output `EG163026.BIN` is `31,409,130 B` (+5,040 B vs stock `31,404,090 B`, stock fonts retained). Is that safely within Z50's EG flash partition limit?
-3. **`loader_cell = 0xC19019F0`**: Zero and unreferenced statically at the end of `scatter[0]`. Can anyone confirm it is not dynamically allocated or zeroed at runtime (Wi-Fi, recording, burst)?
+1. **Standalone `EG163026.BIN` updater checks (corrected — inside `EG`, not `EX`)**: `ex1630_021000.bi` (`524,290 B`, Cortex-M @ `0x08000000`) has **0** hits for `EG1630`/`BIN`/`CRC`/`Z_50`/`UPDATE`/`FLASH`. The real updater is inside `eg1630_026000.bi` (`0x113683F0`/`0x11368550` table lists `EX1630??.BIN`, `EG1630??.BIN`, `Z_50_???.BIN` with `movs r0, #1; bx lr` handlers at `0x101B7EA2`/`A6`/`AA`). Are there any hidden Gen 2 digest / signature checks elsewhere in the updater flow?
+2. **EG Flash physical capacity**: Output `EG163026.BIN` is `31,409,130 B` (`0x1DF43EA`, +5,040 B vs stock `0x1DF303A`, stock fonts retained) — ~47 KiB below `0x1E00000` (30 MiB) and ~2.05 MiB below 32 MiB. Is that safely within Z50's EG flash partition limit?
+3. **`loader_cell = 0xC19019F0`**: Last non-zero byte in `scatter[0]` (`0xC1800000..0xC1901A00`) is at `0xC19014DC` (`0x514` B zero gap before `CELL`). Nearest live object below is `0xC1901520` (8-byte lazy-init handle, `0x4D0` B below); `0xC1901600` is passed only to a no-op `bx lr` (`0x1020E03E`). Can anyone confirm `0xC19019F0` is not touched dynamically at runtime (Wi-Fi, recording, burst)?
 4. **Hook safety & ABI audit**: Please inspect `z50_c260_port/build_z50_card.py` — especially `starlight` (`0x1010D9C0`), `iso-double-click` (`0x102EFF4E`), `date-stamp` (`0x3AC + 0x2538`), and `net-priority`/`af-priority` (`TD_REF_DSNAME = 0x10035D3D`, `TK_CHG_PRI = 0x10035E48`).
 5. **Remaining offsets**: Any known Z50 C 2.60 addresses for battery pack voltage (mV), lens status (`DIST`/`POS`/`SERIAL`), `SHOOT_STATE`/`LOCKED`, or `custom-disp` histogram draw site?
 
