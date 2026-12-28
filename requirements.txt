@@ -1,0 +1,4 @@
+# Cross-machine byte-reproducible versions (verified on Windows 11, Python 3.12 & 3.14)
+capstone==5.0.9
+keystone-engine==0.9.2
+unicorn==2.1.4
