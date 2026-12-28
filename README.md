@@ -50,9 +50,20 @@
 
 ---
 
+## Cross-Machine Reproducibility & External Verification
+
+| Artifact / Symbol | Verified Value | Verified By |
+| :--- | :--- | :--- |
+| `EG163026.BIN` (`31,409,130 B`) | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | Local (Py 3.14) + `@Ryzonyx` (Py 3.12, `Fenestra#22`) |
+| `Z50/WL.PATCH` (`5,592 B`) | `fd648f52db13816780a242b478662c99ecebc3a6b0ac1398166c625ffef7c7d2` | Local (`check_repro.py`, 51/51 Unicorn, 0 warnings) |
+| Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
+| T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
+
+---
+
 ## Local Build & Unicorn Simulation Reproduction
 
-Prerequisites: Python 3.11+, `capstone`, `keystone-engine`, `unicorn`, plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
+Prerequisites: Python 3.11+ (`pip install -r requirements.txt`), plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
 - `Z_50_0260.bin` (SHA-256: `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`) → `firmware/z50_unpacked/eg1630_026000.bi`
 - `Z_30_0120.bin` (SHA-256: `1a5449ef505f1f347ed4e066a6a3f588ea542240680e83f4ebcae3b16da3434a`) → `firmware/z30_unpacked/eg2090_0120a0.bi`
 
@@ -63,10 +74,14 @@ python z50_c260_port/verify_z50_profile.py
 # 2. Build local EG163026.BIN + Z50/WL.PATCH (3-base relocation proof + CRC-16 + reverse-restore)
 python z50_c260_port/build_z50_card.py
 
-# 3. Run all 49 Unicorn ARMv7 end-to-end simulation tests
+# 3. Verify exact reproducible hashes, hygiene, and safety invariants (<180 Mbps, native d8 grid)
+python z50_c260_port/check_repro.py
+
+# 4. Run all 51 Unicorn ARMv7 end-to-end simulation tests
 python z50_c260_port/test_z50_card_unicorn.py
 
-# 4. Optional: convert any Adobe .cube 3D LUT to 17x17x17 WL3L format (Z50/LUT.BIN)
+# 5. Optional: test / convert any Adobe .cube 3D LUT to 17x17x17 WL3L format (Z50/LUT.BIN)
+python z50_c260_port/cube_to_z50_lut.py --self-test
 python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.BIN
 ```
 
