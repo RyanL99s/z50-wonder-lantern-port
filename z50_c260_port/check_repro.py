@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MIT
+"""Repository hygiene & reproducible-build hash verifier for z50-wonder-lantern-port.
+
+Usage:
+  python z50_c260_port/check_repro.py --hygiene-only   # CI / no Nikon firmware needed
+  python z50_c260_port/check_repro.py                  # Full check incl. local output/z50_card/
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / 'output' / 'z50_card'
+
+EXPECTED_EG_SIZE = 31_409_130
+EXPECTED_EG_SHA256 = 'e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4'
+EXPECTED_PATCH_SIZE = 5_592
+EXPECTED_PATCH_SHA256 = 'fd648f52db13816780a242b478662c99ecebc3a6b0ac1398166c625ffef7c7d2'
+EXPECTED_GRID_ADDRS = {
+    '0x106627c2', '0x106627ce', '0x106627e2', '0x106627ee', '0x10662802', '0x1066280e',
+}
+FORBIDDEN_EXTS = {'.bin', '.bi', '.patch', '.cube', '.gz', '.zip', '.log'}
+FORBIDDEN_TOKENS = ('C:\\Users\\', 'c:/users/', '.gemini\\antigravity')
+
+
+def check_hygiene() -> int:
+    errors = 0
+    for p in sorted(ROOT.rglob('*')):
+        if not p.is_file():
+            continue
+        if '.git' in p.parts or '__pycache__' in p.parts or 'output' in p.parts or 'firmware' in p.parts:
+            continue
+        if any(x in p.parts for x in ('wonder-lantern-z30-main', 'Fenestra-main', 'nikon-z50-firmware-tools-main', 'open-camera-firmware-main', 'github_release')):
+            continue
+        if p.suffix.lower() in FORBIDDEN_EXTS:
+            print(f'[FAIL] Forbidden binary file in repo tree: {p.relative_to(ROOT)}')
+            errors += 1
+        if p.suffix.lower() in {'.py', '.md', '.c', '.json', '.yml', '.yaml', '.txt'}:
+            txt = p.read_text(encoding='utf-8', errors='ignore')
+            low = txt.lower()
+            for tok in FORBIDDEN_TOKENS:
+                if tok.lower() in low and p.name != 'check_repro.py':
+                    print(f'[FAIL] Personal path token {tok!r} in {p.relative_to(ROOT)}')
+                    errors += 1
+    if errors == 0:
+        print('[PASS] Repo hygiene check (0 forbidden binaries, 0 personal paths)')
+    return errors
+
+
+def check_outputs() -> int:
+    errors = 0
+    eg = OUT / 'EG163026.BIN'
+    wp = OUT / 'Z50' / 'WL.PATCH'
+    wpm = OUT / 'Z50' / 'WL.PATCH.json'
+    egm = OUT / 'EG163026.json'
+    for p in (eg, wp, wpm, egm):
+        if not p.exists():
+            print(f'[FAIL] Missing build output: {p}')
+            return 1
+
+    eg_bytes = eg.read_bytes()
+    eg_sha = hashlib.sha256(eg_bytes).hexdigest()
+    assert len(eg_bytes) == EXPECTED_EG_SIZE, f'EG size {len(eg_bytes)} != {EXPECTED_EG_SIZE}'
+    assert eg_sha == EXPECTED_EG_SHA256, f'EG sha256 {eg_sha} != {EXPECTED_EG_SHA256}'
+    print(f'[PASS] EG163026.BIN exact match ({len(eg_bytes):,} B, sha256={eg_sha[:16]}...)')
+
+    wp_bytes = wp.read_bytes()
+    wp_sha = hashlib.sha256(wp_bytes).hexdigest()
+    assert len(wp_bytes) == EXPECTED_PATCH_SIZE, f'WL.PATCH size {len(wp_bytes)} != {EXPECTED_PATCH_SIZE}'
+    assert wp_sha == EXPECTED_PATCH_SHA256, f'WL.PATCH sha256 {wp_sha} != {EXPECTED_PATCH_SHA256}'
+    print(f'[PASS] Z50/WL.PATCH exact match ({len(wp_bytes):,} B, sha256={wp_sha[:16]}...)')
+
+    meta = json.loads(wpm.read_text(encoding='utf-8'))
+    assert meta['relocation_3base_verified'] is True
+    assert len(meta['features']) - 1 == 14, f'Expected 14 features, got {len(meta["features"]) - 1}'
+    # Enforce <180 Mbps safety cap on all bitrate rows
+    for mode, row in meta['features']['bitrate_slowmo_uncap']['rows'].items():
+        if row['max_mbps'] >= 180:
+            print(f'[FAIL] Unsafe bitrate >= 180 Mbps in {mode}: {row}')
+            errors += 1
+    # Verify camera-verified 6-byte native d8 grid3x3 addresses
+    assert set(meta['features']['grid3x3']['addresses']) == EXPECTED_GRID_ADDRS
+    eg_meta = json.loads(egm.read_text(encoding='utf-8'))
+    assert eg_meta['loader_cell'] == '0xc19019f0'
+    if errors == 0:
+        print('[PASS] Safety invariants (<180 Mbps, native d8 grid3x3, 3-base relocs, 14 features, loader_cell)')
+    return errors
+
+
+def main() -> int:
+    hygiene_only = '--hygiene-only' in sys.argv[1:]
+    errs = check_hygiene()
+    if not hygiene_only:
+        errs += check_outputs()
+    return 1 if errs else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
