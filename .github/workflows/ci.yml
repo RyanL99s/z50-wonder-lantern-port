@@ -1,0 +1,27 @@
+name: Source Hygiene & Converter Checks
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Syntax check all Python scripts
+        run: python -m py_compile z50_c260_port/*.py
+
+      - name: Verify zero Nikon binaries and zero personal paths
+        run: python z50_c260_port/check_repro.py --hygiene-only
+
+      - name: Run synthetic .cube -> WL3L 3D LUT self-test
+        run: python z50_c260_port/cube_to_z50_lut.py --self-test
