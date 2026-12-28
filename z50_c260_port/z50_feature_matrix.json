@@ -9,6 +9,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 13,
+    "warnings": 0,
     "sites": [
       {
         "name": "HIST_DRAW_SITE",
@@ -112,6 +113,7 @@
     "unique": 2,
     "multi": 0,
     "miss": 1,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_1028a05c",
@@ -148,6 +150,7 @@
     "unique": 1,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "CALLER",
@@ -184,6 +187,7 @@
     "unique": 12,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": [
       {
         "name": "CACHE_CLEAN",
@@ -303,6 +307,7 @@
     "unique": 1,
     "multi": 0,
     "miss": 0,
+    "warnings": 1,
     "sites": [
       {
         "name": "GETTER",
@@ -311,7 +316,8 @@
         "method": "MASK(16i)",
         "z50": [
           "0x100c487c"
-        ]
+        ],
+        "warning": "MASK-only key-driven getter: verify setting key separately!"
       }
     ]
   },
@@ -323,6 +329,7 @@
     "unique": 4,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": [
       {
         "name": "BUILDER",
@@ -370,6 +377,7 @@
     "unique": 5,
     "multi": 0,
     "miss": 1,
+    "warnings": 0,
     "sites": [
       {
         "name": "MATRIX_ADDRESS",
@@ -433,6 +441,7 @@
     "unique": 1,
     "multi": 0,
     "miss": 3,
+    "warnings": 0,
     "sites": [
       {
         "name": "MODE_LITERAL",
@@ -477,6 +486,7 @@
     "unique": 6,
     "multi": 0,
     "miss": 6,
+    "warnings": 0,
     "sites": [
       {
         "name": "GET",
@@ -585,6 +595,7 @@
     "unique": 3,
     "multi": 0,
     "miss": 11,
+    "warnings": 0,
     "sites": [
       {
         "name": "BUILDER",
@@ -700,6 +711,7 @@
     "unique": 8,
     "multi": 0,
     "miss": 6,
+    "warnings": 0,
     "sites": [
       {
         "name": "SET",
@@ -825,6 +837,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 1,
+    "warnings": 0,
     "sites": [
       {
         "name": "TABLE_LITERAL",
@@ -844,6 +857,7 @@
     "unique": 1,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "DETECT_SITE",
@@ -879,6 +893,7 @@
     "unique": 1,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_10096ee6",
@@ -901,6 +916,7 @@
     "unique": 8,
     "multi": 0,
     "miss": 6,
+    "warnings": 0,
     "sites": [
       {
         "name": "RTOS_SLEEP",
@@ -1027,6 +1043,7 @@
     "unique": 2,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "CRD_SITE",
@@ -1070,6 +1087,7 @@
     "unique": 3,
     "multi": 0,
     "miss": 1,
+    "warnings": 0,
     "sites": [
       {
         "name": "ENCODE_GATEWAY",
@@ -1116,6 +1134,7 @@
     "unique": 12,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "RECT",
@@ -1251,6 +1270,7 @@
     "unique": 4,
     "multi": 0,
     "miss": 5,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_1015e6e4",
@@ -1334,6 +1354,7 @@
     "unique": 6,
     "multi": 2,
     "miss": 3,
+    "warnings": 0,
     "sites": [
       {
         "name": "ENTER_TRACKING_MODE",
@@ -1441,6 +1462,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_1039c930",
@@ -1467,6 +1489,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "SITE",
@@ -1493,6 +1516,7 @@
     "unique": 4,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": [
       {
         "name": "POOL_ALLOC",
@@ -1541,6 +1565,7 @@
     "unique": 3,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": [
       {
         "name": "DRAW_SITE",
@@ -1579,6 +1604,7 @@
     "unique": 3,
     "multi": 0,
     "miss": 1,
+    "warnings": 0,
     "sites": [
       {
         "name": "DEQUEUE",
@@ -1624,6 +1650,7 @@
     "unique": 1,
     "multi": 0,
     "miss": 3,
+    "warnings": 0,
     "sites": [
       {
         "name": "camera",
@@ -1666,6 +1693,7 @@
     "unique": 2,
     "multi": 0,
     "miss": 10,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_101e77b8",
@@ -1767,6 +1795,7 @@
     "unique": 7,
     "multi": 0,
     "miss": 5,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_10199c40",
@@ -1877,6 +1906,7 @@
     "unique": 7,
     "multi": 0,
     "miss": 5,
+    "warnings": 0,
     "sites": [
       {
         "name": "LEAVE",
@@ -1987,6 +2017,7 @@
     "unique": 8,
     "multi": 0,
     "miss": 4,
+    "warnings": 0,
     "sites": [
       {
         "name": "MARGINS",
@@ -2099,6 +2130,7 @@
     "unique": 9,
     "multi": 0,
     "miss": 5,
+    "warnings": 0,
     "sites": [
       {
         "name": "SIZE_LOOKUP_BFF2",
@@ -2226,6 +2258,7 @@
     "unique": 4,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": [
       {
         "name": "SITE",
@@ -2274,6 +2307,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": []
   },
   "af-priority": {
@@ -2284,6 +2318,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 0,
+    "warnings": 0,
     "sites": []
   },
   "subject-shield": {
@@ -2295,6 +2330,7 @@
     "unique": 0,
     "multi": 0,
     "miss": 3,
+    "warnings": 0,
     "sites": [
       {
         "name": "SITE",
@@ -2328,6 +2364,7 @@
     "unique": 2,
     "multi": 0,
     "miss": 2,
+    "warnings": 0,
     "sites": [
       {
         "name": "MATCHER",
@@ -2374,6 +2411,7 @@
     "unique": 7,
     "multi": 0,
     "miss": 7,
+    "warnings": 0,
     "sites": [
       {
         "name": "addr_1045e33c",

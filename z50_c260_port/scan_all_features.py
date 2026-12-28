@@ -129,9 +129,10 @@ def main() -> int:
                 parts.append(re.escape(b))
         return b''.join(parts), len(insns)
 
-    def match_site(addr: int) -> dict:
+    def match_site(sname: str, addr: int) -> dict:
         off = addr - BASE
         raw = z30[off:off + 64]
+        key_driven = any(tok in sname.upper() for tok in ('GETTER', 'SETTER', 'PROP', 'FLAG', 'READ_KEY', 'GET_KEY'))
         # 1. Exact 32B / 24B prefix
         for L in (32, 24):
             hits = []
@@ -159,36 +160,44 @@ def main() -> int:
                     if len(hits) >= 6:
                         break
             if len(hits) == 1:
-                return dict(status='UNIQUE', method=f'MASK({got}i)', z50=[hex(hits[0])])
+                entry = dict(status='UNIQUE', method=f'MASK({got}i)', z50=[hex(hits[0])])
+                if key_driven:
+                    entry['warning'] = 'MASK-only key-driven getter: verify setting key separately!'
+                return entry
             if 1 < len(hits) <= 5:
-                return dict(status='MULTI', method=f'MASK({got}i)', z50=[hex(h) for h in hits])
+                entry = dict(status='MULTI', method=f'MASK({got}i)', z50=[hex(h) for h in hits])
+                if key_driven:
+                    entry['warning'] = 'MASK-only key-driven getter: verify setting key separately!'
+                return entry
         return dict(status='MISS', method='NONE', z50=[])
 
     results = {}
-    print(f'{"Feature":22s} {"Sites":>5s} {"Unique":>6s} {"Multi":>5s} {"Miss":>4s}  Ratio')
-    print('-' * 62)
-    tot_s = tot_u = tot_m = tot_x = 0
+    print(f'{"Feature":22s} {"Sites":>5s} {"Unique":>6s} {"Multi":>5s} {"Miss":>4s} {"Warn":>4s}  Ratio')
+    print('-' * 68)
+    tot_s = tot_u = tot_m = tot_x = tot_w = 0
     for feat, files in FEATURE_FILES.items():
         sites = extract_sites(files)
         entries = []
-        u = m = x = 0
+        u = m = x = w = 0
         for sname, saddr in sites:
-            res = match_site(saddr)
+            res = match_site(sname, saddr)
             entries.append(dict(name=sname, z30=hex(saddr), **res))
+            if 'warning' in res:
+                w += 1
             if res['status'] == 'UNIQUE':
                 u += 1
             elif res['status'] == 'MULTI':
                 m += 1
             else:
                 x += 1
-        results[feat] = dict(files=list(files), total=len(sites), unique=u, multi=m, miss=x, sites=entries)
-        tot_s += len(sites); tot_u += u; tot_m += m; tot_x += x
+        results[feat] = dict(files=list(files), total=len(sites), unique=u, multi=m, miss=x, warnings=w, sites=entries)
+        tot_s += len(sites); tot_u += u; tot_m += m; tot_x += x; tot_w += w
         pct = (100.0 * u / len(sites)) if sites else 0.0
-        print(f'{feat:22s} {len(sites):5d} {u:6d} {m:5d} {x:4d}  {pct:5.1f}%')
+        print(f'{feat:22s} {len(sites):5d} {u:6d} {m:5d} {x:4d} {w:4d}  {pct:5.1f}%')
 
-    print('-' * 62)
+    print('-' * 68)
     pct = (100.0 * tot_u / tot_s) if tot_s else 0.0
-    print(f'{"TOTAL":22s} {tot_s:5d} {tot_u:6d} {tot_m:5d} {tot_x:4d}  {pct:5.1f}%')
+    print(f'{"TOTAL":22s} {tot_s:5d} {tot_u:6d} {tot_m:5d} {tot_x:4d} {tot_w:4d}  {pct:5.1f}%')
 
     OUT_JSON.write_text(json.dumps(results, indent=2), encoding='utf-8')
     print(f'\nSaved full matrix to {OUT_JSON}')
