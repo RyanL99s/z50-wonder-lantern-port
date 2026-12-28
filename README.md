@@ -4,7 +4,7 @@
 
 > **WARNING: UNTESTED ON PHYSICAL NIKON Z50 HARDWARE — BRICK RISK!**
 >
-> All 14 implemented features pass **51 / 51 offline Unicorn ARMv7 simulation tests**, 3-base relocation checks, CRC-16 checks, and reverse-restore checks, **but this port has NOT been flashed to or tested on a physical Nikon Z50 camera.**
+> All 15 implemented features pass **67 / 67 offline Unicorn ARMv7 simulation tests**, 3-base relocation checks, CRC-16 checks, and reverse-restore checks, **but this port has NOT been flashed to or tested on a physical Nikon Z50 camera.**
 >
 > **Do NOT flash this on a primary camera.** This repository is published specifically to request **static code review and hardware safety feedback** from experienced Nikon / Wonder Lantern reverse engineers.
 >
@@ -14,7 +14,7 @@
 
 ---
 
-## Status Summary (14 / 37 Implemented, 51 / 51 Unicorn Tests Passed)
+## Status Summary (15 / 37 Implemented, 67 / 67 Unicorn Tests Passed)
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
@@ -32,9 +32,10 @@
 | 12 | `starlight` | `Z50/STAR.ON` (`1`/`2`/`3`) | Unicorn PASS (`0x1010D9C0`, stack-copy `Tv` override only) |
 | 13 | `net-priority` | `Z50/NETPR.ON` (`1`/`2`) | Unicorn PASS (15 Wi-Fi/PTP tasks via `td_ref_dsname` `0x10035D3D` + `tk_chg_pri` `0x10035E48`) |
 | 14 | `af-priority` | `Z50/AFPRI.ON` (`1`) | Unicorn PASS (`CONTAF` 24→15, `AF_AREA` 18→15 via same T-Kernel SVCs) |
+| 15 | `shutter-sound` | `Z50/SHUTTER.ON` (`1`–`6`) + `Z50/SHUTTER.WAV` | Unicorn PASS (canonical 8 kHz mono 16-bit PCM WAV → 48 kHz stereo ×6, `0x1007322C`/`0x100734E6`/`0x10079292`, zero RAM when off; Z30 silent key `0x188C` absent on Z50 so gated by `SHUTTER.ON`) |
 
 ### Not Yet Packaged (Zero-Guessing Policy)
-- **Partially anchored (need remaining offsets before enabling)**: `shutter-sound` (audio/shot hooks found; stop/callback & DMA test pending), `focus-lock` (`0x48`/`0x49` lens command builders found; `DIST`/`POS`/`SERIAL` RAM pending), `nef-compression` (1/6 sites verified at `0x101D0210`), `battery-percent` (draw entry `0x1045B720` found; pack voltage mV RAM pending), `iso-double-click` movie `0xC08` + lock check.
+- **Partially anchored (need remaining offsets before enabling)**: `focus-lock` (`0x48`/`0x49` lens command builders found; `DIST`/`POS`/`SERIAL` RAM pending), `nef-compression` (1/6 sites verified at `0x101D0210`), `battery-percent` (draw entry `0x1045B720` found; pack voltage mV RAM pending), `iso-double-click` movie `0xC08` + lock check.
 - **Large multi-hook subsystems (need dedicated Ghidra reversing)**: `menu-framework`, `imenu-page2`, `portrait-ui`, `open-gate`, `oversampled-1080p`, `pre-capture`, `live-photo`, `3d-tracking`, `track-recover`, `gyro-evr`, `aspect-profiles`, `af-tracker`, `custom-disp`, `photo-zebra`, `skin-soften`, `focal-length`, `af-frame-colour`, `af-jump-confirm`, `subject-shield`.
 - **Confirmed absent on Z50**: `m900` (`movw r0, #0x11a3`: 7 hits on Z30, **0 hits on Z50**).
 
@@ -50,12 +51,19 @@
 
 ---
 
+## Related Z50 C 2.60 Ecosystem & Recovery Reference
+
+- **`n510z/z50-sd-mods`** (camera-verified on Z50 C 2.60): Open Gate `3840×2560 25p` / `3216×2160 30p`, 17 photo & video hardware/ISP LUTs, 10 custom SD menu slots, and 10 NKA apps. Our port focuses on the **complementary Wonder Lantern features** not listed there (`wifi-5ghz`, `video-rot`, `mtp-fast`, `bitrate-slowmo-uncap`, `red-night`, `soft-focus`, `film-grain`, `date-stamp`, `iso-double-click`, `starlight`, `net-priority`, `af-priority`, `shutter-sound`, plus native `d8` 6-byte `grid3x3`).
+- **`n510z/z50-sapp`** (recovery research): Documents Z50's SAPP service SD-boot gate (**hold Playback + MENU + OK *before* inserting the battery**; gate confirmed on a healthy Z50, NOR rescuer script not yet implemented/tested on a real brick).
+
+---
+
 ## Cross-Machine Reproducibility & External Verification
 
 | Artifact / Symbol | Verified Value | Verified By |
 | :--- | :--- | :--- |
 | `EG163026.BIN` (`31,409,130 B`) | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | Local (Py 3.14) + `@Ryzonyx` (Py 3.12, `Fenestra#22`) |
-| `Z50/WL.PATCH` (`5,592 B`) | `fd648f52db13816780a242b478662c99ecebc3a6b0ac1398166c625ffef7c7d2` | Local (`check_repro.py`, 51/51 Unicorn, 0 warnings) |
+| `Z50/WL.PATCH` (`7,504 B`) | `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | Local (`check_repro.py`, 67/67 Unicorn, 0 warnings) |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
 
@@ -77,7 +85,7 @@ python z50_c260_port/build_z50_card.py
 # 3. Verify exact reproducible hashes, hygiene, and safety invariants (<180 Mbps, native d8 grid)
 python z50_c260_port/check_repro.py
 
-# 4. Run all 51 Unicorn ARMv7 end-to-end simulation tests
+# 4. Run all 67 Unicorn ARMv7 end-to-end simulation tests
 python z50_c260_port/test_z50_card_unicorn.py
 
 # 5. Optional: test / convert any Adobe .cube 3D LUT to 17x17x17 WL3L format (Z50/LUT.BIN)
@@ -89,6 +97,6 @@ python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.B
 
 ## 中文简要说明
 
-- **状态**：14 项功能已移植并通过 **49/49 Unicorn ARMv7 离线仿真**，**未经任何 Z50 真机验证，存在变砖风险**。
+- **状态**：15 项功能已移植并通过 **67/67 Unicorn ARMv7 离线仿真**，**未经任何 Z50 真机验证，存在变砖风险**。
 - **版权说明**：本仓库**不包含任何尼康原厂固件或二进制补丁**，请使用从尼康官网自行获取的 `Z_50_0260.bin` 在本地构建。
 - **征集目标**：优先请熟悉 Z50 / Wonder Lantern 的开发者帮忙**静态审查**上述 5 个关键安全问题，确认无误后再考虑使用备用机按「`WL.SKIP` 底座 → 纯 `WL.PATCH` → 逐个 `.ON`」顺序验证。

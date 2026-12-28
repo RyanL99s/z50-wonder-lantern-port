@@ -17,6 +17,10 @@ Included verified features in Z50/WL.PATCH:
   9. film-grain            (midtone xorshift32 Y grain @ 0x100A9EBA; A:\\Z50\\GRAIN.ON)
  10. date-stamp            (retro orange 'YY MM DD @ info+0x2538; A:\\Z50\\STAMP.ON)
  11. iso-double-click      (double-tap ISO -> Auto ISO 0x509 @ 0x102EFF4E; A:\\Z50\\ISODBL.ON)
+ 12. starlight             (liveview shutter floor raise @ 0x1010D9C0; A:\\Z50\\STAR.ON)
+ 13. net-priority          (15 Wi-Fi/PTP tasks priority boost; A:\\Z50\\NETPR.ON)
+ 14. af-priority           (CONTAF/AF_AREA priority boost; A:\\Z50\\AFPRI.ON)
+ 15. shutter-sound         (custom 8 kHz mono WAV shutter sound; A:\\Z50\\SHUTTER.ON + SHUTTER.WAV)
 
 Output: output/z50_card/{EG163026.BIN, EG163026.json, Z50/WL.PATCH, README_SD_CARD.md}
 """
@@ -1073,7 +1077,380 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     sl_path = plan.alloc(b'A:\\Z50\\STAR.ON\0')
     np_path = plan.alloc(b'A:\\Z50\\NETPR.ON\0')
     ap_path = plan.alloc(b'A:\\Z50\\AFPRI.ON\0')
+    ss_on_path = plan.alloc(b'A:\\Z50\\SHUTTER.ON\0')
+    ss_wav_path = plan.alloc(b'A:\\Z50\\SHUTTER.WAV\0')
     lut_path = plan.alloc(b'A:\\Z50\\LUT.BIN\0')
+
+    # 15. shutter-sound (canonical 8 kHz mono 16-bit PCM WAV -> 48 kHz stereo PCM with volume gain)
+    #     All Z50 C 2.60 addresses verified by disassembly against eg1630_026000.bi:
+    Z50_POOL_FREE = 0x1017235A
+    Z50_CACHE_CLN_INV = 0x101DB080
+    Z50_FD_CLOSE = 0x1029247E
+    Z50_AUDIO_STATE = 0xC21ADD38
+    Z50_AUDIO_BUSY_BYTE = 0xC18903B0
+    Z50_AUDIO_CFG = 0x10072C34
+    Z50_PCM_PLAY = 0x10072DEA
+    Z50_AUDIO_SEND_CMD = 0x100A9C74
+    Z50_AUDIO_CB = 0x101C85C1
+    Z50_AUDIO_STOP = 0x101C87E4
+    Z50_EV_AUDIO_START = 0x0418001E
+    Z50_EV_AUDIO_DONE = 0x04180022
+    Z50_EV_SHOT = 0x04190004
+    Z50_SS_CFG_SITE = 0x1007322C
+    Z50_SS_CFG_STOCK = bytes.fromhex('98f81c208df80090')
+    Z50_SS_CFG_MATCH_RET = 0x10073259
+    Z50_SS_CFG_STOCK_RET = 0x10073235
+    Z50_SS_DATA_FN = 0x100734E6
+    Z50_SS_DATA_STOCK = bytes.fromhex('70b5134c0646144d86b0')
+    Z50_SS_DATA_RET = 0x100734F1
+    Z50_SS_SHOT_SITE = 0x10079292
+    Z50_SS_SHOT_STOCK = bytes.fromhex('6a6d002accd0cf4869469047')
+    Z50_SS_SHOT_RET = 0x10079233
+    SS_WAV_MAX_BYTES = 17324
+    SS_WAV_MAX_DATA = 17280
+    SS_WAV_BUF_SIZE = 17344
+    # Nibble gain in quarters matching Z30 VOLUME_LEVELS = (100, 150, 200, 25, 50, 75)
+    SS_VOL_QUARTERS = (4 << 0) | (6 << 4) | (8 << 8) | (1 << 12) | (2 << 16) | (3 << 20)
+    # ss_state layout (32 bytes):
+    #   +0 enabled, +4 volume_code (0..5), +8 busy (0..4), +12 pending,
+    #   +16 result (0..7), +20 pcm_len, +24 pcm_ptr, +28 reserved
+    ss_state_addr = plan.alloc(bytes(32))
+    ss_base = plan.address
+    ss_validate_addr = ss_base + 0x00
+    ss_convert_addr = ss_base + 0x04
+    ss_load_addr = ss_base + 0x08
+    ss_trigger_addr = ss_base + 0x0C
+    ss_complete_addr = ss_base + 0x10
+    ss_cfg_addr = ss_base + 0x14
+    ss_data_addr = ss_base + 0x18
+    ss_shot_addr = ss_base + 0x1C
+
+    def _ss_guard(else_lbl: str) -> str:
+        return (
+            f"{c('r1', Z50_AUDIO_STATE)} ldrb r2, [r1, #28]; cmp r2, #18; bne {else_lbl}; "
+            f"ldr r2, [r1, #32]; {c('r3', ss_complete_addr | 1)} cmp r2, r3; bne {else_lbl}; "
+            f"{c('r1', ss_state_addr)} ldr r2, [r1, #0]; cmp r2, #1; bne {else_lbl}; "
+            f"ldr r2, [r1, #20]; cmp r2, #0; beq {else_lbl}; "
+            f"ldr r3, [r1, #24]; cmp r3, #0; beq {else_lbl}; "
+        )
+
+    ss_asm_src = _re.sub(r'//[^\n]*', '', f'''
+        b.w ss_validate;
+        b.w ss_convert;
+        b.w ss_load;
+        b.w ss_trigger;
+        b.w ss_complete;
+        b.w ss_cfg;
+        b.w ss_data;
+        b.w ss_shot;
+
+        // ss_cas(r0=ptr, r1=expected, r2=desired) -> r0=1 if swapped else 0
+        ss_cas:
+        dmb ish;
+        ss_cas_retry:
+        ldrex r3, [r0];
+        cmp r3, r1;
+        bne ss_cas_fail;
+        strex r3, r2, [r0];
+        cmp r3, #0;
+        bne ss_cas_retry;
+        dmb ish;
+        movs r0, #1;
+        bx lr;
+        ss_cas_fail:
+        clrex;
+        movs r0, #0;
+        bx lr;
+
+        // ss_validate(r0=wav_ptr, r1=size) -> r0=data_size (0 if invalid)
+        ss_validate:
+        push {{r4, lr}};
+        cmp r1, #46; blo ss_val_bad;
+        {c('r2', SS_WAV_MAX_BYTES)} cmp r1, r2; bhi ss_val_bad;
+        ldr r2, [r0]; {c('r3', 0x46464952)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #4]; adds r2, #8; cmp r2, r1; bne ss_val_bad;
+        ldr r2, [r0, #8]; {c('r3', 0x45564157)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #12]; {c('r3', 0x20746D66)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #16]; cmp r2, #16; bne ss_val_bad;
+        ldr r2, [r0, #20]; {c('r3', 0x00010001)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #24]; {c('r3', 8000)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #28]; {c('r3', 16000)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #32]; {c('r3', 0x00100002)} cmp r2, r3; bne ss_val_bad;
+        ldr r2, [r0, #36]; {c('r3', 0x61746164)} cmp r2, r3; bne ss_val_bad;
+        ldr r4, [r0, #40]; cmp r4, #0; beq ss_val_bad;
+        tst r4, #1; bne ss_val_bad;
+        {c('r2', SS_WAV_MAX_DATA)} cmp r4, r2; bhi ss_val_bad;
+        add r2, r4, #44; cmp r2, r1; bne ss_val_bad;
+        mov r0, r4; pop {{r4, pc}};
+        ss_val_bad:
+        movs r0, #0; pop {{r4, pc}};
+
+        // ss_convert(r0=src_pcm, r1=dst_pcm, r2=data_bytes, r3=vol_quarters) -> r0=out_bytes
+        ss_convert:
+        push {{r4-r11, lr}};
+        mov r4, r0; mov r5, r1; lsrs r6, r2, #1;
+        add r11, r2, r2, lsl #1; lsls r11, r11, #2;
+        movs r10, #6;
+        ss_conv_outer:
+        ldrsh r7, [r4]; mov r8, r7; cmp r6, #1; beq ss_conv_last;
+        ldrsh r8, [r4, #2];
+        ss_conv_last:
+        sub r8, r8, r7; mul r7, r7, r10; movs r9, #0;
+        ss_conv_inner:
+        mla r0, r8, r9, r7; sdiv r0, r0, r10; mul r0, r0, r3; asrs r0, r0, #2;
+        ssat r0, #16, r0;
+        strh r0, [r5], #2; strh r0, [r5], #2;
+        adds r9, #1; cmp r9, #6; bne ss_conv_inner;
+        adds r4, #2; subs r6, #1; bne ss_conv_outer;
+        mov r0, r11; pop {{r4-r11, pc}};
+
+        // ss_load() -> r0=1 on success (allocates temp WAV buf, validates, allocates exact PCM buf, frees WAV buf)
+        ss_load:
+        push {{r4-r10, lr}};
+        sub sp, #64;
+        {c('r4', ss_state_addr)}
+        add r0, r4, #8; movs r1, #0; movs r2, #1; bl ss_cas;
+        cmp r0, #1; bne ss_ld_busy;
+        movs r0, #0; str r0, [r4, #20]; str r0, [r4, #24];
+        {c('r0', SS_WAV_BUF_SIZE)} movs r1, #0; {n(Z50_POOL_ALLOC)}
+        cmp r0, #0; beq ss_ld_oom;
+        mov r7, r0;
+        mov r0, sp; movs r1, #48; {n(Z50_MEMSET)}
+        mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; {c('r1', ss_wav_path)} {n(Z50_SET_PATH)}
+        mov r0, sp; movs r1, #0; movs r2, #0; {n(Z50_OPEN)}
+        {c('r1', Z50_FS_OK)} cmp r0, r1; bne ss_ld_open_fail;
+        ldr r8, [sp, #8];
+        mov r0, r7; {c('r1', SS_WAV_BUF_SIZE)} {n(Z50_CACHE_CLN_INV)}
+        movs r5, #0;
+        ss_ld_loop:
+        {c('r2', SS_WAV_MAX_BYTES + 1)} subs r2, r2, r5; beq ss_ld_read_end;
+        movs r0, #0; str r0, [sp, #48];
+        mov r0, sp; adds r1, r7, r5; add r3, sp, #48; {n(Z50_READ)}
+        mov r6, r0;
+        {c('r1', Z50_FS_OK)} cmp r6, r1; bne ss_ld_read_end;
+        ldr r0, [sp, #48]; cmp r0, #0; beq ss_ld_read_end;
+        adds r5, r5, r0; b ss_ld_loop;
+        ss_ld_read_end:
+        mov r0, sp; {n(Z50_CLOSE)}
+        {c('r1', Z50_FS_OK)} cmp r0, r1; beq ss_ld_closed;
+        mov r0, r8; {n(Z50_FD_CLOSE)}
+        cmp r0, #0; bne ss_ld_close_fail;
+        ss_ld_closed:
+        {c('r1', Z50_FS_OK)} cmp r6, r1; bne ss_ld_read_fail;
+        mov r0, r7; {c('r1', SS_WAV_BUF_SIZE)} {n(Z50_CACHE_CLN_INV)}
+        mov r0, r7; mov r1, r5; bl ss_validate;
+        cmp r0, #0; beq ss_ld_invalid;
+        mov r9, r0;
+        add r0, r9, r9, lsl #1; lsls r0, r0, #2; mov r10, r0;
+        movs r1, #0; {n(Z50_POOL_ALLOC)}
+        cmp r0, #0; beq ss_ld_oom_free;
+        mov r6, r0;
+        ldr r3, [r4, #4]; cmp r3, #5; bls ss_ld_vol_ok; movs r3, #0;
+        ss_ld_vol_ok:
+        lsls r3, r3, #2; {c('r1', SS_VOL_QUARTERS)} lsr r3, r1, r3; and r3, r3, #15;
+        adds r0, r7, #44; mov r1, r6; mov r2, r9; bl ss_convert;
+        mov r9, r0;
+        mov r0, r6; mov r1, r9; {n(Z50_CACHE_CLN)}
+        mov r0, r7; {n(Z50_POOL_FREE)}
+        str r9, [r4, #20]; str r6, [r4, #24];
+        movs r0, #0; str r0, [r4, #16];
+        dmb ish; str r0, [r4, #8];
+        movs r0, #1; b ss_ld_done;
+        ss_ld_open_fail:
+        ldr r8, [sp, #8]; cmp r8, #0; blt ss_ld_missing;
+        mov r0, sp; {n(Z50_CLOSE)}
+        ss_ld_missing:
+        mov r0, r7; {n(Z50_POOL_FREE)}
+        movs r5, #1; b ss_ld_unlock;
+        ss_ld_read_fail:
+        mov r0, r7; {n(Z50_POOL_FREE)}
+        movs r5, #2; b ss_ld_unlock;
+        ss_ld_invalid:
+        mov r0, r7; {n(Z50_POOL_FREE)}
+        movs r5, #3; b ss_ld_unlock;
+        ss_ld_close_fail:
+        mov r0, r7; {n(Z50_POOL_FREE)}
+        movs r5, #4; b ss_ld_unlock;
+        ss_ld_oom_free:
+        mov r0, r7; {n(Z50_POOL_FREE)}
+        ss_ld_oom:
+        movs r5, #6;
+        ss_ld_unlock:
+        str r5, [r4, #16];
+        movs r0, #0; dmb ish; str r0, [r4, #8];
+        movs r0, #0; b ss_ld_done;
+        ss_ld_busy:
+        movs r0, #5; str r0, [r4, #16];
+        movs r0, #0;
+        ss_ld_done:
+        add sp, #64; pop {{r4-r10, pc}};
+
+        // ss_start(r0=ss_state) -> r0=1 if enqueued else 0
+        ss_start:
+        push {{r4-r8, lr}};
+        mov r4, r0;
+        movs r0, #12; movs r1, #0; {n(Z50_POOL_ALLOC)} mov r5, r0; cmp r5, #0; beq ss_st_fail;
+        movs r0, #36; movs r1, #0; {n(Z50_POOL_ALLOC)} mov r6, r0; cmp r6, #0; beq ss_st_free_job;
+        mov r0, r6; movs r1, #36; {n(Z50_MEMSET)}
+        movs r0, #1; str r0, [r6]; str r0, [r6, #24];
+        movs r0, #31; strb r0, [r6, #4];
+        movs r0, #18; strb r0, [r6, #28];
+        {c('r0', ss_complete_addr | 1)} str r0, [r6, #32];
+        str r6, [r5];
+        {c('r0', Z50_AUDIO_CB)} str r0, [r5, #4];
+        movs r0, #0; str r0, [r5, #8];
+        {c('r0', Z50_EV_AUDIO_START)} mov r1, r5; {n(Z50_AUDIO_SEND_CMD)}
+        cmp r0, #0; beq ss_st_free_rec;
+        movs r0, #0; str r0, [r4, #16];
+        movs r0, #1; pop {{r4-r8, pc}};
+        ss_st_free_rec:
+        mov r0, r6; {n(Z50_POOL_FREE)}
+        ss_st_free_job:
+        mov r0, r5; {n(Z50_POOL_FREE)}
+        ss_st_fail:
+        movs r0, #6; str r0, [r4, #16];
+        movs r0, #0; str r0, [r4, #12]; dmb ish; str r0, [r4, #8];
+        pop {{r4-r8, pc}};
+
+        // ss_stop(r0=ss_state)
+        ss_stop:
+        push {{r4, lr}};
+        mov r4, r0;
+        add r0, r4, #8; movs r1, #3; movs r2, #4; bl ss_cas;
+        cmp r0, #1; bne ss_sp_done;
+        {n(Z50_AUDIO_STOP)}
+        cmp r0, #0; bne ss_sp_done;
+        movs r0, #3; dmb ish; str r0, [r4, #8];
+        movs r0, #0;
+        ss_sp_done:
+        pop {{r4, pc}};
+
+        // ss_trigger() -> r0=1 if triggered/queued else 0
+        ss_trigger:
+        push {{r4-r6, lr}};
+        {c('r4', ss_state_addr)}
+        ldr r0, [r4, #0]; cmp r0, #1; bne ss_tr_no;
+        ldr r0, [r4, #20]; cmp r0, #0; beq ss_tr_no;
+        ldr r0, [r4, #24]; cmp r0, #0; beq ss_tr_no;
+        ldr r0, [r4, #8]; cmp r0, #1; beq ss_tr_no;
+        cmp r0, #0; bne ss_tr_pend;
+        {c('r0', Z50_AUDIO_BUSY_BYTE)} ldrb r0, [r0]; cmp r0, #0; bne ss_tr_no;
+        add r0, r4, #8; movs r1, #0; movs r2, #2; bl ss_cas;
+        cmp r0, #1; bne ss_tr_no;
+        mov r0, r4; bl ss_start;
+        pop {{r4-r6, pc}};
+        ss_tr_pend:
+        cmp r0, #4; bhi ss_tr_no;
+        movs r0, #1; str r0, [r4, #12];
+        mov r0, r4; bl ss_stop;
+        pop {{r4-r6, pc}};
+        ss_tr_no:
+        movs r0, #0; pop {{r4-r6, pc}};
+
+        // ss_complete(r0=event, r1=result_struct) -> r0=1
+        ss_complete:
+        push {{r4-r6, lr}};
+        mov r5, r0; mov r6, r1;
+        {c('r4', ss_state_addr)}
+        {c('r0', Z50_EV_AUDIO_DONE)} cmp r5, r0; beq ss_cp_started;
+        adds r0, #1; cmp r5, r0; bne ss_cp_done;
+        ldr r0, [r6, #4]; cmp r0, #0; bne ss_cp_failed;
+        ldr r0, [r4, #12]; cmp r0, #1; bne ss_cp_idle;
+        ldr r0, [r4, #0]; cmp r0, #1; bne ss_cp_idle;
+        movs r0, #0; str r0, [r4, #12];
+        movs r0, #2; str r0, [r4, #8];
+        mov r0, r4; bl ss_start; b ss_cp_done;
+        ss_cp_failed:
+        movs r0, #7; str r0, [r4, #16];
+        ss_cp_idle:
+        movs r0, #0; str r0, [r4, #12]; dmb ish; str r0, [r4, #8]; b ss_cp_done;
+        ss_cp_started:
+        ldr r0, [r6, #4]; cmp r0, #0; bne ss_cp_done;
+        movs r0, #3; dmb ish; str r0, [r4, #8];
+        ldr r0, [r4, #12]; cmp r0, #1; bne ss_cp_done;
+        mov r0, r4; bl ss_stop;
+        ss_cp_done:
+        movs r0, #1; pop {{r4-r6, pc}};
+
+        // ss_cfg inline hook @ 0x1007322C (8 bytes: ldrb.w r2,[r8,#0x1c]; strb.w r9,[sp])
+        // Caller expects r0 = return value of Z50_AUDIO_CFG(sp, r6) at 0x10073258; r4..r9 intact.
+        ss_cfg:
+        push {{r1-r4, lr}};
+        {_ss_guard('ss_cfg_stock')}
+        {c('r3', 0x01010502)} str r3, [sp, #20];
+        str r2, [sp, #24];
+        movs r3, #0; str r3, [sp, #28];
+        add r0, sp, #20;
+        mov r1, r6;
+        {n(Z50_AUDIO_CFG)}
+        pop {{r1-r4, lr}};
+        .balign 4;
+        ldr.w pc, [pc, #0];
+        .word {Z50_SS_CFG_MATCH_RET};
+        ss_cfg_stock:
+        pop {{r1-r4, lr}};
+        ldrb.w r2, [r8, #0x1c];
+        strb.w r9, [sp];
+        .balign 4;
+        ldr.w pc, [pc, #0];
+        .word {Z50_SS_CFG_STOCK_RET};
+
+        // ss_data function hook @ 0x100734E6 (10 bytes)
+        ss_data:
+        push {{r0-r4, lr}};
+        sub sp, #24;
+        {_ss_guard('ss_data_stock')}
+        str r3, [sp, #0];
+        str r2, [sp, #4];
+        movs r1, #1; str r1, [sp, #8];
+        movs r1, #0; str r1, [sp, #12]; str r1, [sp, #16]; str r1, [sp, #20];
+        ldr r1, [sp, #24];
+        mov r0, sp;
+        {n(Z50_PCM_PLAY)}
+        add sp, #28;
+        pop {{r1-r4, pc}};
+        ss_data_stock:
+        add sp, #24;
+        pop {{r0-r4, lr}};
+        push {{r4-r6, lr}};
+        {c('r4', Z50_AUDIO_STATE)}
+        mov r6, r0;
+        {c('r5', Z50_AUDIO_BUSY_BYTE)}
+        sub sp, #0x18;
+        .balign 4;
+        ldr.w pc, [pc, #0];
+        .word {Z50_SS_DATA_RET};
+
+        // ss_shot hook @ 0x10079292 (12 bytes)
+        ss_shot:
+        ldr r2, [r5, #0x54];
+        cmp r2, #0;
+        beq ss_shot_exit;
+        {c('r0', Z50_EV_SHOT)}
+        mov r1, sp;
+        blx r2;
+        push {{r0-r3, r12, lr}};
+        mrs r0, apsr;
+        push {{r0, r1}};
+        bl ss_trigger;
+        pop {{r0, r1}};
+        msr apsr_nzcvq, r0;
+        pop {{r0-r3, r12, lr}};
+        ss_shot_exit:
+        .balign 4;
+        ldr.w pc, [pc, #0];
+        .word {Z50_SS_SHOT_RET};
+    ''')
+    ss_code = assemble(ss_asm_src, ss_base, 2048)
+    ss_alloc_addr = plan.alloc(ss_code)
+    assert ss_alloc_addr == ss_base
+    plan.edit(Z50_SS_CFG_SITE, jump(Z50_SS_CFG_SITE, ss_cfg_addr, len(Z50_SS_CFG_STOCK)),
+              'shutter-sound:cfg_site', Z50_SS_CFG_STOCK)
+    plan.edit(Z50_SS_DATA_FN, jump(Z50_SS_DATA_FN, ss_data_addr, len(Z50_SS_DATA_STOCK)),
+              'shutter-sound:data_fn', Z50_SS_DATA_STOCK)
+    plan.edit(Z50_SS_SHOT_SITE, jump(Z50_SS_SHOT_SITE, ss_shot_addr, len(Z50_SS_SHOT_STOCK)),
+              'shutter-sound:shot_hook', Z50_SS_SHOT_STOCK)
     WL3L_MAGIC = 0x4C334C57
     WL3L_FILE_BYTES = 8 + 17 * 17 * 17 * 3
     init_asm_src = _re.sub(r'//[^\n]*', '', f'''
@@ -1118,6 +1495,16 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r0, #49; bne ap_off; movs r0, #1; b ap_set;
         ap_off: movs r0, #0;
         ap_set: {c('r1', pri_state_addr)} str r0, [r1, #8];
+
+        {c('r0', ss_on_path)} bl read_1byte;
+        subs r0, r0, #49; cmp r0, #5; bhi ss_init_off;
+        {c('r1', ss_state_addr)} str r0, [r1, #4];
+        {c('r12', ss_load_addr | 1)} blx r12;
+        cmp r0, #1; bne ss_init_off;
+        {c('r1', ss_state_addr)} movs r0, #1; str r0, [r1, #0]; b ss_init_done;
+        ss_init_off:
+        {c('r1', ss_state_addr)} movs r0, #0; str r0, [r1, #0];
+        ss_init_done:
 
         mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {c('r1', lut_path)} {n(Z50_SET_PATH)}
@@ -1196,6 +1583,20 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         state_addr=hex(pri_state_addr), tick_addr=hex(pri_tick_slot),
         tasks=[t[0].decode() for t in Z50_AF_TASKS],
         config='A:\\Z50\\AFPRI.ON',
+    )
+    info['shutter_sound'] = dict(
+        cfg_site=hex(Z50_SS_CFG_SITE), data_fn=hex(Z50_SS_DATA_FN), shot_hook=hex(Z50_SS_SHOT_SITE),
+        audio_state=hex(Z50_AUDIO_STATE), audio_busy_byte=hex(Z50_AUDIO_BUSY_BYTE),
+        audio_cfg=hex(Z50_AUDIO_CFG), pcm_play=hex(Z50_PCM_PLAY),
+        audio_send_cmd=hex(Z50_AUDIO_SEND_CMD), audio_cb=hex(Z50_AUDIO_CB),
+        audio_stop=hex(Z50_AUDIO_STOP), state_addr=hex(ss_state_addr),
+        core_base=hex(ss_base), core_size=len(ss_code),
+        entry_offsets=dict(validate='0x0', convert='0x4', load='0x8', trigger='0xc',
+                           complete='0x10', cfg='0x14', data='0x18', shot='0x1c'),
+        format='canonical 44B WAV header, 8 kHz mono 16-bit LE PCM (46..17,324 B, <=1.08s)',
+        volume_codes='1=100%, 2=150%, 3=200%, 4=25%, 5=50%, 6=75%',
+        config='A:\\Z50\\SHUTTER.ON + A:\\Z50\\SHUTTER.WAV',
+        note='Gated explicitly by SHUTTER.ON (Z30 silent key 0x188C absent on Z50); recommend silent mode ON.',
     )
     info['init'] = dict(offset=hex(init_fn - plan.tail_base), address=hex(init_fn))
 

@@ -32,6 +32,9 @@ from unicorn.arm_const import (
     UC_ARM_REG_R2,
     UC_ARM_REG_R3,
     UC_ARM_REG_R4,
+    UC_ARM_REG_R6,
+    UC_ARM_REG_R8,
+    UC_ARM_REG_R9,
     UC_ARM_REG_SP,
 )
 
@@ -461,11 +464,14 @@ def main() -> int:
           and struct.unpack('<I', sim.uc.mem_read(pri_state_off, 4))[0] == 0
           and struct.unpack('<I', sim.uc.mem_read(pri_state_off + 8, 4))[0] == 0)
 
-    # --- Test 13: INIT loads all optional configs including STAR/NETPR/AFPRI/LUT.BIN ---
+    # --- Test 13: INIT loads all optional configs including STAR/NETPR/AFPRI/LUT.BIN/SHUTTER ---
     import cube_to_z50_lut
+    from z30_extensions import sound_wav
     # True 3D channel-swap LUT (R'=B, G'=R, B'=G) — impossible with any 1D curve / NP3!
     swap_rows = [(b, r, g) for b in (0.0, 1.0) for g in (0.0, 1.0) for r in (0.0, 1.0)]
     lut_bin = cube_to_z50_lut.pack_wl3l(2, swap_rows)
+    test_wav = sound_wav.example_wav(1)
+    test_wav_data_size = struct.unpack_from('<I', test_wav, 40)[0]
     sim2 = Z50Sim(eg, report, {
         'A:\\Z50\\WL.PATCH': patch,
         'A:\\Z50\\REDNIGHT.ON': b'2',
@@ -476,6 +482,8 @@ def main() -> int:
         'A:\\Z50\\STAR.ON': b'2',
         'A:\\Z50\\NETPR.ON': b'1',
         'A:\\Z50\\AFPRI.ON': b'1',
+        'A:\\Z50\\SHUTTER.ON': b'5',  # enabled, 50% volume (code 4)
+        'A:\\Z50\\SHUTTER.WAV': test_wav,
         'A:\\Z50\\LUT.BIN': lut_bin,
     })
     cell2, log2 = sim2.run_loader_ticks(12)
@@ -863,6 +871,200 @@ def main() -> int:
     sim2.call_thumb(pri_tick2)
     check('net-priority (Aggressive) applies 25/25/29/27 in next window',
           ch_on == [('PTPSIC', 25), ('PCW_SEND', 25), ('PTPCCYC', 29), ('LSMAIN', 27)], str(ch_on))
+
+    # --- Test 22: shutter-sound real Thumb-2 execution ---
+    ss_meta = fmeta['shutter_sound']
+    ss_state_off = int(ss_meta['state_addr'], 16) - 0x20000000 + tail_base
+    ss_state2 = int(ss_meta['state_addr'], 16) - 0x20000000 + tb2
+    ss_base2 = int(ss_meta['core_base'], 16) - 0x20000000 + tb2
+    ss_val2 = ss_base2 + 0x00
+    ss_conv2 = ss_base2 + 0x04
+    ss_comp2 = ss_base2 + 0x10
+
+    ss_off_words = struct.unpack('<8I', sim.uc.mem_read(ss_state_off, 32))
+    check('shutter-sound disabled & zero RAM when SHUTTER.ON absent',
+          ss_off_words[0] == 0 and ss_off_words[5] == 0 and ss_off_words[6] == 0, str(ss_off_words))
+
+    ss_on_words = struct.unpack('<8I', sim2.uc.mem_read(ss_state2, 32))
+    exp_pcm_len = test_wav_data_size * 12
+    check('shutter-sound INIT loads canonical WAV @ 50% volume (code 4)',
+          ss_on_words[0] == 1 and ss_on_words[1] == 4 and ss_on_words[2] == 0
+          and ss_on_words[4] == 0 and ss_on_words[5] == exp_pcm_len and ss_on_words[6] != 0,
+          str(ss_on_words))
+
+    # Validator tests
+    wav_scratch = 0xC6200000
+    sim2.uc.mem_write(wav_scratch, test_wav)
+    check('shutter-sound validate accepts canonical 8 kHz mono 16-bit WAV',
+          sim2.call_thumb(ss_val2, r0=wav_scratch, r1=len(test_wav)) == test_wav_data_size)
+    bad_rate = bytearray(test_wav)
+    struct.pack_into('<I', bad_rate, 24, 16000)
+    sim2.uc.mem_write(wav_scratch, bytes(bad_rate))
+    check('shutter-sound validate rejects 16 kHz WAV',
+          sim2.call_thumb(ss_val2, r0=wav_scratch, r1=len(bad_rate)) == 0)
+    bad_stereo = bytearray(test_wav)
+    struct.pack_into('<H', bad_stereo, 22, 2)
+    sim2.uc.mem_write(wav_scratch, bytes(bad_stereo))
+    check('shutter-sound validate rejects stereo WAV',
+          sim2.call_thumb(ss_val2, r0=wav_scratch, r1=len(bad_stereo)) == 0)
+    bad_riff = bytearray(test_wav)
+    struct.pack_into('<I', bad_riff, 4, len(test_wav))
+    sim2.uc.mem_write(wav_scratch, bytes(bad_riff))
+    check('shutter-sound validate rejects bad RIFF size',
+          sim2.call_thumb(ss_val2, r0=wav_scratch, r1=len(bad_riff)) == 0)
+
+    # Upsample & volume scaling (100% vs 50% vs 200% saturation)
+    src_pcm = 0xC6210000
+    dst_100 = 0xC6211000
+    dst_50 = 0xC6212000
+    dst_200 = 0xC6213000
+    in_samples = struct.pack('<4h', 0, 12000, -12000, 20000)
+    sim2.uc.mem_write(src_pcm, in_samples)
+    out100_n = sim2.call_thumb(ss_conv2, r0=src_pcm, r1=dst_100, r2=len(in_samples), r3=4)
+    out50_n = sim2.call_thumb(ss_conv2, r0=src_pcm, r1=dst_50, r2=len(in_samples), r3=2)
+    out200_n = sim2.call_thumb(ss_conv2, r0=src_pcm, r1=dst_200, r2=len(in_samples), r3=8)
+    s100 = struct.unpack('<48h', sim2.uc.mem_read(dst_100, 96))
+    s50 = struct.unpack('<48h', sim2.uc.mem_read(dst_50, 96))
+    s200 = struct.unpack('<48h', sim2.uc.mem_read(dst_200, 96))
+    check('shutter-sound convert 8k->48k stereo x6 & volume/clamp',
+          out100_n == 96 and out50_n == 96 and out200_n == 96
+          and s100[0] == 0 and s100[1] == 0 and s100[2] == 2000 and s100[3] == 2000
+          and s50[2] == 1000 and s50[12] == 6000
+          and s200[36] == 32767 and s200[37] == 32767,
+          f's100={s100[:6]} s50={s50[12:14]} s200={s200[36:38]}')
+
+    # Hook tests: CFG_SITE (0x1007322C), DATA_FN (0x100734E6), SHOT_HOOK (0x10079292), complete
+    AUDIO_STATE = 0xC21ADD38
+    AUDIO_BUSY = 0xC18903B0
+    cfg_calls = []
+    pcm_calls = []
+    send_calls = []
+    stop_calls = [0]
+    def _mock_cfg():
+        sp_arg = sim2.uc.reg_read(UC_ARM_REG_R0)
+        r1_arg = sim2.uc.reg_read(UC_ARM_REG_R1)
+        cfg_calls.append((struct.unpack('<3I', sim2.uc.mem_read(sp_arg, 12)), r1_arg))
+        sim2._ret(1)
+    def _mock_pcm():
+        d_arg = sim2.uc.reg_read(UC_ARM_REG_R0)
+        c_arg = sim2.uc.reg_read(UC_ARM_REG_R1)
+        pcm_calls.append((struct.unpack('<6I', sim2.uc.mem_read(d_arg, 24)), c_arg))
+        sim2._ret(1)
+    def _mock_send():
+        ev = sim2.uc.reg_read(UC_ARM_REG_R0)
+        job = sim2.uc.reg_read(UC_ARM_REG_R1)
+        rec, cb, zero = struct.unpack('<3I', sim2.uc.mem_read(job, 12))
+        rec_words = struct.unpack('<9I', sim2.uc.mem_read(rec, 36))
+        send_calls.append((ev, cb, rec_words[7] & 0xFF, rec_words[8]))
+        sim2._ret(1)
+    def _mock_stop():
+        stop_calls[0] += 1
+        sim2._ret(1)
+
+    sim2.stubs[0x10072C34] = _mock_cfg
+    sim2.stubs[0x10072DEA] = _mock_pcm
+    sim2.stubs[0x100A9C74] = _mock_send
+    sim2.stubs[0x101C87E4] = _mock_stop
+    sim2.stubs[0x10073258] = lambda: sim2.uc.reg_write(UC_ARM_REG_PC, STOP_ADDR)
+    sim2.stubs[0x10073234] = lambda: sim2.uc.reg_write(UC_ARM_REG_PC, STOP_ADDR)
+    sim2.stubs[0x100734F0] = lambda: sim2.uc.reg_write(UC_ARM_REG_PC, STOP_ADDR)
+    sim2.stubs[0x10079232] = lambda: sim2.uc.reg_write(UC_ARM_REG_PC, STOP_ADDR)
+
+    # CFG_SITE match
+    cfg_sp = STACK_BASE + STACK_SIZE - 0x200
+    sim2.uc.mem_write(cfg_sp, b'\xAA' * 12)
+    sim2.uc.mem_write(AUDIO_STATE + 28, bytes([18]))
+    sim2.uc.mem_write(AUDIO_STATE + 32, struct.pack('<I', ss_comp2 | 1))
+    sim2.uc.reg_write(UC_ARM_REG_SP, cfg_sp)
+    sim2.uc.reg_write(UC_ARM_REG_R6, 0x12345678)
+    sim2.uc.reg_write(UC_ARM_REG_R8, AUDIO_STATE)
+    sim2.uc.reg_write(UC_ARM_REG_R9, 2)
+    sim2.uc.emu_start(0x1007322C | 1, STOP_ADDR, count=1_000_000)
+    check('shutter-sound CFG_SITE injects 48k stereo (0x01010502) & pcm_len',
+          len(cfg_calls) == 1 and cfg_calls[0] == ((0x01010502, exp_pcm_len, 0), 0x12345678)
+          and sim2.uc.reg_read(UC_ARM_REG_R0) == 1 and sim2.uc.reg_read(UC_ARM_REG_SP) == cfg_sp,
+          str(cfg_calls))
+
+    # CFG_SITE stock fallback
+    cfg_calls.clear()
+    sim2.uc.mem_write(cfg_sp, b'\xAA' * 12)
+    sim2.uc.mem_write(AUDIO_STATE + 28, bytes([5]))
+    sim2.uc.mem_write(AUDIO_STATE + 0x1C, bytes([5]))
+    sim2.uc.reg_write(UC_ARM_REG_SP, cfg_sp)
+    sim2.uc.reg_write(UC_ARM_REG_R8, AUDIO_STATE)
+    sim2.uc.reg_write(UC_ARM_REG_R9, 2)
+    sim2.uc.emu_start(0x1007322C | 1, STOP_ADDR, count=1_000_000)
+    check('shutter-sound CFG_SITE passes non-custom audio to stock (0x10073234)',
+          cfg_calls == [] and sim2.uc.mem_read(cfg_sp, 1)[0] == 2
+          and sim2.uc.reg_read(UC_ARM_REG_R2) == 5 and sim2.uc.reg_read(UC_ARM_REG_SP) == cfg_sp)
+
+    # DATA_FN match
+    sim2.uc.mem_write(AUDIO_STATE + 28, bytes([18]))
+    sim2.uc.mem_write(AUDIO_STATE + 32, struct.pack('<I', ss_comp2 | 1))
+    rc_data = sim2.call_thumb(0x100734E6, r0=0xCAFEBABE)
+    check('shutter-sound DATA_FN submits custom PCM buffer to Z50_PCM_PLAY',
+          rc_data == 1 and len(pcm_calls) == 1
+          and pcm_calls[0] == ((ss_on_words[6], exp_pcm_len, 1, 0, 0, 0), 0xCAFEBABE),
+          str(pcm_calls))
+
+    # DATA_FN stock fallback
+    pcm_calls.clear()
+    sim2.uc.mem_write(AUDIO_STATE + 28, bytes([5]))
+    sim2.uc.reg_write(UC_ARM_REG_SP, cfg_sp)
+    sim2.uc.reg_write(UC_ARM_REG_R0, 0xDEADBEEF)
+    sim2.uc.emu_start(0x100734E6 | 1, STOP_ADDR, count=1_000_000)
+    check('shutter-sound DATA_FN passes non-custom audio to stock (0x100734F0)',
+          pcm_calls == [] and sim2.uc.reg_read(UC_ARM_REG_R4) == AUDIO_STATE
+          and sim2.uc.reg_read(UC_ARM_REG_R5) == AUDIO_BUSY
+          and sim2.uc.reg_read(UC_ARM_REG_R6) == 0xDEADBEEF)
+
+    # SHOT_HOOK trigger -> complete(started) -> overlapping shot(stop) -> complete(finished re-trigger)
+    shot_r5 = 0xC6220000
+    shot_cb_hits = [0]
+    shot_cb_addr = 0xC6220100
+    sim2.uc.mem_write(shot_cb_addr, b'\x70\x47')  # bx lr
+    sim2.stubs[shot_cb_addr] = lambda: (shot_cb_hits.__setitem__(0, shot_cb_hits[0] + 1), sim2._ret(0))
+    sim2.uc.mem_write(shot_r5 + 0x54, struct.pack('<I', shot_cb_addr | 1))
+    sim2.uc.mem_write(AUDIO_BUSY, b'\x00')
+    sim2.uc.reg_write(UC_ARM_REG_SP, cfg_sp)
+    sim2.uc.reg_write(UC_ARM_REG_R5, shot_r5)
+    sim2.uc.emu_start(0x10079292 | 1, STOP_ADDR, count=1_000_000)
+    check('shutter-sound SHOT_HOOK calls stock cb & enqueues EV_AUDIO_START (0x0418001E)',
+          shot_cb_hits[0] == 1 and len(send_calls) == 1
+          and send_calls[0] == (0x0418001E, 0x101C85C1, 18, ss_comp2 | 1),
+          str(send_calls))
+
+    # complete(0x04180022, ok) -> busy = 3 (playing)
+    res_buf = 0xC6220200
+    sim2.uc.mem_write(res_buf, struct.pack('<2I', 0, 0))
+    sim2.call_thumb(ss_comp2, r0=0x04180022, r1=res_buf)
+    check('shutter-sound complete(started) transitions busy 2 -> 3',
+          struct.unpack('<I', sim2.uc.mem_read(ss_state2 + 8, 4))[0] == 3)
+
+    # Overlapping shot while busy==3 sets pending=1 & calls Z50_AUDIO_STOP
+    sim2.uc.reg_write(UC_ARM_REG_SP, cfg_sp)
+    sim2.uc.reg_write(UC_ARM_REG_R5, shot_r5)
+    sim2.uc.emu_start(0x10079292 | 1, STOP_ADDR, count=1_000_000)
+    check('shutter-sound overlapping shot queues pending & calls Z50_AUDIO_STOP',
+          stop_calls[0] == 1 and struct.unpack('<I', sim2.uc.mem_read(ss_state2 + 12, 4))[0] == 1)
+
+    # complete(0x04180023, ok) -> clears pending & re-triggers playback
+    sim2.call_thumb(ss_comp2, r0=0x04180023, r1=res_buf)
+    check('shutter-sound complete(finished) re-triggers pending shot',
+          len(send_calls) == 2 and struct.unpack('<I', sim2.uc.mem_read(ss_state2 + 12, 4))[0] == 0
+          and struct.unpack('<I', sim2.uc.mem_read(ss_state2 + 8, 4))[0] == 2)
+
+    # Invalid WAV at INIT disables feature cleanly with result=3
+    sim3 = Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\SHUTTER.ON': b'1',
+        'A:\\Z50\\SHUTTER.WAV': b'NOT_A_WAV_FILE' * 4,
+    })
+    cell3, _ = sim3.run_loader_ticks(12)
+    tb3 = (cell3 >> 16) << 16
+    ss3 = struct.unpack('<8I', sim3.uc.mem_read(int(ss_meta['state_addr'], 16) - 0x20000000 + tb3, 32))
+    check('shutter-sound INIT rejects invalid WAV (enabled=0, result=3)',
+          ss3[0] == 0 and ss3[4] == 3 and ss3[5] == 0 and ss3[6] == 0, str(ss3))
 
     print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
     return 0
