@@ -35,7 +35,7 @@
 | 15 | `shutter-sound` | `Z50/SHUTTER.ON` (`1`–`6`) + `Z50/SHUTTER.WAV` | Unicorn PASS (canonical 8 kHz mono 16-bit PCM WAV → 48 kHz stereo ×6, `0x1007322C`/`0x100734E6`/`0x10079292`, zero RAM when off; Z30 silent key `0x188C` absent on Z50 so gated by `SHUTTER.ON`) |
 
 ### Not Yet Packaged (Zero-Guessing Policy)
-- **Partially anchored (need remaining offsets before enabling)**: `focus-lock` (`0x48`/`0x49` lens command builders found; `DIST`/`POS`/`SERIAL` RAM pending), `nef-compression` (1/6 sites verified at `0x101D0210`), `battery-percent` (draw entry `0x1045B720` found; pack voltage mV RAM pending), `iso-double-click` movie `0xC08` + lock check.
+- **Partially anchored (need remaining offsets or C-payload recompilation)**: `battery-percent` (4/4 draw hooks incl. `CLEAR 0x1045D3F2` + `BatteryCheckService` `0xC23582F0`/`0xC23582F4` located; numeric unit pending live confirmation), `focus-lock` (cmd `0x48` builder `0x1010244C` & `BUFFER 0x100CE68C` + `LensInfo_c` `0x101633CC..0x10163B1E` found; `DIST`/`POS`/`SERIAL` RAM & C-payload rebuild pending), `nef-compression` (1/6 sites verified at `0x101D0210`), `iso-double-click` movie `0xC08` + lock check.
 - **Large multi-hook subsystems (need dedicated Ghidra reversing)**: `menu-framework`, `imenu-page2`, `portrait-ui`, `open-gate`, `oversampled-1080p`, `pre-capture`, `live-photo`, `3d-tracking`, `track-recover`, `gyro-evr`, `aspect-profiles`, `af-tracker`, `custom-disp`, `photo-zebra`, `skin-soften`, `focal-length`, `af-frame-colour`, `af-jump-confirm`, `subject-shield`.
 - **Confirmed absent on Z50**: `m900` (`movw r0, #0x11a3`: 7 hits on Z30, **0 hits on Z50**).
 
@@ -66,6 +66,7 @@
 | `Z50/WL.PATCH` (`7,504 B`) | `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | Local (`check_repro.py`, 67/67 Unicorn, 0 warnings) |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
+| Physical SAPP read-only probe (`0` NOR writes) | Boot 128K `0x0FD0999D`, 256K `0x7EAD26AD`, MAIN `0x8921510D` (`12.47 s`) | Physical Z50 C 2.60 (64 GB exFAT SDXC works natively; trailing 2B CRC-16 left `0xFFFF` in NOR) |
 
 ---
 

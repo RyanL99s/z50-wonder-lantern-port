@@ -57,3 +57,33 @@
 3. 安装 `keystone-engine` 和 `unicorn`（`pip install keystone-engine unicorn`），接入 `tests/test_card_loader.py` 做完整的离线 ARM/Thumb 仿真回归。
 4. 检查 `ex1630_021000.bi` 与 EG bank 分区大小确认刷机安全性。
 5. 将本目录整理出的 `z50_260.py` 与验证数据反馈到 **[WonderLantern/Fenestra#22](https://github.com/WonderLantern/Fenestra/issues/22)**，与正在做 Z50 实机测试/dump 的社区开发者协同完成真机验证。
+
+## 6. 后续深挖与真机只读探针更新（2026-12-28）
+
+> 最新状态请以根目录 [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md) 为准（当前已移植 **15 项功能**，通过 **67 / 67 Unicorn ARMv7 仿真**，`EG163026.BIN` 仍未经真机刷写）。
+
+### 6.1 实体 Z50 C 2.60 只读 SAPP 探针验证（零 NOR 写入）
+复用 `n510z/z50-sapp` 引导流程（`回放 ▶ + MENU + OK` 先按住再插电池）与 `sapp_pio_log.py` 单扇区 PIO 安全日志，在实体 Z50 C 2.60 上实测：
+- **64 GB exFAT SDXC 卡在 `DSC BootLoader Ver.0.02` 原生可用**（ROM FAT 读取与 SDHCI PIO 单扇区回写 `BOOTLOG.BIN` @ LBA `68608` 均一次成功）。
+- 现场寄存器：`EX pin (0x0428201C) = 0x00008200`、`SCTLR = 0x00C50878`、`CBAR = 0x04300000`、`CNTFRQ = 48 MHz`。
+- **Boot 块 0（`0x10000000..0x1001FFFF`，128 KiB）**：CRC-32 **`0x0FD0999D`**。
+- **HWBOOT-4 区间（`0x10000000..0x1003FFFF`，256 KiB）**：CRC-32 **`0x7EAD26AD`**。
+- **MAIN（`0x10020000`，`31,404,090 B`）**：开启 I-Cache + 4 字节按字读取后 **`12,466.6 ms`** 算完，CRC-32 **`0x8921510D`** — 与 `crc32(eg1630_026000.bi[:-2] + b'\xff\xff')` 逐比特一致（更新包末尾 2 B CRC-16 `0x93C5` 在 NOR 中保持擦除态 `0xFFFF`）。
+
+### 6.2 `shutter-sound`（#15）已完成验证
+- `CFG_SITE = 0x1007322C`（内联，回 `0x10073258`/`0x10073234`）、`DATA_FN = 0x100734E6`、`SHOT_HOOK = 0x10079292`
+- `AUDIO_STATE = 0xC21ADD38`、`AUDIO_BUSY_BYTE = 0xC18903B0`、`AUDIO_CFG = 0x10072C34`、`PCM_PLAY = 0x10072DEA`、`AUDIO_SEND_CMD = 0x100A9C74`、`AUDIO_CB = 0x101C85C1`、`AUDIO_STOP = 0x101C87E4`
+- 事件 ID 与 Z30 一致：`0x0418001E` / `0x04180022` / `0x04180023`、`EV_SHOT = 0x04190004`；Z30 静音键 `0x188C` 在 Z50 不存在，故由 `Z50/SHUTTER.ON`（`1`–`6`）显式门控。
+
+### 6.3 新增逆向锚点（零猜测，待补最后数据/单位或重编译 C 载荷）
+- **`battery-percent`**：
+  - 4/4 绘制钩子已齐：`SITE = 0x1045B720`、`IMAGE = 0x1045D710`、`RECT = 0x1045CEB0`、`CLEAR = 0x1045D3F2`（24B 精确一致）。
+  - `BatteryCheckService.c`（`0x101F8D14`、`0x101F8C5A`）：实时状态块 `0xC23582E8`（`+0x00` 原始均值、`+0x08` = `0xC23582F0` 经 `0x101F8EB0` 换算后的实时电压、`+0x0C` = `0xC23582F4` 实时格数 `0..4`、`+0xA8` = `0xC2358390` `0x4C` B 快照）；电池曲线指针 `0xC2357E7C`（`+0x40..+0x4C` 四档阈值）；NTC 热敏电阻 `0xC2357EBC` 对照表 `0x11305A94`（`3025..2206`）；`0x101F8930` 离散电量映射（含 `0x64`=100%、`0x23`=35%）。
+  - **待确认**：`[0xC23582F0]` 数值单位（mV vs 其他缩放值）需真机读数或进一步反汇编标定确认。
+- **`focus-lock`**：
+  - 镜头驱动命令 `0x48` 构建器 `0x1010244C`（1-of-1 匹配 Z30 `0x100F7CC4`，字面量 `0xC18E4B60`），`BUFFER` 辅助 `0x100CE68C`（Z30 `0x100FBB6C`）。
+  - `LensInfo_c`：`0x1015F9B6`、`0x101633CC`、`0x10163A5A`、`0x10163B1E`（基址 `0xC18DD5C0` / `0xC18DD640`），Z 卡口属性查询 `0x1015DF20`（`0x101A`/`0x5005`/`0x5006`/`0x502F`/`0x5030`/`0x6042`）。
+  - **待确认**：`DIST`/`SERIAL`/`POS`/`SCALE` RAM 字段，以及从源码重编译 `modules/focus_lock/focus_lock.c`（Z30 为 9,976 B 预编译 C 载荷）。
+- **`nef-compression`**：仅 1/6 匹配（`0x101D0210`，`strb.w r1, [sl, #0x25a]`），其余 5/6 在 Z50 上不走 `0x25A → 0x22C` 管道，暂不打包。
+- **`af-tracker` / `skin-soften`**：分别为 15,876 B / 6,560 B 的预编译 C 模块（硬编码 Z30 RAM/ROM 地址），需完成 Z50 偏移映射后重编译。
+- **`m900` 扫描器修正**：`scan_all_features.py` 已按 `@Ryzonyx` 建议标记 `MASK`-only key-driven getter（`0x100C487C` 标 `Warn=1`），防止误判 `0x11A3` 存在。

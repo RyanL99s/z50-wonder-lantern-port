@@ -45,7 +45,7 @@
 | 15 | 自定义快门声音 (`shutter-sound`) | `Z50/SHUTTER.ON`（`1`–`6`）+ `Z50/SHUTTER.WAV` | PASS（标准 8 kHz 单声道 16 位 PCM WAV → 48 kHz 立体声 ×6，支持 6 档音量，关闭时零额外 RAM；Z30 静音键 `0x188C` 在 Z50 不存在，故由 `SHUTTER.ON` 显式门控，建议搭配静音拍摄） |
 
 ### 暂未打包的功能（坚持零猜地址原则）
-- **已找到部分核心锚点，待补外围地址**：`focus-lock`（已确认镜头命令 `0x48`/`0x49`）、`nef-compression`（已确认 1/6 站点 `0x101D0210`）、`battery-percent`（已确认绘制入口 `0x1045B720`，待补电压 mV RAM）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
+- **已找到部分核心锚点，待补单位/数据或重编译 C 载荷**：`battery-percent`（4/4 绘制钩子含 `CLEAR 0x1045D3F2` + `BatteryCheckService` `0xC23582F0`/`0xC23582F4` 已定位，待真机确认电压单位）、`focus-lock`（命令 `0x48` 构建器 `0x1010244C`、`BUFFER 0x100CE68C` 与 `LensInfo_c` `0x101633CC..0x10163B1E` 已定位，待补 `DIST`/`POS`/`SERIAL` 并重编译 C 载荷）、`nef-compression`（仅 1/6 命中 `0x101D0210`）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
 - **大型多钩子专属系统（待逐项 Ghidra 逆向）**：`menu-framework`、`imenu-page2`、`portrait-ui`、`open-gate`、`oversampled-1080p`、`pre-capture`、`live-photo`、`3d-tracking`、`track-recover`、`gyro-evr`、`aspect-profiles`、`af-tracker`、`custom-disp`、`photo-zebra`、`skin-soften`、`focal-length`、`af-frame-colour`、`af-jump-confirm`、`subject-shield`。
 - **原厂差异确认无法直接移植**：`m900`（`movw r0, #0x11a3` 在 Z30 出现 7 次，在 Z50 出现 **0 次**）。
 
@@ -86,6 +86,7 @@
 | `Z50/WL.PATCH`（`7,504 B`） | `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | 本机 `check_repro.py`（67/67 Unicorn，0 警告） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
+| 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
 
 ---
 
