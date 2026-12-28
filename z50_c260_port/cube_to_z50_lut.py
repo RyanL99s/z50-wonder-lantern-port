@@ -8,27 +8,45 @@ Format (WL3L v1, 14,747 bytes total for N=17):
   offset 8: size^3 * 3 bytes of u8 RGB output (R fastest, then G, then B)
 
 Usage:
-  python cube_to_z50_lut.py input.cube output/z50_card/Z50/LUT.BIN
+  python cube_to_z50_lut.py <input.cube> <output_LUT.BIN>
+  python cube_to_z50_lut.py --self-test
 """
 from __future__ import annotations
 
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 N = 17
 MAGIC = b'WL3L'
+EXPECTED_BYTES = 8 + N * N * N * 3
 
 
-def load_cube(path: Path) -> tuple[int, list[tuple[float, float, float]]]:
+def parse_cube_text(text: str) -> tuple[int, list[tuple[float, float, float]]]:
     size = 0
     rows: list[tuple[float, float, float]] = []
-    for raw in path.read_text(encoding='utf-8', errors='ignore').splitlines():
-        line = raw.strip()
-        if not line or line.startswith('#'):
+    domain_min = (0.0, 0.0, 0.0)
+    domain_max = (1.0, 1.0, 1.0)
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
             continue
-        if line.upper().startswith('LUT_3D_SIZE'):
+        upper = line.upper()
+        if upper.startswith('LUT_1D_SIZE'):
+            raise ValueError('1D .cube LUTs are not supported; provide a 3D LUT (LUT_3D_SIZE).')
+        if upper.startswith('LUT_3D_SIZE'):
             size = int(line.split()[1])
+            continue
+        if upper.startswith('DOMAIN_MIN'):
+            parts = line.split()
+            if len(parts) >= 4:
+                domain_min = (float(parts[1]), float(parts[2]), float(parts[3]))
+            continue
+        if upper.startswith('DOMAIN_MAX'):
+            parts = line.split()
+            if len(parts) >= 4:
+                domain_max = (float(parts[1]), float(parts[2]), float(parts[3]))
             continue
         if line[0].isalpha():
             continue
@@ -37,7 +55,13 @@ def load_cube(path: Path) -> tuple[int, list[tuple[float, float, float]]]:
             rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
     if size < 2 or len(rows) != size ** 3:
         raise ValueError(f'Invalid .cube LUT: size={size}, entries={len(rows)}')
+    if domain_min != (0.0, 0.0, 0.0) or domain_max != (1.0, 1.0, 1.0):
+        print(f'Warning: non-default .cube domain {domain_min}..{domain_max}; assuming normalized 0..1 input.')
     return size, rows
+
+
+def load_cube(path: Path) -> tuple[int, list[tuple[float, float, float]]]:
+    return parse_cube_text(path.read_text(encoding='utf-8', errors='ignore'))
 
 
 def sample_trilinear(size: int, rows: list[tuple[float, float, float]], r: float, g: float, b: float) -> tuple[int, int, int]:
@@ -80,13 +104,55 @@ def pack_wl3l(size: int, rows: list[tuple[float, float, float]]) -> bytes:
 
 
 def build_identity_wl3l() -> bytes:
-    rows = [(r / 1, g / 1, b / 1) for b in (0, 1) for g in (0, 1) for r in (0, 1)]
+    rows = [(float(r), float(g), float(b)) for b in (0, 1) for g in (0, 1) for r in (0, 1)]
     return pack_wl3l(2, rows)
 
 
+def self_test() -> int:
+    # 1. Identity .cube with comments & DOMAIN_MIN/MAX
+    cube_txt = '\n'.join([
+        'TITLE "Self-test identity" # inline comment',
+        'DOMAIN_MIN 0.0 0.0 0.0',
+        'DOMAIN_MAX 1.0 1.0 1.0',
+        'LUT_3D_SIZE 2',
+        *(f'{r} {g} {b}' for b in (0, 1) for g in (0, 1) for r in (0, 1)),
+    ])
+    with tempfile.NamedTemporaryFile('w', suffix='.cube', delete=False, encoding='utf-8') as tf:
+        tf.write(cube_txt)
+        tpath = Path(tf.name)
+    try:
+        sz, rows = load_cube(tpath)
+        assert sz == 2 and len(rows) == 8
+        blob = pack_wl3l(sz, rows)
+        assert len(blob) == EXPECTED_BYTES, f'bad size {len(blob)}'
+        magic, n_hdr, flags = struct.unpack_from('<4sHH', blob, 0)
+        assert magic == MAGIC and n_hdr == N and flags == 0
+        # Black corner (0,0,0) -> (0,0,0), White corner (16,16,16) -> (255,255,255)
+        assert blob[8:11] == bytes((0, 0, 0))
+        assert blob[-3:] == bytes((255, 255, 255))
+        # Red corner (16,0,0) -> (255,0,0)
+        r_off = 8 + 16 * 3
+        assert blob[r_off:r_off + 3] == bytes((255, 0, 0))
+    finally:
+        tpath.unlink(missing_ok=True)
+
+    # 2. Reject 1D LUT explicitly
+    try:
+        parse_cube_text('LUT_1D_SIZE 2\n0 0 0\n1 1 1\n')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('1D LUT should have been rejected')
+
+    print(f'cube_to_z50_lut self-test PASSED ({EXPECTED_BYTES:,} B WL3L {N}^3)')
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] == '--self-test':
+        return self_test()
     if len(sys.argv) != 3:
-        print('Usage: python cube_to_z50_lut.py <input.cube> <output_LUT.BIN>')
+        print('Usage: python cube_to_z50_lut.py <input.cube> <output_LUT.BIN> | --self-test')
         return 1
     size, rows = load_cube(Path(sys.argv[1]))
     out = pack_wl3l(size, rows)
