@@ -17,8 +17,8 @@ OUT = ROOT / 'output' / 'z50_card'
 
 EXPECTED_EG_SIZE = 31_409_130
 EXPECTED_EG_SHA256 = 'e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4'
-EXPECTED_PATCH_SIZE = 7_504
-EXPECTED_PATCH_SHA256 = 'ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77'
+EXPECTED_PATCH_SIZE = 8_216
+EXPECTED_PATCH_SHA256 = 'c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d'
 EXPECTED_GRID_ADDRS = {
     '0x106627c2', '0x106627ce', '0x106627e2', '0x106627ee', '0x10662802', '0x1066280e',
 }
@@ -75,7 +75,7 @@ def check_outputs() -> int:
 
     meta = json.loads(wpm.read_text(encoding='utf-8'))
     assert meta['relocation_3base_verified'] is True
-    assert len(meta['features']) - 1 == 15, f'Expected 15 features, got {len(meta["features"]) - 1}'
+    assert len(meta['features']) - 1 == 16, f'Expected 16 features, got {len(meta["features"]) - 1}'
     # Enforce <180 Mbps safety cap on all bitrate rows
     for mode, row in meta['features']['bitrate_slowmo_uncap']['rows'].items():
         if row['max_mbps'] >= 180:
@@ -86,7 +86,7 @@ def check_outputs() -> int:
     eg_meta = json.loads(egm.read_text(encoding='utf-8'))
     assert eg_meta['loader_cell'] == '0xc19019f0'
     if errors == 0:
-        print('[PASS] Safety invariants (<180 Mbps, native d8 grid3x3, 3-base relocs, 15 features, loader_cell)')
+        print('[PASS] Safety invariants (<180 Mbps, native d8 grid3x3, 3-base relocs, 16 features, loader_cell)')
     return errors
 
 

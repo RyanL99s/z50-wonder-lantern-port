@@ -1,6 +1,6 @@
 # Nikon Z50 (C 2.60) `loader_cell` & Hook Audit
 
-> **Status: Offline static audit + Unicorn ARMv7 simulation only (`67/67`). `EG163026.BIN` has NOT been flashed to physical hardware.**
+> **Status: Offline static audit + Unicorn ARMv7 simulation only (`84/84`). `EG163026.BIN` has NOT been flashed to physical hardware.**
 >
 > Created in response to `@RealCaCl2`'s review questions on [WonderLantern/wonder-lantern-z30#154](https://github.com/WonderLantern/wonder-lantern-z30/issues/154#issuecomment-8154849555).
 > All values below were extracted directly from unmodified official `eg1630_026000.bi` (`SHA-256: 57e834fac8f921c18c99abe0b1469edbaca71cb1957794bb9f138bd223d30fc1`), `EG163026.json`, and `Z50/WL.PATCH`.
@@ -68,7 +68,7 @@ Every entry below matches unmodified `eg1630_026000.bi` byte-for-byte (`build_z5
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | `card-loader IMU trigger` | `0x101B0190` | 8 B | `fff781fc0128c7d1` | `bl #0x101afa96; cmp r0, #1; bne #0x101b0128` | `ldr.w pc, [pc, #0]; .word 0x11E13539` (`stub \| 1`) | Match: `0x101B0198`; Fail: `0x101B0128` |
 
-### 2.2 SD-card code hooks (`Z50/WL.PATCH`, 11 code hooks, `LINK_BASE = 0x20000000`)
+### 2.2 SD-card code hooks (`Z50/WL.PATCH`, 12 code hooks, `LINK_BASE = 0x20000000`)
 
 | Name | Address | Len | Expected original bytes | Displaced instructions | Resume / exit points |
 | :--- | :--- | :---: | :--- | :--- | :--- |
@@ -83,6 +83,7 @@ Every entry below matches unmodified `eg1630_026000.bi` byte-for-byte (`build_z5
 | `shutter-sound:cfg_site` | `0x1007322C` | 8 B | `98f81c208df80090` | `ldrb.w r2, [r8, #0x1c]; strb.w sb, [sp]` | Match: `0x10073259` (T); Fallback: `0x10073235` (T) |
 | `shutter-sound:data_fn` | `0x100734E6` | 10 B | `70b5134c0646144d86b0` | `push {r4-r6, lr}; ldr r4, [pc, #0x4c]; mov r6, r0; ldr r5, [pc, #0x50]; sub sp, #0x18` | `0x100734F1` (T) |
 | `shutter-sound:shot_hook` | `0x10079292` | 12 B | `6a6d002accd0cf4869469047` | `ldr r2, [r5, #0x54]; cmp r2, #0; beq #0x10079232; ldr r0, [pc, #0x33c]; mov r1, sp; blx r2` | `0x10079233` (T) |
+| `track-recover:tracker_step` | `0x100C3076` | 12 B | `a0f11003cde900101a1f1431` | `sub.w r3, r0, #0x10; strd r1, r0, [sp]; subs r2, r3, #4; adds r1, #0x14` | Calls `0x101066EA` (`matcher`), then `0x100C3089` (T) |
 
 *(All 15 remaining edits in `Z50/WL.PATCH` are data/literal edits: 8 bitrate HIGH rows @ `0x106459E0..0x10645B68`, 1 Wi-Fi table pointer @ `0x101DB308`, and 6 `u16` `d8` grid counters `03 00 -> 02 00` @ `0x106627C2..0x1066280E`.)*
 

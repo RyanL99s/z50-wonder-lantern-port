@@ -4,7 +4,7 @@
 
 > **⚠️ 严重警告：尚未在任何实体尼康 Z50 真机上测试，存在变砖风险！**
 >
-> 当前已实现的 **15 项功能**均通过 **67 / 67 项 Unicorn ARMv7 离线仿真**、3 基址重定位校验、CRC-16 校验及反向还原校验，**但尚未在实体 Nikon Z50 机身上刷写或验证**。
+> 当前已实现的 **16 项功能**均通过 **84 / 84 项 Unicorn ARMv7 离线仿真**、3 基址重定位校验、CRC-16 校验及反向还原校验，**但尚未在实体 Nikon Z50 机身上刷写或验证**。
 >
 > **请勿在唯一主力机上刷入！** 本仓库仅用于向熟悉尼康固件逆向 / Wonder Lantern 架构的开发者征求**静态代码审阅与硬件安全评估**。
 >
@@ -18,13 +18,13 @@
 
 沿用 Wonder Lantern Z30 的常驻加载器 v2.5 架构：
 - **常驻 `EG163026.BIN`**：仅在原厂固件末尾增加 **`+5,040 B`** 加载器底座（保留原厂字库，`31,409,130 B` / `0x1DF43EA`，CRC-16 OK），不含任何功能补丁。
-- **`Z50/WL.PATCH`**：全部 15 项功能代码放在 SD 卡中（WLCP Format 2，`7,504 B`，`tail=6,612 B`，`relocs=50`，`edits=26`，**0 汇编警告**，已用 `usat` 无分支饱和裁剪 + 单遍融合 `LUT+颗粒` + 修复 NV16 奇数列双重套色 + 4K 码率安全限制 `<180 Mbps` + 原生 `d8` 6 字节九宫格 + 自定义电子快门音），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
+- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2，`8,216 B`，`tail=7,276 B`，`relocs=53`，`edits=27`，**0 汇编警告**，含 `usat` 无分支饱和裁剪 + 单遍融合 `LUT+颗粒` + 修复 NV16 奇数列双重套色 + 4K 码率安全限制 `<180 Mbps` + 原生 `d8` 6 字节九宫格 + 自定义电子快门音 + `track-recover` 遮挡防跳），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
 - **拔卡 / 安全模式还原**：拔掉 SD 卡，或放入空文件 `Z50/WL.SKIP`，重启即恢复原厂逻辑；内置 CRC (`S=07`)、`resident_id` (`S=05`)、原厂字节比对 (`S=09`) 三道保护，异常时零写入退出。
 - **说明**：尼康 Z30 / Z50 目前没有已知的“完全零刷机纯 SD 卡冷启动（autoboot）”入口，因此必须先刷一次 5 KB 常驻加载器底座；**全部变砖风险也集中在首次刷入 `EG163026.BIN` 这一步**。
 
 ---
 
-## 二、当前状态总览（15 / 37 已实现，67 / 67 Unicorn 仿真通过）
+## 二、当前状态总览（16 / 37 已实现，84 / 84 Unicorn 仿真通过）
 
 | # | 功能 | 控制方式 | 仿真状态 |
 | :---: | :--- | :--- | :--- |
@@ -43,10 +43,11 @@
 | 13 | 网络任务优先级 (`net-priority`) | `Z50/NETPR.ON`（`1`/`2`） | PASS（15 个 Wi-Fi/PTP 任务，T-Kernel `0x10035D3D`/`0x10035E48`） |
 | 14 | AF 优先级 (`af-priority`) | `Z50/AFPRI.ON`（`1`） | PASS（`CONTAF` 24→15，`AF_AREA` 18→15） |
 | 15 | 自定义快门声音 (`shutter-sound`) | `Z50/SHUTTER.ON`（`1`–`6`）+ `Z50/SHUTTER.WAV` | PASS（标准 8 kHz 单声道 16 位 PCM WAV → 48 kHz 立体声 ×6，支持 6 档音量，关闭时零额外 RAM；Z30 静音键 `0x188C` 在 Z50 不存在，故由 `SHUTTER.ON` 显式门控，建议搭配静音拍摄） |
+| 16 | 跟踪找回 / 遮挡防跳 (`track-recover`) | `Z50/TRKREC.ON`（`1`） | PASS（挂 `0x100C3076`，`matcher=0x101066EA`；弱匹配单帧骤跳时回滚 `RECT`/`CENTRE`/`WORK+0x44`/`OUTPUT+0x204/0x208`；关闭时零写入） |
 
 ### 暂未打包的功能（坚持零猜地址原则）
-- **已找到部分核心锚点，待补单位/数据或重编译 C 载荷**：`battery-percent`（4/4 绘制钩子含 `CLEAR 0x1045D3F2` + `BatteryCheckService` `0xC23582F0`/`0xC23582F4` 已定位，待真机确认电压单位）、`focus-lock`（命令 `0x48` 构建器 `0x1010244C`、`BUFFER 0x100CE68C` 与 `LensInfo_c` `0x101633CC..0x10163B1E` 已定位，待补 `DIST`/`POS`/`SERIAL` 并重编译 C 载荷）、`nef-compression`（仅 1/6 命中 `0x101D0210`）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
-- **大型多钩子专属系统（待逐项 Ghidra 逆向）**：`menu-framework`、`imenu-page2`、`portrait-ui`、`open-gate`、`oversampled-1080p`、`pre-capture`、`live-photo`、`3d-tracking`、`track-recover`、`gyro-evr`、`aspect-profiles`、`af-tracker`、`custom-disp`、`photo-zebra`、`skin-soften`、`focal-length`、`af-frame-colour`、`af-jump-confirm`、`subject-shield`。
+- **已找到部分核心锚点，待补单位/数据或重编译 C 载荷**：`af-jump-confirm`（`SITE=0x10196BC0`、`DECISION=0xC1890318`、`TO_STEPS=0x101B14A5`、`LENS_FACTORS=0xC21A49C0` 已确认，待补 `AF_MODE` 与 `HALF_PRESS`）、`battery-percent`（4/4 绘制钩子含 `CLEAR 0x1045D3F2` + `BatteryCheckService` `0xC23582F0`/`0xC23582F4` 已定位，待真机确认电压单位）、`focus-lock`（命令 `0x48` 构建器 `0x1010244C`、`BUFFER 0x100CE68C` 与 `LensInfo_c` `0x101633CC..0x10163B1E` 已定位，待补 `DIST`/`POS`/`SERIAL` 并重编译 C 载荷）、`nef-compression`（仅 1/6 命中 `0x101D0210`）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
+- **大型多钩子专属系统（待逐项 Ghidra 逆向）**：`menu-framework`、`imenu-page2`、`portrait-ui`、`open-gate`、`oversampled-1080p`、`pre-capture`、`live-photo`、`3d-tracking`、`gyro-evr`、`aspect-profiles`、`af-tracker`、`custom-disp`、`photo-zebra`、`skin-soften`、`focal-length`、`af-frame-colour`、`subject-shield`。
 - **原厂差异确认无法直接移植**：`m900`（`movw r0, #0x11a3` 在 Z30 出现 7 次，在 Z50 出现 **0 次**）。
 
 ---
@@ -82,7 +83,7 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`） | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | 本机（Py 3.14）+ `@Ryzonyx`（Py 3.12，`Fenestra#22`）**逐字节一致** |
-| `Z50/WL.PATCH`（`7,504 B`） | `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | 本机 `check_repro.py`（67/67 Unicorn，0 警告） |
+| `Z50/WL.PATCH`（`8,216 B`） | `c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d` | 本机 `check_repro.py`（84/84 Unicorn，0 警告） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -105,7 +106,7 @@ python z50_c260_port/build_z50_card.py
 # 3. 校验可复现哈希、仓库卫生与安全不变量（<180 Mbps、原生 d8 九宫格等）
 python z50_c260_port/check_repro.py
 
-# 4. 执行全部 67 项 Unicorn ARMv7 端到端仿真测试
+# 4. 执行全部 84 项 Unicorn ARMv7 端到端仿真测试
 python z50_c260_port/test_z50_card_unicorn.py
 
 # 5. 可选：自检并转换任意 Adobe .cube 3D LUT 为 17x17x17 WL3L（Z50/LUT.BIN）

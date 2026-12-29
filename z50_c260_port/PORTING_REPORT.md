@@ -87,3 +87,14 @@
 - **`nef-compression`**：仅 1/6 匹配（`0x101D0210`，`strb.w r1, [sl, #0x25a]`），其余 5/6 在 Z50 上不走 `0x25A → 0x22C` 管道，暂不打包。
 - **`af-tracker` / `skin-soften`**：分别为 15,876 B / 6,560 B 的预编译 C 模块（硬编码 Z30 RAM/ROM 地址），需完成 Z50 偏移映射后重编译。
 - **`m900` 扫描器修正**：`scan_all_features.py` 已按 `@Ryzonyx` 建议标记 `MASK`-only key-driven getter（`0x100C487C` 标 `Warn=1`），防止误判 `0x11A3` 存在。
+
+## 7. `track-recover`（#16）已完成验证与 `af-jump-confirm` 锚点（2026-12-29）
+
+### 7.1 `track-recover`（#16，仅改 `Z50/WL.PATCH`，`EG163026.BIN` 不变）
+- 开关：`A:\Z50\TRKREC.ON`（`1`）；关闭时零写入、原样直通。
+- 全部 Z50 C 2.60 地址均 1-of-1 核实：`SITE = 0x100C3076`（12 B，`a0f11003cde900101a1f1431`）、`RESUME = 0x100C3088`、`MATCHER = 0x101066EA`（唯一调用点 `0x100C3084`）、`tracker_init = 0x10106390`、`WORK = 0xC238C1B0`（`+0x44` 位置，`+0x2A4` 会话缓冲）、`STATUS = 0xC18FA618`（8/8）、`INIT = 0xC18FA668`、`CENTRE = 0xC18FA658`（3/3）、`OUTPUT = 0xC18FA688`（`+0x204/+0x208` @ `matcher+0x5EA=0x10106CD4`）、`WEAK = 0xC18FA708`（2/2）、`RECT = 0xC2956ECC`（5/5）、`VIEW = 0xC182C574`、`MS_CLOCK = 0xC18FFFF0`。
+- 仿真验证：**`84 / 84` Unicorn ARMv7 测试通过**（新增 17 项 `track-recover` 用例）；`Z50/WL.PATCH` 为 `8,216 B`（`tail=7,276 B`, `relocs=53`, `edits=27`, `body_crc32=0xaadb5758`, SHA-256 `c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d`）。
+
+### 7.2 `af-jump-confirm`（已锚定核心，暂不打包）
+- 已结合 `eg1630_026000.bi` 与反编译 `eg1630_026000.c.gz`（基址偏移 `0x00000000`）核实：`SITE = 0x10196BC0`（`FUN_00176bc0`，唯一调用点 `0x10198128` / `FUN_0017801a`）、`DECISION = 0xC1890318`（`+0x08 ctx`, `+0x18 sample`, `+0x1C speed/32x40B 环`, `+0x28` 数组）、`TO_STEPS = 0x101B14A5`（32/32 B 一致）、`LENS_FACTORS = 0xC21A49C0`。
+- 仍缺 2 个门控地址：`AF_MODE`（Z30 `0xC237C7F9`）与 `HALF_PRESS`（Z30 `0xC237F680`）；坚持零猜地址原则，暂不打包。

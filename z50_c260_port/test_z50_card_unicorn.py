@@ -484,6 +484,7 @@ def main() -> int:
         'A:\\Z50\\AFPRI.ON': b'1',
         'A:\\Z50\\SHUTTER.ON': b'5',  # enabled, 50% volume (code 4)
         'A:\\Z50\\SHUTTER.WAV': test_wav,
+        'A:\\Z50\\TRKREC.ON': b'1',
         'A:\\Z50\\LUT.BIN': lut_bin,
     })
     cell2, log2 = sim2.run_loader_ticks(12)
@@ -1065,6 +1066,164 @@ def main() -> int:
     ss3 = struct.unpack('<8I', sim3.uc.mem_read(int(ss_meta['state_addr'], 16) - 0x20000000 + tb3, 32))
     check('shutter-sound INIT rejects invalid WAV (enabled=0, result=3)',
           ss3[0] == 0 and ss3[4] == 3 and ss3[5] == 0 and ss3[6] == 0, str(ss3))
+
+    # --- Test 23: track-recover real Thumb-2 execution (16th feature) ---
+    tr_meta = fmeta['track_recover']
+    tr_state_off = int(tr_meta['state_addr'], 16) - 0x20000000 + tail_base
+    tr_state2 = int(tr_meta['state_addr'], 16) - 0x20000000 + tb2
+    TR_WORK = 0xC238C1B0
+    TR_STATUS = 0xC18FA618
+    TR_INIT = 0xC18FA668
+    TR_CENTRE = 0xC18FA658
+    TR_OUTPUT = 0xC18FA688
+    TR_WEAK = 0xC18FA708
+    TR_RECT = 0xC2956ECC
+    TR_VIEW = 0xC182C574
+    TR_CLK = 0xC18FFFF0
+    TR_OUT_REC = 0xC6230000
+
+    check('track-recover disabled when TRKREC.ON absent',
+          struct.unpack('<I', sim.uc.mem_read(tr_state_off, 4))[0] == 0)
+    check('track-recover INIT enables when TRKREC.ON=1',
+          struct.unpack('<I', sim2.uc.mem_read(tr_state2, 4))[0] == 1)
+
+    def _run_tr(target_sim, *, ms, session=0x1234, status=0, weak=0, started=0,
+                view=0, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50),
+                out_ptr=TR_OUT_REC, matcher_rc=0):
+        target_sim.uc.mem_write(TR_CLK, struct.pack('<I', ms & 0xFFFFFFFF))
+        target_sim.uc.mem_write(TR_WORK + 0x2A4, struct.pack('<I', session))
+        target_sim.uc.mem_write(TR_STATUS, bytes([status]))
+        target_sim.uc.mem_write(TR_INIT, bytes([started]))
+        target_sim.uc.mem_write(TR_WEAK, struct.pack('<H', weak))
+        target_sim.uc.mem_write(TR_VIEW, bytes([view]))
+        target_sim.uc.mem_write(TR_RECT, struct.pack('<4i', *rect))
+        target_sim.uc.mem_write(TR_CENTRE, struct.pack('<2i', *centre))
+        target_sim.uc.mem_write(TR_WORK + 0x44, struct.pack('<2h', *pos))
+        target_sim.uc.mem_write(TR_OUTPUT, struct.pack('<I', out_ptr))
+        if out_ptr:
+            target_sim.uc.mem_write(out_ptr + 0x204, struct.pack('<2i', 0x7777, 0x8888))
+        captured = []
+        def _mock_matcher():
+            sp_now = target_sim.uc.reg_read(UC_ARM_REG_SP)
+            arg4, arg5 = struct.unpack('<2I', target_sim.uc.mem_read(sp_now, 8))
+            captured.append((
+                target_sim.uc.reg_read(UC_ARM_REG_R0),
+                target_sim.uc.reg_read(UC_ARM_REG_R1),
+                target_sim.uc.reg_read(UC_ARM_REG_R2),
+                target_sim.uc.reg_read(UC_ARM_REG_R3),
+                arg4, arg5,
+            ))
+            target_sim._ret(matcher_rc)
+        target_sim.stubs[0x101066EA] = _mock_matcher
+        target_sim.stubs[0x100C3088] = lambda: target_sim.uc.reg_write(UC_ARM_REG_PC, STOP_ADDR)
+        sp_tr = STACK_BASE + STACK_SIZE - 0x400
+        target_sim.uc.mem_write(sp_tr, bytes(16))
+        target_sim.uc.reg_write(UC_ARM_REG_SP, sp_tr)
+        target_sim.uc.reg_write(UC_ARM_REG_R0, TR_WORK + 0x30)
+        target_sim.uc.reg_write(UC_ARM_REG_R1, TR_WORK + 0x28)
+        target_sim.uc.reg_write(UC_ARM_REG_R4, 0x11223344)
+        target_sim.uc.reg_write(UC_ARM_REG_R5, 0x55667788)
+        target_sim.uc.emu_start(0x100C3076 | 1, STOP_ADDR, count=1_000_000)
+        assert target_sim.uc.reg_read(UC_ARM_REG_SP) == sp_tr
+        assert target_sim.uc.reg_read(UC_ARM_REG_R4) == 0x11223344
+        assert target_sim.uc.reg_read(UC_ARM_REG_R5) == 0x55667788
+        got_rect = struct.unpack('<4i', target_sim.uc.mem_read(TR_RECT, 16))
+        got_centre = struct.unpack('<2i', target_sim.uc.mem_read(TR_CENTRE, 8))
+        got_pos = struct.unpack('<2h', target_sim.uc.mem_read(TR_WORK + 0x44, 4))
+        got_out = struct.unpack('<2i', target_sim.uc.mem_read(out_ptr + 0x204, 8)) if out_ptr else None
+        return captured, got_rect, got_centre, got_pos, got_out
+
+    def _tr_counters(target_sim, base_addr):
+        return struct.unpack('<3I', target_sim.uc.mem_read(base_addr + 0x38, 12))  # held, holds, found
+
+    # Off mode: exact passthrough with zero writes even on weak jump
+    cap_off, r_off, c_off, p_off, o_off = _run_tr(sim, ms=1000, rect=(10, 10, 12, 12), centre=(16, 16), pos=(10, 10))
+    cap_off2, r_off2, c_off2, p_off2, o_off2 = _run_tr(sim, ms=1033, weak=1, rect=(120, 80, 12, 12), centre=(126, 86), pos=(120, 80))
+    check('track-recover OFF passes exact matcher ABI & leaves jump untouched',
+          cap_off == [(TR_WORK, TR_WORK + 0x3C, TR_WORK + 0x1C, TR_WORK + 0x20, TR_WORK + 0x28, TR_WORK + 0x30)]
+          and r_off2 == (120, 80, 12, 12) and c_off2 == (126, 86) and p_off2 == (120, 80) and o_off2 == (0x7777, 0x8888),
+          f'cap={cap_off} r={r_off2}')
+
+    # On mode: baseline reliable frame -> weak jump undone (rect, centre, WORK+0x44, OUTPUT+0x204/0x208)
+    _run_tr(sim2, ms=1000, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50))
+    _, r_j, c_j, p_j, o_j = _run_tr(sim2, ms=1033, weak=1, rect=(130, 80, 12, 12), centre=(136, 86), pos=(130, 80))
+    check('track-recover ON undoes occlusion jump & updates OUTPUT+0x204/0x208',
+          r_j == (80, 50, 12, 12) and c_j == (86, 56) and p_j == (80, 50)
+          and o_j == (86, 56) and _tr_counters(sim2, tr_state2) == (1, 1, 0),
+          f'r={r_j} c={c_j} p={p_j} o={o_j} cnt={_tr_counters(sim2, tr_state2)}')
+
+    # Sustained hold even for small weak shift
+    _, r_h, c_h, _, o_h = _run_tr(sim2, ms=1066, weak=1, rect=(82, 51, 12, 12), centre=(88, 57), pos=(82, 51))
+    check('track-recover ON stays held during continued weak frames',
+          r_h == (80, 50, 12, 12) and c_h == (86, 56) and o_h == (86, 56)
+          and _tr_counters(sim2, tr_state2) == (1, 1, 0))
+
+    # Subject reappears (weak=0) -> releases hold and increments found
+    _, r_f, c_f, _, _ = _run_tr(sim2, ms=1099, weak=0, rect=(83, 52, 12, 12), centre=(89, 58), pos=(83, 52))
+    check('track-recover ON releases hold & increments found when reliable again',
+          r_f == (83, 52, 12, 12) and c_f == (89, 58) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    # Small weak move within box width (step <= 12) is allowed (accelerating subject)
+    _, r_m, c_m, _, _ = _run_tr(sim2, ms=1132, weak=1, rect=(89, 55, 12, 12), centre=(95, 61), pos=(89, 55))
+    check('track-recover ON allows small weak motion (step=6 <= w=12)',
+          r_m == (89, 55, 12, 12) and c_m == (95, 61) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    # Guards: started=1, box resize, view!=0, session change, gap>250ms, out_ptr==0
+    _run_tr(sim2, ms=1165, weak=0, rect=(89, 55, 12, 12), centre=(95, 61), pos=(89, 55))
+    _, r_st, _, _, _ = _run_tr(sim2, ms=1198, weak=1, started=1, rect=(150, 90, 12, 12), centre=(156, 96), pos=(150, 90))
+    check('track-recover resets on started=1 (new template)',
+          r_st == (150, 90, 12, 12) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    _run_tr(sim2, ms=1230, weak=0, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50))
+    _, r_sz, _, _, _ = _run_tr(sim2, ms=1263, weak=1, rect=(140, 90, 14, 12), centre=(147, 96), pos=(140, 90))
+    check('track-recover skips hold when box resized',
+          r_sz == (140, 90, 14, 12) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    _run_tr(sim2, ms=1296, weak=0, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50))
+    _, r_vw, _, _, _ = _run_tr(sim2, ms=1329, weak=1, view=1, rect=(140, 90, 12, 12), centre=(146, 96), pos=(140, 90))
+    check('track-recover skips hold in non-photo live view (VIEW != 0)',
+          r_vw == (140, 90, 12, 12) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    _run_tr(sim2, ms=1362, weak=0, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50))
+    _, r_gap, _, _, _ = _run_tr(sim2, ms=1700, weak=1, rect=(140, 90, 12, 12), centre=(146, 96), pos=(140, 90))
+    check('track-recover resets after >250 ms gap',
+          r_gap == (140, 90, 12, 12) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    _run_tr(sim2, ms=1733, weak=0, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50))
+    _, r_ss, _, _, _ = _run_tr(sim2, ms=1766, weak=1, session=0x5678, rect=(140, 90, 12, 12), centre=(146, 96), pos=(140, 90))
+    check('track-recover resets on session change',
+          r_ss == (140, 90, 12, 12) and _tr_counters(sim2, tr_state2) == (0, 1, 1))
+
+    _run_tr(sim2, ms=1799, weak=0, session=0x5678, rect=(80, 50, 12, 12), centre=(86, 56), pos=(80, 50))
+    _, r_noout, c_noout, _, _ = _run_tr(sim2, ms=1832, weak=1, session=0x5678, out_ptr=0, rect=(140, 90, 12, 12), centre=(146, 96), pos=(140, 90))
+    check('track-recover handles NULL OUTPUT safely while still holding',
+          r_noout == (80, 50, 12, 12) and c_noout == (86, 56) and _tr_counters(sim2, tr_state2) == (1, 2, 1))
+
+    # 32-bit clock wraparound (0xFFFFFFF0 -> 0x00000011, delta = 33 ms <= 250 ms)
+    _run_tr(sim2, ms=0xFFFFFFF0, weak=0, session=0x9999, rect=(70, 40, 12, 12), centre=(76, 46), pos=(70, 40))
+    _, r_wr, c_wr, _, o_wr = _run_tr(sim2, ms=0x00000011, weak=1, session=0x9999, rect=(150, 90, 12, 12), centre=(156, 96), pos=(150, 90))
+    check('track-recover handles 32-bit ms clock wraparound cleanly',
+          r_wr == (70, 40, 12, 12) and c_wr == (76, 46) and o_wr == (76, 46)
+          and _tr_counters(sim2, tr_state2) == (1, 3, 1))
+
+    # Additional safety guards: status==1 (lost), matcher_rc!=0, session==0
+    _run_tr(sim2, ms=2000, weak=0, session=0xAAAA, rect=(60, 40, 12, 12), centre=(66, 46), pos=(60, 40))
+    _, r_lst, c_lst, _, o_lst = _run_tr(sim2, ms=2033, weak=1, status=1, session=0xAAAA, rect=(140, 80, 12, 12), centre=(146, 86), pos=(140, 80))
+    check('track-recover leaves lost state (STATUS=1) untouched',
+          r_lst == (140, 80, 12, 12) and c_lst == (146, 86) and o_lst == (0x7777, 0x8888)
+          and _tr_counters(sim2, tr_state2) == (0, 3, 1))
+
+    _run_tr(sim2, ms=2066, weak=0, session=0xAAAA, rect=(60, 40, 12, 12), centre=(66, 46), pos=(60, 40))
+    _, r_mrc, _, _, o_mrc = _run_tr(sim2, ms=2099, weak=1, matcher_rc=1, session=0xAAAA, rect=(145, 85, 12, 12), centre=(151, 91), pos=(145, 85))
+    check('track-recover resets & skips hold on non-zero matcher return',
+          r_mrc == (145, 85, 12, 12) and o_mrc == (0x7777, 0x8888)
+          and _tr_counters(sim2, tr_state2) == (0, 3, 1))
+
+    _run_tr(sim2, ms=2132, weak=0, session=0xAAAA, rect=(60, 40, 12, 12), centre=(66, 46), pos=(60, 40))
+    _, r_zs, _, _, o_zs = _run_tr(sim2, ms=2165, weak=1, session=0, rect=(148, 88, 12, 12), centre=(154, 94), pos=(148, 88))
+    check('track-recover resets & skips hold on NULL session',
+          r_zs == (148, 88, 12, 12) and o_zs == (0x7777, 0x8888)
+          and _tr_counters(sim2, tr_state2) == (0, 3, 1))
 
     print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
     return 0

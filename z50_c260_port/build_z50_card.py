@@ -21,6 +21,7 @@ Included verified features in Z50/WL.PATCH:
  13. net-priority          (15 Wi-Fi/PTP tasks priority boost; A:\\Z50\\NETPR.ON)
  14. af-priority           (CONTAF/AF_AREA priority boost; A:\\Z50\\AFPRI.ON)
  15. shutter-sound         (custom 8 kHz mono WAV shutter sound; A:\\Z50\\SHUTTER.ON + SHUTTER.WAV)
+ 16. track-recover         (hold tracker box on weak occlusion jump @ 0x100C3076; A:\\Z50\\TRKREC.ON)
 
 Output: output/z50_card/{EG163026.BIN, EG163026.json, Z50/WL.PATCH, README_SD_CARD.md}
 """
@@ -1079,6 +1080,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     ap_path = plan.alloc(b'A:\\Z50\\AFPRI.ON\0')
     ss_on_path = plan.alloc(b'A:\\Z50\\SHUTTER.ON\0')
     ss_wav_path = plan.alloc(b'A:\\Z50\\SHUTTER.WAV\0')
+    tr_path = plan.alloc(b'A:\\Z50\\TRKREC.ON\0')
     lut_path = plan.alloc(b'A:\\Z50\\LUT.BIN\0')
 
     # 15. shutter-sound (canonical 8 kHz mono 16-bit PCM WAV -> 48 kHz stereo PCM with volume gain)
@@ -1451,6 +1453,162 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
               'shutter-sound:data_fn', Z50_SS_DATA_STOCK)
     plan.edit(Z50_SS_SHOT_SITE, jump(Z50_SS_SHOT_SITE, ss_shot_addr, len(Z50_SS_SHOT_STOCK)),
               'shutter-sound:shot_hook', Z50_SS_SHOT_STOCK)
+
+    # 16. track-recover (hold stock object tracker on weak occlusion jumps @ 0x100C3076)
+    #     Every Z50 C 2.60 address verified 1-of-1 against eg1630_026000.bi:
+    #       SITE=0x100C3076 (12B), MATCHER=0x101066EA (sole caller 0x100C3084), RESUME=0x100C3088
+    #       WORK=0xC238C1B0 (+0x44 pos, +0x2A4 session @ 0x100C2DFE/E16)
+    #       STATUS=0xC18FA618 (8/8 refs), INIT=0xC18FA668 (matcher+0x1E), CENTRE=0xC18FA658 (3/3 refs)
+    #       OUTPUT=0xC18FA688 (1/1 ref @ 0x1018A8F0; +0x204/+0x208 @ matcher+0x5EA=0x10106CD4)
+    #       WEAK=0xC18FA708 (2/2 refs @ 0x10106F56, 0x101A96D8), RECT=0xC2956ECC (5/5 refs)
+    Z50_TR_SITE = 0x100C3076
+    Z50_TR_STOCK = bytes.fromhex('a0f11003cde900101a1f1431')
+    Z50_TR_MATCHER = 0x101066EA
+    Z50_TR_RESUME = 0x100C3088
+    Z50_TR_WORK = 0xC238C1B0
+    Z50_TR_STATUS = 0xC18FA618
+    Z50_TR_INIT = 0xC18FA668
+    Z50_TR_CENTRE = 0xC18FA658
+    Z50_TR_OUTPUT = 0xC18FA688
+    Z50_TR_WEAK = 0xC18FA708
+    Z50_TR_RECT = 0xC2956ECC
+    # Exact Z30 struct state layout (68 bytes):
+    #   +0x00 on, +0x04 fd, +0x08 unused, +0x0C valid, +0x10 tick, +0x14 session,
+    #   +0x18 step, +0x1C..+0x2B last.rect[4], +0x2C..+0x33 last.centre[2],
+    #   +0x34 last.position, +0x38 held, +0x3C holds, +0x40 found
+    tr_state_addr = plan.alloc(bytes(68))
+    tr_asm_src = _re.sub(r'//[^\n]*', '', f'''
+        sub.w r3, r0, #0x10;
+        strd r1, r0, [sp];
+        subs r2, r3, #4;
+        adds r1, #0x14;
+        subs r0, #0x30;
+        {c('r6', Z50_TR_INIT)} ldrb r6, [r6];
+        {n(Z50_TR_MATCHER)}
+        push {{r0, r1}};
+        {c('r1', tr_state_addr)} ldr r2, [r1, #0];
+        cmp r2, #1; bne tr_skip;
+        mov r2, r0;
+        mov r0, r1;
+        cmp r6, #1; bne tr_not_new;
+        movs r1, #1; b tr_call_rec;
+        tr_not_new:
+        movs r1, #0;
+        tr_call_rec:
+        bl tr_recover;
+        tr_skip:
+        pop {{r0, r1}};
+        {c('r12', Z50_TR_RESUME | 1)} bx r12;
+
+        // tr_recover(r0=state, r1=started, r2=result) — matches Z30 track_recover.c
+        tr_recover:
+        push {{r4-r11, lr}};
+        sub sp, #28;
+        mov r4, r0; mov r5, r1; mov r6, r2;
+        {c('r0', Z50_MS_CLOCK)} ldr r7, [r0];
+        {c('r0', Z50_TR_WORK + 0x2A4)} ldr r8, [r0];
+        {c('r0', Z50_TR_WEAK)} ldrh r9, [r0];
+        {c('r0', Z50_TR_STATUS)} ldrb r10, [r0];
+        {c('r0', Z50_TR_RECT)}
+        ldr r1, [r0, #0]; str r1, [sp, #0];
+        ldr r1, [r0, #4]; str r1, [sp, #4];
+        ldr r1, [r0, #8]; str r1, [sp, #8];
+        ldr r1, [r0, #12]; str r1, [sp, #12];
+        {c('r0', Z50_TR_CENTRE)}
+        ldr r1, [r0, #0]; str r1, [sp, #16];
+        ldr r1, [r0, #4]; str r1, [sp, #20];
+        {c('r0', Z50_TR_WORK + 0x44)} ldr r1, [r0]; str r1, [sp, #24];
+        {c('r0', Z50_VIEW_KIND)} ldrb r11, [r0];
+
+        cmp r5, #0; bne tr_reset;
+        cmp r6, #0; bne tr_reset;
+        cmp r10, #1; bhi tr_reset;
+        cmp r8, #0; beq tr_reset;
+        cmp r11, #0; bne tr_reset;
+        ldr r0, [r4, #0x14]; cmp r8, r0; bne tr_reset;
+        ldr r0, [r4, #0x10]; subs r0, r7, r0; cmp r0, #250; bls tr_upd_hdr;
+        tr_reset:
+        movs r0, #0; str r0, [r4, #0x0C]; str r0, [r4, #0x38];
+        tr_upd_hdr:
+        str r7, [r4, #0x10]; str r8, [r4, #0x14];
+
+        cmp r6, #0; bne tr_ret;
+        cmp r8, #0; beq tr_ret;
+        cmp r11, #0; bne tr_ret;
+        cmp r10, #0; bne tr_ret;
+
+        movs r11, #0;
+        ldr r0, [r4, #0x0C]; cmp r0, #0; beq tr_step_done;
+        ldr r0, [sp, #16]; ldr r1, [r4, #0x2C];
+        cmp r0, r1; bgt tr_dx_gt; subs r2, r1, r0; b tr_dx_ok;
+        tr_dx_gt: subs r2, r0, r1;
+        tr_dx_ok:
+        ldr r0, [sp, #20]; ldr r1, [r4, #0x30];
+        cmp r0, r1; bgt tr_dy_gt; subs r3, r1, r0; b tr_dy_ok;
+        tr_dy_gt: subs r3, r0, r1;
+        tr_dy_ok:
+        cmp r2, r3; bgt tr_use_dx; mov r11, r3; b tr_step_done;
+        tr_use_dx: mov r11, r2;
+        tr_step_done:
+
+        cmp r9, #0; beq tr_accept;
+        ldr r0, [r4, #0x0C]; cmp r0, #0; beq tr_accept;
+        ldr r0, [sp, #8]; ldr r1, [r4, #0x24]; cmp r0, r1; bne tr_accept;
+        ldr r0, [sp, #12]; ldr r1, [r4, #0x28]; cmp r0, r1; bne tr_accept;
+        ldr r2, [r4, #0x38]; cmp r2, #0; bne tr_do_hold;
+        ldr r0, [sp, #8]; ldr r1, [r4, #0x18]; adds r0, r0, r1;
+        cmp r11, r0; ble tr_accept;
+        tr_do_hold:
+        {c('r0', Z50_TR_RECT)}
+        ldr r1, [r4, #0x1C]; str r1, [r0, #0];
+        ldr r1, [r4, #0x20]; str r1, [r0, #4];
+        ldr r1, [r4, #0x24]; str r1, [r0, #8];
+        ldr r1, [r4, #0x28]; str r1, [r0, #12];
+        {c('r0', Z50_TR_CENTRE)}
+        ldr r1, [r4, #0x2C]; str r1, [r0, #0];
+        ldr r2, [r4, #0x30]; str r2, [r0, #4];
+        {c('r0', Z50_TR_WORK + 0x44)} ldr r3, [r4, #0x34]; str r3, [r0];
+        {c('r0', Z50_TR_OUTPUT)} ldr r0, [r0]; cmp r0, #0; beq tr_no_out;
+        str.w r1, [r0, #0x204];
+        str.w r2, [r0, #0x208];
+        tr_no_out:
+        ldr r0, [r4, #0x38]; cmp r0, #0; bne tr_already_held;
+        ldr r0, [r4, #0x3C]; adds r0, #1; str r0, [r4, #0x3C];
+        tr_already_held:
+        movs r0, #1; str r0, [r4, #0x38];
+        b tr_ret;
+
+        tr_accept:
+        ldr r0, [r4, #0x38];
+        cmp r0, #0; beq tr_calc_step;
+        movs r1, #0; b tr_set_step;
+        tr_calc_step:
+        mov r1, r11; cmp r1, #6; ble tr_set_step; movs r1, #6;
+        tr_set_step:
+        str r1, [r4, #0x18];
+        cmp r9, #0; bne tr_save_last;
+        cmp r0, #0; beq tr_clr_held;
+        ldr r2, [r4, #0x40]; adds r2, #1; str r2, [r4, #0x40];
+        tr_clr_held:
+        movs r2, #0; str r2, [r4, #0x38];
+        movs r2, #1; str r2, [r4, #0x0C];
+        tr_save_last:
+        ldr r1, [sp, #0]; str r1, [r4, #0x1C];
+        ldr r1, [sp, #4]; str r1, [r4, #0x20];
+        ldr r1, [sp, #8]; str r1, [r4, #0x24];
+        ldr r1, [sp, #12]; str r1, [r4, #0x28];
+        ldr r1, [sp, #16]; str r1, [r4, #0x2C];
+        ldr r1, [sp, #20]; str r1, [r4, #0x30];
+        ldr r1, [sp, #24]; str r1, [r4, #0x34];
+        tr_ret:
+        add sp, #28;
+        pop {{r4-r11, pc}};
+    ''')
+    tr_stub_code = assemble(tr_asm_src, plan.address, 768)
+    tr_stub_addr = plan.alloc(tr_stub_code)
+    plan.edit(Z50_TR_SITE, jump(Z50_TR_SITE, tr_stub_addr, len(Z50_TR_STOCK)),
+              'track-recover:tracker_step', Z50_TR_STOCK)
+
     WL3L_MAGIC = 0x4C334C57
     WL3L_FILE_BYTES = 8 + 17 * 17 * 17 * 3
     init_asm_src = _re.sub(r'//[^\n]*', '', f'''
@@ -1506,6 +1664,11 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r1', ss_state_addr)} movs r0, #0; str r0, [r1, #0];
         ss_init_done:
 
+        {c('r0', tr_path)} bl read_1byte;
+        cmp r0, #49; bne tr_init_off; movs r0, #1; b tr_init_set;
+        tr_init_off: movs r0, #0;
+        tr_init_set: {c('r1', tr_state_addr)} str r0, [r1, #0];
+
         mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {c('r1', lut_path)} {n(Z50_SET_PATH)}
         mov r0, sp; movs r1, #0; movs r2, #0; {n(Z50_OPEN)}
@@ -1547,7 +1710,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         r1b_close_fail: mov r0, sp; {n(Z50_CLOSE)}
         r1b_fail: movs r0, #0; add sp, #64; pop {{r4, pc}};
     ''')
-    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1024))
+    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1280))
     plan.init_offsets = [init_fn - plan.tail_base]
 
     info['soft_focus'] = dict(hook=hex(Z50_JPEG), mode_word=hex(soft_mode_addr), config='A:\\Z50\\SOFT.ON')
@@ -1597,6 +1760,14 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         volume_codes='1=100%, 2=150%, 3=200%, 4=25%, 5=50%, 6=75%',
         config='A:\\Z50\\SHUTTER.ON + A:\\Z50\\SHUTTER.WAV',
         note='Gated explicitly by SHUTTER.ON (Z30 silent key 0x188C absent on Z50); recommend silent mode ON.',
+    )
+    info['track_recover'] = dict(
+        hook=hex(Z50_TR_SITE), stub=hex(tr_stub_addr), stub_size=len(tr_stub_code),
+        matcher=hex(Z50_TR_MATCHER), resume=hex(Z50_TR_RESUME),
+        work=hex(Z50_TR_WORK), status=hex(Z50_TR_STATUS), init=hex(Z50_TR_INIT),
+        centre=hex(Z50_TR_CENTRE), output=hex(Z50_TR_OUTPUT), weak=hex(Z50_TR_WEAK),
+        rect=hex(Z50_TR_RECT), view=hex(Z50_VIEW_KIND), ms_clock=hex(Z50_MS_CLOCK),
+        state_addr=hex(tr_state_addr), config='A:\\Z50\\TRKREC.ON',
     )
     info['init'] = dict(offset=hex(init_fn - plan.tail_base), address=hex(init_fn))
 
