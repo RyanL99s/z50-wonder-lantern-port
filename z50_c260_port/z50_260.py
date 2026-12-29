@@ -214,7 +214,7 @@ def z50_c260() -> CameraProfile:
             ipi_handler=0x100527A8,         # byte-for-byte identical ARM handler & ptr @ 0x10051BD8
             imu_success=0x101B0198,         # verified from imu_tick disassembly
             imu_failure=0x101B0128,         # verified from imu_tick disassembly
-            fs_success=0x04370080,          # same EXPEED 6 FS return convention (verify in Unicorn/HW)
+            fs_success=0x04390080,          # verified in Z50 C 2.60 (130 refs; 0x102E3830-9 & 0x102E3484; Z30 was 0x04370080!)
             fs_create=0x301,                # same EXPEED 6 FS create flags (verify in Unicorn/HW)
             language_key=0x1400,            # confirmed present in Z50 (4 movw r0,#0x1400 sites)
             jpeg_encode_calls=(0x100B95C8, 0x100B971A, 0x100B995C, 0x100B9ACC, 0x100B9C66),

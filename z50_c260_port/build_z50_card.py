@@ -60,9 +60,10 @@ CODE_LO, CODE_HI = z50_260.CODE_RANGE
 ALIAS = z50_260.ALIAS
 RAM_LO, RAM_HI = z50_260.RAM_RANGE
 
-# Strictly zero, unreferenced word at the very end of Z50 scatter[0] (0xC1800000..0xC1901A00).
-# Verified zero word-aligned references in eg1630_026000.bi; initial value in stock image is 0.
-Z50_LOADER_CELL = 0xC19019F0
+# Strictly zero, unreferenced word inside the 216 B linker alignment padding gap
+# (0xC1901528..0xC19015FF) between th_brk (0xC1901520..0xC1901527) and bodyvr (0xC1901600..0xC19019FF).
+# Verified zero word-aligned references in eg1630_026000.bi; 0x410 B below scatter[11] ZI start (0xC1901A00).
+Z50_LOADER_CELL = 0xC19015F0
 
 # Verified Z50 resident loader v2.5 addresses (from z50_260.py, all verified 1-of-1)
 Z50_IMU_SITE = 0x101B0190
@@ -472,7 +473,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     Z50_READ = 0x102E37B8
     Z50_CLOSE = 0x102E36D2
     Z50_POOL_ALLOC = 0x10172348
-    Z50_FS_OK = 0x04370080
+    Z50_FS_OK = 0x04390080
 
     soft_mode_addr = plan.alloc(struct.pack('<I', 0))   # 0=off, 1..3 glow strength
     lut_ptr_addr = plan.alloc(struct.pack('<I', 0))     # pointer to 17^3*3 u8 RGB payload (0=off)
@@ -511,6 +512,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r1', stamp_mode_addr)} ldr r1, [r1]; orrs r0, r0, r1;
         beq jp_out;
         ldr r0, [sp];
+        cmp r0, #0; beq jp_out;
+        ldr r0, [r0];
         cmp r0, #0; beq jp_out;
         mov r1, r4;
         bl jp_process;

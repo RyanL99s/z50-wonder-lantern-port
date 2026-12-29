@@ -69,8 +69,9 @@ POOL_START = 0xC5000000
 p = z50_260.z50_c260()
 N = p.natives
 D = p.data
-CELL = 0xC19019F0
+CELL = 0xC19015F0
 FS_OK = D['fs_success']
+assert FS_OK == 0x04390080, f'Unexpected Z50 FS_OK {FS_OK:#x}'
 
 
 class Z50Sim:
@@ -190,7 +191,7 @@ class Z50Sim:
             self._ret(FS_OK)
         else:
             self.uc.mem_write(obj + 8, struct.pack('<i', -1))
-            self._ret(0x04370001)  # not found
+            self._ret(0x04390001)  # not found
 
     def _read(self):
         obj = self.uc.reg_read(UC_ARM_REG_R0)
@@ -200,7 +201,7 @@ class Z50Sim:
         fd = struct.unpack('<i', self.uc.mem_read(obj + 8, 4))[0]
         if fd not in self.fds:
             self.uc.mem_write(got_p, struct.pack('<I', 0))
-            self._ret(0x04370002)
+            self._ret(0x04390002)
             return
         path, pos = self.fds[fd]
         data = self.vfs[path]
@@ -573,7 +574,7 @@ def main() -> int:
     sim2.stubs[0x100A9EC4] = _mock_jpeg_resume
 
     def _run_jpeg(yb_init, cb_init, w, h, fmt, caller_lr, r4_ctx=0):
-        desc_a, yb_a, cb_a = 0xC6200000, 0xC6201000, 0xC6208000
+        args_a, desc_a, yb_a, cb_a = 0xC61FFF00, 0xC6200000, 0xC6201000, 0xC6208000
         sim2.uc.mem_write(yb_a, bytes(yb_init))
         sim2.uc.mem_write(cb_a, bytes(cb_init))
         desc = bytearray(0x30)
@@ -582,9 +583,10 @@ def main() -> int:
         struct.pack_into('<HH', desc, 0x0A, w, h)
         struct.pack_into('<II', desc, 0x14, yb_a, cb_a)
         sim2.uc.mem_write(desc_a, bytes(desc))
+        sim2.uc.mem_write(args_a, struct.pack('<I', desc_a))
         sim2.uc.reg_write(UC_ARM_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
         sim2.uc.reg_write(UC_ARM_REG_LR, caller_lr)
-        sim2.uc.reg_write(UC_ARM_REG_R0, desc_a)
+        sim2.uc.reg_write(UC_ARM_REG_R0, args_a)
         sim2.uc.reg_write(UC_ARM_REG_R4, r4_ctx)
         # Put a trampoline stopping cleanly after _mock_jpeg_resume returns to caller_lr
         sim2.uc.emu_start(0x100A9EBA | 1, caller_lr & ~1, count=4_000_000)

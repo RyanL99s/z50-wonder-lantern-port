@@ -16,9 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'output' / 'z50_card'
 
 EXPECTED_EG_SIZE = 31_409_130
-EXPECTED_EG_SHA256 = 'e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4'
-EXPECTED_PATCH_SIZE = 8_216
-EXPECTED_PATCH_SHA256 = 'c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d'
+EXPECTED_EG_SHA256 = '22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0'
+EXPECTED_PATCH_SIZE = 8_220
+EXPECTED_PATCH_SHA256 = '6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed'
 EXPECTED_GRID_ADDRS = {
     '0x106627c2', '0x106627ce', '0x106627e2', '0x106627ee', '0x10662802', '0x1066280e',
 }
@@ -84,7 +84,7 @@ def check_outputs() -> int:
     # Verify camera-verified 6-byte native d8 grid3x3 addresses
     assert set(meta['features']['grid3x3']['addresses']) == EXPECTED_GRID_ADDRS
     eg_meta = json.loads(egm.read_text(encoding='utf-8'))
-    assert eg_meta['loader_cell'] == '0xc19019f0'
+    assert eg_meta['loader_cell'] == '0xc19015f0'
     if errors == 0:
         print('[PASS] Safety invariants (<180 Mbps, native d8 grid3x3, 3-base relocs, 16 features, loader_cell)')
     return errors

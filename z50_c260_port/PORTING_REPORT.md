@@ -98,3 +98,24 @@
 ### 7.2 `af-jump-confirm`（已锚定核心，暂不打包）
 - 已结合 `eg1630_026000.bi` 与反编译 `eg1630_026000.c.gz`（基址偏移 `0x00000000`）核实：`SITE = 0x10196BC0`（`FUN_00176bc0`，唯一调用点 `0x10198128` / `FUN_0017801a`）、`DECISION = 0xC1890318`（`+0x08 ctx`, `+0x18 sample`, `+0x1C speed/32x40B 环`, `+0x28` 数组）、`TO_STEPS = 0x101B14A5`（32/32 B 一致）、`LENS_FACTORS = 0xC21A49C0`。
 - 仍缺 2 个门控地址：`AF_MODE`（Z30 `0xC237C7F9`）与 `HALF_PRESS`（Z30 `0xC237F680`）；坚持零猜地址原则，暂不打包。
+
+## 8. 关键修复、真机首刷验证与 `menu-framework` 锚点（2026-12-29）
+
+### 8.1 上机前/真机捕获并修复的 3 项关键问题
+1. **`Z50_FS_OK` 致命常量修复**：从 Z30 的 `0x04370080`（Z50 中 `0` 命中）改为 Z50 C 2.60 的 **`0x04390080`**（`130` 处命中；反汇编 `open=0x102E3646`、`read=0x102E37B8`、`close=0x102E36D2` 及 `[0x102E3830]-9` 证实）。
+2. **`Z50_LOADER_CELL` 安全迁移**：从 `0xC19019F0`（`bodyvr + 0x3F0`）迁至 **`0xC19015F0`**（`th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区，0 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B）。
+3. **`jpeg_encode @ 0x100A9EBA` 漏解引用 `[r0]` 修复**：真机实拍发现 `r0` 实际为 `desc**`（指向描述符指针的指针），补上 `ldr r0, [r0]; cmp r0, #0; beq jp_out;` 并同步修正 Unicorn 测试夹具（`_run_jpeg` 传入 `args_a = &desc_a`）。
+
+### 8.2 最新构建产物（`84 / 84` Unicorn PASS）
+- `EG163026.BIN`：`31,409,130 B`（`+5,040 B`），`resident_id = 0x5e0aec7f`，`loader_cell = 0xc19015f0`，SHA-256 `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0`。
+- `Z50/WL.PATCH`：`8,220 B`（`tail = 7,280 B`，`relocs = 53`，`edits = 27`，`body_crc32 = 0xbcbda23a`），SHA-256 `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed`。
+
+### 8.3 实体 Nikon Z50 (C 2.60) 真机实测记录
+- **阶段 1（底座 + `Z50/WL.SKIP`）**：官方固件菜单接受并刷入 `EG163026.BIN`，重启日志 `WL.PATCH S=0F B=00000000 T=00000000 E=00000000 K=000A V=0205 R=5E0AEC7F F=00000000`。
+- **阶段 2（纯 `WL.PATCH`）**：日志 `WL.PATCH S=01 B=C2BD0000 T=00001C70 E=0000001B K=000A V=0205 R=5E0AEC7F F=00000000`（注：早期首启曾偶发 1 次 `S=07` 零写入安全退出，删 `WL.LOG` 重启后持续稳定 `S=01`）。
+- **已验证通过**：`grid3x3`（原生 `d8` 九宫格）、`bitrate-slowmo-uncap`（`DSC_1495.MOV` 4K 29.97p 视频 `143,417 kbps` / 总 `144,886 kbps`）、`video-rot`（竖拍自动竖屏）、`REDNIGHT.ON=2`（红光流畅稳定）、`STAMP.ON=1`（修复 `[r0]` 后出现橙色日期水印）、`STAR.ON=2`（1/8s 明显提亮，流畅稳定）。
+- **部分/待优化/未触发**：`wifi-5ghz`（热点连通，手机显示 Wi-Fi 3 / 2.4 GHz，符合上游仅改国家请求表不强制切 5 GHz 的设计）；`GRAIN.ON=3`（定量生效，`DSC_1506.JPG` `5568×3712` `mean_luma=143.8` `adj_diff_mean=10.567 / max=37`，对比修复前 `DSC_1502.JPG` `mean_luma=130.4` `adj_diff_mean=0.832 / max=12`，但单线程逐字节循环过慢导致卡顿/第 3 张黑屏，待优化）；`ISODBL.ON=1`（未触发，键掩码 `(1, 0x20000000)` 待真机抓键）。
+- **尚未真机测试**：`SOFT.ON`、`LUT.BIN`、`NETPR.ON`、`AFPRI.ON`、`TRKREC.ON`、`SHUTTER.ON`+`SHUTTER.WAV`、`mtp-fast`。
+
+### 8.4 `menu-framework` & 第 8 标签锚点（`z50_menu_anchors.py`）
+- 新增 [MENU_FRAMEWORK_Z50_ANCHORS.md](MENU_FRAMEWORK_Z50_ANCHORS.md) 与 [z50_menu_anchors.py](z50_menu_anchors.py)，已对照原厂 `eg1630_026000.bi` 全项 `[PASS]`（`PAGE_GET=0x1041468A`、`TAB_BAR_RAM=0xC1837738`、`TAB_META_RAM=0xC187A378`、`ROW_RENDER=0x1041B72C`、`TEXT_ASCII_FN=0x10413658`、`LAST_TAB_PROPERTY=0x3107`、`STORE_SITE=0x103F8084`、`RESTORE_SITE=0x103F8138` 等）。下一步将搭建英文 ASCII 最小版第 8 标签菜单（仅更新 `Z50/WL.PATCH`，无需重刷底座）。
