@@ -1,0 +1,93 @@
+# Nikon Z50 (C 2.60) `loader_cell` & Hook Audit
+
+> **Status: Offline static audit + Unicorn ARMv7 simulation only (`67/67`). `EG163026.BIN` has NOT been flashed to physical hardware.**
+>
+> Created in response to `@RealCaCl2`'s review questions on [WonderLantern/wonder-lantern-z30#154](https://github.com/WonderLantern/wonder-lantern-z30/issues/154#issuecomment-8154849555).
+> All values below were extracted directly from unmodified official `eg1630_026000.bi` (`SHA-256: 57e834fac8f921c18c99abe0b1469edbaca71cb1957794bb9f138bd223d30fc1`), `EG163026.json`, and `Z50/WL.PATCH`.
+
+---
+
+## 1. `loader_cell` (`0xC19019F0`) — Scatter, Zero-Fill, and Later-Owner Audit
+
+### 1.1 Scatter table (`0x10034000`, 18 descriptors)
+
+Standard Thumb-2 copy/zero helpers:
+- `0x1002006C`: `__scatterload_copy` (copies `len` bytes from `src` to `dst`)
+- `0x10020088`: `__scatterload_zeroinit` (zeroes `len` bytes at `dst`)
+
+Only the entries touching or adjacent to `0xC1800000..0xC29E1000` are shown below:
+
+| Index | Kind | `dst` range | `len` | `src` | Covers `0xC19019F0`? |
+| :---: | :---: | :--- | :--- | :--- | :---: |
+| `scatter[0]` | `COPY` | `0xC1800000..0xC1901A00` | `0x101A00` | `0x11D0D614` | **Yes** (offset `0x1019F0`, stock value `0x00000000`) |
+| `scatter[11]` | `ZERO` | `0xC1901A00..0xC299156C` | `0x108FB6C` | `0x11E0F040` | **No** (starts `0x10` B above `0xC19019F0`) |
+| `scatter[1]` | `COPY` | `0xC29E0000..0xC29E0E4C` | `0xE4C` | `0x11E0F040` | No |
+| `scatter[2]` | `COPY` | `0xC9200000..0xC9203178` | `0x3178` | `0x11E0FEC0` | No |
+| `scatter[12]` | `ZERO` | `0xC9203178..0xC95C9000` | `0x3C5E88` | `0x11E13038` | No |
+
+All remaining entries (`scatter[3..10]`, `scatter[13..17]`) target `0x04008FE0`, `0x80000000..0xBFFA1600`, and `0xCCB00000..0xFF8EB400`.
+
+### 1.2 Boot DMA zero-fill (`0x1002BE5C` → `0x1002C228`)
+
+Boot code at `0x1002BE5C..0x1002BE64` calls `0x1002C228(r0=0xC1901A00, r1=0x108FB6C)` (literals at `0x1002C004` and `0x1002C008`), programming the hardware block at `0x20070000` with base `r0 = 0xC1901A00` and length rounded up to `0x4000` units (`(r1 + 0x3FFF) >> 14`). It does **not** touch addresses below `0xC1901A00`.
+
+### 1.3 Reference & ownership map of `0xC19014DC..0xC1901A00`
+
+A full scan of `eg1630_026000.bi` for:
+- All aligned 32-bit words in `[0xC1901400, 0xC1902000]` (79 hits total; **0** hits in `0xC1901601..0xC19019FF`),
+- All Thumb-2 `MOVT #0xC190` in `0x10020000..0x10700000` (**0** hits with `lo >= 0x1000` or unknown),
+- All ARM `MOVT #0xC190` in `0x10020000..0x10700000` (**0** hits),
+
+establishes the exact layout of the tail of `scatter[0]`:
+
+| Address range | Size | Owner / evidence | Z30 C 1.20 parity |
+| :--- | :--- | :--- | :--- |
+| `0xC19014DC` | 1 B | Last non-zero byte in `scatter[0]` (`0x02`) | — |
+| `0xC19014E8..0xC190151F` | `0x38` B | RTOS globals (`0x10037CC4..0x10052078`; last is single-word flag `0xC190151C` @ `0x10052078`) | `0xC18EC5C4..0xC18EC5CF` |
+| `0xC1901520..0xC1901527` | `0x08` B | `th_brk` / `thai` lazy-init handle + flag (`0x105508BC`, only `[r7+0]` and `[r7+4]` accessed) | `0xC18EC5D0` |
+| `0xC1901528..0xC19015FF` | **`0xD8` B (216 B)** | **All-zero, 0 references — pure linker alignment padding to `0x100`** | `0xC18EC5D8..0xC18EC5FF` (`0x28` B) |
+| **`0xC1901600..0xC19019FF`** | **`0x400` B (1,024 B)** | **`bodyvr` static buffer**: passed by `0x1020703C` (`ldr r0, =0xC1901600; movs r1, #0xa; b.w 0x1020E03E`, where `0x1020E03E` is `bx lr`; `0x1020703C` has **0** BL/B.W/pointer callers) | `0xC18EC600` (`0x10272BC0` → `0x10272DC2: bx lr`; next symbol `0xC18ECA08`, delta **`+0x408`**) |
+| `0xC1901A00..` | — | Start of `scatter[11]` ZI/BSS (zeroed by DMA `0x1002C228`) | `0xC18F8280` |
+
+### 1.4 Honest conclusion on `0xC19019F0`
+
+- **Not zero-filled after init** by `scatter[11]` or `0x1002C228`.
+- **However, `0xC19019F0` IS factually at `bodyvr + 0x3F0`** (the last 16 bytes of a linker-allocated `0x400`-byte `bodyvr` buffer), **NOT** anonymous tail padding. Even though `0x1020703C` has `0` static callers and tail-calls `bx lr` (`0x1020E03E`) in stock Z50 C 2.60, any dynamic/unseen owner of `bodyvr` would share that range.
+- **Safer candidate if reviewers recommend moving**: `0xC19015F0` (inside the `0xD8`-byte all-zero alignment gap `0xC1901528..0xC19015FF`, strictly outside both `th_brk` and `bodyvr` and `0x410` B below `scatter[11]`), or an unused menu/table record matching Z30's `0xC1832D30` convention.
+- `Z50_LOADER_CELL` is **temporarily left at `0xC19019F0`** pending review so the byte-for-byte reproducible hash already independently confirmed on `Fenestra#22` stays stable until a move decision is made.
+
+---
+
+## 2. Hook Safety Table — Expected Original Bytes & Resume Points
+
+Every entry below matches unmodified `eg1630_026000.bi` byte-for-byte (`build_z50_card.py` fails immediately if any byte differs). All Thumb return addresses carry the `| 1` interworking bit when branched via `bx`/`ldr pc`.
+
+### 2.1 Resident loader edit (`EG163026.BIN`, 1 edit)
+
+| Name | Address | Len | Expected original bytes | Displaced instructions | Stub / Replacement | Resume / exit points |
+| :--- | :--- | :---: | :--- | :--- | :--- | :--- |
+| `card-loader IMU trigger` | `0x101B0190` | 8 B | `fff781fc0128c7d1` | `bl #0x101afa96; cmp r0, #1; bne #0x101b0128` | `ldr.w pc, [pc, #0]; .word 0x11E13539` (`stub \| 1`) | Match: `0x101B0198`; Fail: `0x101B0128` |
+
+### 2.2 SD-card code hooks (`Z50/WL.PATCH`, 11 code hooks, `LINK_BASE = 0x20000000`)
+
+| Name | Address | Len | Expected original bytes | Displaced instructions | Resume / exit points |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| `video-rot:mux_configure` | `0x102C4EDA` | 10 B | `2de9f041f8b1f1b10a68` | `push.w {r4-r8, lr}; cbz r0, #0x102c4f20; cbz r1, #0x102c4f20; ldr r2, [r1]` | `0x102C4EE5` (T) / err `0x102C4F21` (T) |
+| `video-rot:matrix_copy` | `0x102C42FA` | 10 B | `aff6f8110ba8aef658ee` | `subw r1, pc, #0x9f8; add r0, sp, #0x2c; blx #0x10172fb4` | `0x102C4305` (T) |
+| `mtp-fast:prop_list_object` | `0x1053C0DC` | 8 B | `2de9f05f92468346` | `push.w {r4-r8, sb, sl, fp, ip, lr}; mov sl, r2; mov fp, r0` | `0x1053C0E5` (T) |
+| `pri_tick:overlay_wrapper` | `0x1045B68E` | 10 B | `00b597b0016800914168` | `push {lr}; sub sp, #0x5c; ldr r1, [r0]; str r1, [sp]; ldr r1, [r0, #4]` | Replays 146 B `0x1045B68E..0x1045B71F`, calls `vg_image` (`0x1045D710`), `pri_tick`, then `add sp, #0x5c; pop {pc}` |
+| `red-night:disp_set_rgb_gamma` | `0x102684F8` | 8 B | `2de9ff4f424a0d46` | `push.w {r0-r11, lr}; ldr r2, [pc, #0x108] (=0x20141000); mov r5, r1` | `0x10268501` (T) |
+| `jpeg_encode` (`photo-lut` + `soft-focus` + `film-grain` + `date-stamp`) | `0x100A9EBA` | 10 B | `2de9f041012605460021` | `push.w {r4-r8, lr}; movs r6, #1; mov r5, r0; movs r1, #0` | `0x100A9EC5` (T) |
+| `iso-double-click:switch_dequeue` | `0x102EFF4E` | 12 B | `70b504468548203082f63aff` | `push {r4-r6, lr}; mov r4, r0; ldr r0, [pc, #0x214] (=0xC2012284); adds r0, #0x20; bl #0x10172dce` | `0x102EFF5B` (T) |
+| `starlight:lv_timing` | `0x1010D9C0` | 8 B | `7cb50546e849e84c` | `push {r2-r6, lr}; mov r5, r0; ldr r1, [pc, #0x3a0] (=0xC18FAE0C); ldr r4, [pc, #0x3a0] (=0xC18FAE0C)` | `0x1010D9C9` (T) |
+| `shutter-sound:cfg_site` | `0x1007322C` | 8 B | `98f81c208df80090` | `ldrb.w r2, [r8, #0x1c]; strb.w sb, [sp]` | Match: `0x10073259` (T); Fallback: `0x10073235` (T) |
+| `shutter-sound:data_fn` | `0x100734E6` | 10 B | `70b5134c0646144d86b0` | `push {r4-r6, lr}; ldr r4, [pc, #0x4c]; mov r6, r0; ldr r5, [pc, #0x50]; sub sp, #0x18` | `0x100734F1` (T) |
+| `shutter-sound:shot_hook` | `0x10079292` | 12 B | `6a6d002accd0cf4869469047` | `ldr r2, [r5, #0x54]; cmp r2, #0; beq #0x10079232; ldr r0, [pc, #0x33c]; mov r1, sp; blx r2` | `0x10079233` (T) |
+
+*(All 15 remaining edits in `Z50/WL.PATCH` are data/literal edits: 8 bitrate HIGH rows @ `0x106459E0..0x10645B68`, 1 Wi-Fi table pointer @ `0x101DB308`, and 6 `u16` `d8` grid counters `03 00 -> 02 00` @ `0x106627C2..0x1066280E`.)*
+
+---
+
+## 3. Correction Note on `photo-lut` Odd-Column Finding
+
+Per `@RealCaCl2`'s check on `WonderLantern/wonder-lantern-z30` commit `ea74c72`, Z30's own reference model (`tests/test_photo_lut_kernels.py#L83-L101`) reads original `Cb/Cr` for all pixels in a pair/quad before averaging shared chroma and passes all `13/13` kernel tests byte-for-byte. The odd-column double-grading bug occurred only in our earlier Z50 port draft and has already been fixed in `build_z50_card.py` (deferred write for NV16 odd columns and 2×2 accumulation for NV12).
