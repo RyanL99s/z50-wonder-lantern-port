@@ -6,15 +6,15 @@ and verifies:
   1. Safe load (S=01, 36 edits, 2 init functions) & WL.SKIP safe mode (S=0F, zero writes)
   2. 8-tab RAM metadata (rows=8x8, 8x52px boxes, control_id=0x12CD, icon_set=8,
      99-entry event table ending at 0x307 with 4 redirected open events -> STAY_DEST 0x3A4)
-  3. PAGE_TABLE_LITERAL redirected to 8-entry RAM table with slot[7] = 0x3A5
+  3. PAGE_TABLE_LITERAL redirected to 8-entry RAM table with slot[7] = 0x3B0
   4. STORE_SITE clamp (row 7 -> prop 0x3107 = 4 + last_tab_cell=1; row 2 -> 2 + 0)
-  5. RESTORE_SITE wrap (restores tab 7 & root cursor 0 when last_tab_cell=1)
-  6. PAGE_GET hook (serves custom root page for (2, 0x3A5), passes stock through)
-  7. open_root zeroes root page cursor (+0x16 / +0x18)
-  8. ROW_RENDER hook draws exact ASCII labels/values via TEXT_ASCII_FN for all 3 rows,
-     and passes non-root pages cleanly to stock ROW_RENDER_RESUME
-  9. cycle_row(+1/-1) wraps cleanly on all 3 rows, updates live RAM & saves 8B WLC1 WL.CFG
- 10. Cold-boot reload: WL.CFG overrides .ON defaults; bad magic/missing WL.CFG keeps defaults
+  5. RESTORE_SITE wrap (restores tab 7 & root cursor 0, pre-populates slots 280..290, NULL guard)
+  6. PAGE_GET hook (serves custom root page for (2, 0x3B0), passes stock through)
+  7. open_root zeroes root page cursor (+0x16 / +0x18), calls refresh_all & focus draw
+  8. Native 0x1209 ASCII text slots (280..290) with stock ROW_RENDER preserved untouched
+  9. cycle_row(+1/-1) wraps cleanly on all 5 rows, updates live RAM & saves 12B WLC2 WL.CFG
+ 10. Cold-boot reload, corrupt WL.CFG, deferred retry (0->1 / 0->2), dirty retry on EV_MENU_BACK
+ 11. AAPCS 8-byte SP alignment across all native calls made by menu stubs
 """
 from __future__ import annotations
 
@@ -449,7 +449,54 @@ def main() -> int:
     check('RESTORE_SITE skips load_cfg() once cfg_loaded=1 (never overwrites live edits)',
           _d_modes() == (2, 3, 1, 3, 2), f'modes={_d_modes()}')
 
-    # --- 15. AAPCS 8-byte stack alignment check across all native calls in menu stubs ---
+    # --- 15. Missing WL.CFG retry transitions 0 -> 2 (no repeated SD OPEN on later MENU presses) ---
+    sim_miss = tbase.Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
+    cell_m, _ = sim_miss.run_loader_ticks(12)
+    d_m = ((cell_m >> 16) << 16) - link_base
+    cfg_flag_m = int(minfo['cfg_loaded_cell'], 16) + d_m
+    open_cnt = [0]
+    _orig_open_m = sim_miss.stubs[mm.Z50_OPEN]
+    def _cnt_open_m():
+        open_cnt[0] += 1
+        return _orig_open_m()
+    sim_miss.stubs[mm.Z50_OPEN] = _cnt_open_m
+    sim_miss.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0xC6200000))
+    sim_miss.stubs[ma.TEXT_ASCII_FN] = lambda: sim_miss._ret(0)
+    def _mock_rr_m():
+        sp = sim_miss.uc.reg_read(UC_ARM_REG_SP)
+        _, pc = struct.unpack('<II', sim_miss.uc.mem_read(sp, 8))
+        sim_miss.uc.reg_write(UC_ARM_REG_SP, sp + 8)
+        sim_miss.uc.reg_write(UC_ARM_REG_PC, pc)
+    sim_miss.stubs[ma.RESTORE_RESUME] = _mock_rr_m
+    sim_miss.call_thumb(ma.RESTORE_SITE)
+    first_opens = open_cnt[0]
+    sim_miss.call_thumb(ma.RESTORE_SITE)
+    check('Missing WL.CFG retries once (cfg_loaded=2) and skips SD OPEN on subsequent MENU opens',
+          struct.unpack('<I', sim_miss.uc.mem_read(cfg_flag_m, 4))[0] == 2
+          and first_opens == 1 and open_cnt[0] == 1,
+          f'flag={struct.unpack("<I", sim_miss.uc.mem_read(cfg_flag_m, 4))[0]} opens={first_opens}->{open_cnt[0]}')
+
+    # --- 16. Failed save_cfg sets save_ok=0 & cfg_dirty=1, retried on EV_MENU_BACK ---
+    save_ok_rt = int(minfo['save_ok_cell'], 16) + d_rt
+    dirty_rt = int(minfo['cfg_dirty_cell'], 16) + d_rt
+    _orig_open_rt = sim_rt.stubs[mm.Z50_OPEN]
+    sim_rt.stubs[mm.Z50_OPEN] = lambda: sim_rt._ret(0x04000001)  # simulate SD write error
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
+    s_ok_fail = struct.unpack('<I', sim_rt.uc.mem_read(save_ok_rt, 4))[0]
+    d_fail = struct.unpack('<I', sim_rt.uc.mem_read(dirty_rt, 4))[0]
+    # Now SD recovers; EV_MENU_BACK retries save_cfg and passes event to stock ROUTE_RESUME
+    sim_rt.stubs[mm.Z50_OPEN] = _orig_open_rt
+    pass_hits.clear()
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_MENU_BACK)
+    s_ok_rec = struct.unpack('<I', sim_rt.uc.mem_read(save_ok_rt, 4))[0]
+    d_rec = struct.unpack('<I', sim_rt.uc.mem_read(dirty_rt, 4))[0]
+    check('Failed save_cfg sets save_ok=0 & dirty=1; EV_MENU_BACK retries & clears dirty',
+          (s_ok_fail, d_fail) == (0, 1) and (s_ok_rec, d_rec) == (1, 0)
+          and pass_hits == [(rt_root, mm.EV_MENU_BACK)],
+          f'fail=({s_ok_fail},{d_fail}) rec=({s_ok_rec},{d_rec})')
+
+    # --- 17. AAPCS 8-byte stack alignment check across all native calls in menu stubs ---
     check('All native calls inside menu stubs are AAPCS 8-byte SP aligned',
           len(sp_misaligned) == 0, f'misaligned={sp_misaligned}')
 

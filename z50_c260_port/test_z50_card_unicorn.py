@@ -234,14 +234,19 @@ class Z50Sim:
         fd = self.uc.reg_read(UC_ARM_REG_R0)
         buf = self.uc.reg_read(UC_ARM_REG_R1)
         n = self.uc.reg_read(UC_ARM_REG_R2)
+        out_p = self.uc.reg_read(UC_ARM_REG_R3)
         if fd in self.fds:
             path, pos = self.fds[fd]
             chunk = bytes(self.uc.mem_read(buf, n))
             self.vfs[path].extend(chunk)
             self.fds[fd] = (path, pos + len(chunk))
             self.written_logs[path] = bytes(self.vfs[path])
-            self._ret(len(chunk))
+            if out_p:
+                self.uc.mem_write(out_p, struct.pack('<I', len(chunk)))
+            self._ret(FS_OK)
         else:
+            if out_p:
+                self.uc.mem_write(out_p, struct.pack('<I', 0))
             self._ret(-1)
 
     def _pool_alloc(self):
@@ -604,7 +609,7 @@ def main() -> int:
     sim2.stubs[0x100A9EC4] = _mock_jpeg_resume
 
     _jp_ms = [1000]
-    def _run_jpeg(yb_init, cb_init, w, h, fmt, caller_lr, r4_ctx=0, dt_ms=1000):
+    def _run_jpeg(yb_init, cb_init, w, h, fmt, caller_lr, r4_ctx=0, dt_ms=1000, c_stride=None):
         _jp_ms[0] += dt_ms
         sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', _jp_ms[0]))
         args_a, desc_a, yb_a, cb_a = 0xC61FFF00, 0xC6200000, 0xC6201000, 0xC6208000
@@ -612,7 +617,7 @@ def main() -> int:
         sim2.uc.mem_write(cb_a, bytes(cb_init))
         desc = bytearray(0x30)
         desc[0] = fmt
-        struct.pack_into('<HH', desc, 2, w, w)
+        struct.pack_into('<HH', desc, 2, w, w if c_stride is None else c_stride)
         struct.pack_into('<HH', desc, 0x0A, w, h)
         struct.pack_into('<II', desc, 0x14, yb_a, cb_a)
         sim2.uc.mem_write(desc_a, bytes(desc))
@@ -661,6 +666,21 @@ def main() -> int:
           and abs(c_nv12[0] - 43) <= 3 and abs(c_nv12[1] - 21) <= 3
           and abs(c_nv12[2] - 43) <= 3 and abs(c_nv12[3] - 21) <= 3,
           f'Y={list(y_nv12)} C={list(c_nv12)}')
+    # Odd-sized NV12 (3x3, c_stride=4): verifies 2x1, 1x2 and 1x1 edge blocks divide by exact pixel count (2/2/1), not 4!
+    y_nv12_odd, c_nv12_odd = _run_jpeg([76]*9, [85, 255]*4, 3, 3, 2, 0x100B995C + 5, c_stride=4)
+    check('photo-lut 3D WL3L handles odd NV12 (3x3) edge chroma without /4 darkening',
+          all(abs(v - 150) <= 3 for v in y_nv12_odd)
+          and all(abs(c_nv12_odd[i] - 43) <= 3 and abs(c_nv12_odd[i + 1] - 21) <= 3 for i in (0, 2, 4, 6)),
+          f'Y={list(y_nv12_odd)} C={list(c_nv12_odd)}')
+    # Corrupt/bad-magic LUT.BIN must free its 14,747 B pool allocation (no heap leak!).
+    bad_lut = b'BAD!' + bytes(len(lut_bin) - 4)
+    sim_bl = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch, 'A:\\Z50\\LUT.BIN': bad_lut})
+    cell_bl, _ = sim_bl.run_loader_ticks(12)
+    lp_bl = int(fmeta['photo_lut']['lut_ptr_word'], 16) - 0x20000000 + ((cell_bl >> 16) << 16)
+    check('INIT frees 14,747 B pool buffer on corrupt LUT.BIN (no leak)',
+          struct.unpack('<I', sim_bl.uc.mem_read(lp_bl, 4))[0] == 0
+          and any(sim_bl.pool_allocs.get(a) == len(lut_bin) for a in sim_bl.freed),
+          f'freed={[(hex(a), sim_bl.pool_allocs.get(a)) for a in sim_bl.freed]}')
     # Also test FUSED photo-lut + film-grain (single Y pass!) on both NV16 & NV12!
     sim2.uc.mem_write(gr2, struct.pack('<I', 2))
     y_fg16, c_fg16 = _run_jpeg([76]*16, [85, 255]*8, 16, 1, 1, 0x100B971A + 5)

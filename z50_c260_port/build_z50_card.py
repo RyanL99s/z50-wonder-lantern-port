@@ -10,7 +10,7 @@ Included verified features in Z50/WL.PATCH:
   2. wifi-5ghz             (22 valid slots -> US/-1; preserves 11 Z50 reserved slots!)
   3. video-rot             (mux_configure 0x102C4EDA + matrix_copy 0x102C42FA)
   4. mtp-fast              (prop_list_object 0x1053C0DC)
-  5. grid3x3               (3x3 framing grid overlay @ ENTRY 0x1045B68E)
+  5. grid3x3               (native d8 6-word data-only patch @ 0x106627C2..0x1066280E)
   6. red-night             (LCD RGB gamma hook @ 0x102684F8; A:\\Z50\\REDNIGHT.ON)
   7. soft-focus            (highlight glow on jpeg_encode @ 0x100A9EBA; A:\\Z50\\SOFT.ON)
   8. photo-lut             (17^3 WL3L 3D LUT on jpeg_encode @ 0x100A9EBA; A:\\Z50\\LUT.BIN)
@@ -75,6 +75,12 @@ Z50_KNOWN_OCCUPIED_RANGES = (
     (0xC1901600, 0xC1901A00, 'bodyvr static buffer (0x1020703C -> 0x1020E03E)'),
     (0xC1901A00, 0xC299156C, 'scatter[11] ZI/BSS zero-filled by boot DMA 0x1002C228'),
 )
+
+
+def _require(cond: bool, msg: str) -> None:
+    """Explicit build check that is never stripped by python -O."""
+    if not cond:
+        raise ValueError(msg)
 
 
 def validate_loader_cell(image: 'Z50StockImage', eg_raw: bytes, cell: int) -> None:
@@ -340,7 +346,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     req = struct.pack('<4si', b'US\0\0', -1)
     for slot in valid_slots:
         off = slot * 12
-        assert raw_wifi[off:off + 8] == struct.pack('<4sI', b'AA\0\0', slot), f'Unexpected Wi-Fi slot {slot}'
+        _require(raw_wifi[off:off + 8] == struct.pack('<4sI', b'AA\0\0', slot), f'Unexpected Wi-Fi slot {slot}')
         raw_wifi[off:off + 8] = req
     wifi_copy = plan.alloc(bytes(raw_wifi))
     plan.edit(Z50_WIFI_LITERAL, struct.pack('<I', wifi_copy), 'wifi-5ghz:table_ref',
@@ -358,7 +364,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     cfg_err = 0x102C4F20
     copy_addr = 0x102C42FA
     copy_prefix = bytes.fromhex('aff6f8110ba8aef658ee')
-    assert image.read(stock_mat_addr, 36) == z30_rot.EXPECTED_MATRIX, 'Z50 stock video matrix mismatch'
+    _require(image.read(stock_mat_addr, 36) == z30_rot.EXPECTED_MATRIX, 'Z50 stock video matrix mismatch')
     matrices = plan.alloc(b''.join(z30_rot.POSE_MATRICES))
     cfg_code = assemble(f'''
         push {{r3-r7,lr}}; mov r4,r0; bl body; mov r6,r0;
@@ -736,8 +742,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
 
         // NV12 (fmt=2): row-pointer stepping (0 mla inside x-loop!), 2x2 blocks share (Cb, Cr) & lazy RGB offsets.
         lut_nv12_row:
-        movs r5, #0; str r5, [sp, #96];  // temp row counter kept in r5 via stack? use [sp+100]? No, save y in r5 -> store y at [sp+44]? Wait: [sp+44] is stamp_mode! Use a dedicated slot? Already have [sp+108]! Store y in [sp+108] only if odd? Actually use sub sp, #120 -> [sp+112]=y_idx!
-        // Compute pointers using [sp+40].. wait, [sp+112] is cleaner! Let's use r5 right here:
+        movs r5, #0;
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         str r6, [sp, #52];
@@ -787,9 +792,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r3, [sp, #80]; adds r3, r2; str r3, [sp, #80];
         ldr r6, [sp, #108]; strb r0, [r6, #1];
         lut_nv12_st_c:
+        movs r0, #0;
+        ldr r6, [sp, #52]; add r3, r6, #1; ldr r4, [sp, #104]; cmp r3, r4; it lo; addlo r0, r0, #1;
+        ldr r4, [sp, #108]; cmp r4, #0; it ne; addne r0, r0, #1;
         ldr r7, [sp, #56];
-        ldr r1, [sp, #76]; lsrs r1, r1, #2;
-        ldr r2, [sp, #80]; lsrs r2, r2, #2;
+        ldr r1, [sp, #76]; ldr r2, [sp, #80];
+        cmp r0, #2; bne lut_nv12_div12;
+        lsrs r1, r1, #2; lsrs r2, r2, #2; b lut_nv12_wr_c;
+        lut_nv12_div12:
+        cmp r0, #1; bne lut_nv12_wr_c;
+        lsrs r1, r1, #1; lsrs r2, r2, #1;
+        lut_nv12_wr_c:
         strb r1, [r7, #0]; strb r2, [r7, #1];
         adds r7, #2; str r7, [sp, #56];
         ldr r6, [sp, #52]; adds r6, #2; str r6, [sp, #52];
@@ -1198,7 +1211,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcbc_loop;
         jcbc_done: pop {{r4-r8, pc}};
     ''')
-    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4352)
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4608)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
     plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
 
@@ -1792,7 +1805,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     ''')
     ss_code = assemble(ss_asm_src, ss_base, 2048)
     ss_alloc_addr = plan.alloc(ss_code)
-    assert ss_alloc_addr == ss_base
+    _require(ss_alloc_addr == ss_base, f'shutter-sound base mismatch: {ss_alloc_addr:#x} != {ss_base:#x}')
     plan.edit(Z50_SS_CFG_SITE, jump(Z50_SS_CFG_SITE, ss_cfg_addr, len(Z50_SS_CFG_STOCK)),
               'shutter-sound:cfg_site', Z50_SS_CFG_STOCK)
     plan.edit(Z50_SS_DATA_FN, jump(Z50_SS_DATA_FN, ss_data_addr, len(Z50_SS_DATA_STOCK)),
@@ -2018,20 +2031,26 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {c('r1', lut_path)} {n(Z50_SET_PATH)}
         mov r0, sp; movs r1, #0; movs r2, #0; {n(Z50_OPEN)}
-        {c('r1', Z50_FS_OK)} cmp r0, r1; bne init_ok;
+        {c('r1', Z50_FS_OK)} cmp r0, r1; beq lut_open_ok;
+        ldr r0, [sp, #8]; cmp r0, #0; blt init_ok;
+        mov r0, sp; {n(Z50_CLOSE)} b init_ok;
+        lut_open_ok:
         {c('r0', WL3L_FILE_BYTES)} movs r1, #0; {n(Z50_POOL_ALLOC)}
         cmp r0, #0; beq lut_close;
         mov r4, r0; movs r5, #0;
         lut_rd:
         mov r0, sp; adds r1, r4, r5; {c('r2', WL3L_FILE_BYTES)} subs r2, r2, r5; beq lut_hdr;
         add r3, sp, #48; movs r6, #0; str r6, [r3];
-        {n(Z50_READ)} {c('r1', Z50_FS_OK)} cmp r0, r1; bne lut_close;
-        ldr r0, [sp, #48]; cmp r0, #0; beq lut_close;
+        {n(Z50_READ)} {c('r1', Z50_FS_OK)} cmp r0, r1; bne lut_free_close;
+        ldr r0, [sp, #48]; cmp r0, #0; beq lut_free_close;
         adds r5, r5, r0; b lut_rd;
         lut_hdr:
-        ldr r0, [r4, #0]; {c('r1', WL3L_MAGIC)} cmp r0, r1; bne lut_close;
-        ldrh r0, [r4, #4]; cmp r0, #17; bne lut_close;
+        ldr r0, [r4, #0]; {c('r1', WL3L_MAGIC)} cmp r0, r1; bne lut_free_close;
+        ldrh r0, [r4, #4]; cmp r0, #17; bne lut_free_close;
         adds r0, r4, #8; {c('r1', lut_ptr_addr)} str r0, [r1];
+        b lut_close;
+        lut_free_close:
+        mov r0, r4; {n(Z50_POOL_FREE)}
         lut_close:
         mov r0, sp; {n(Z50_CLOSE)}
         init_ok:
@@ -2046,7 +2065,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         mov r0, sp; movs r1, #48; {n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; mov r1, r4; {n(Z50_SET_PATH)}
         mov r0, sp; movs r1, #0; movs r2, #0; {n(Z50_OPEN)}
-        {c('r1', Z50_FS_OK)} cmp r0, r1; bne r1b_fail;
+        {c('r1', Z50_FS_OK)} cmp r0, r1; beq r1b_open_ok;
+        ldr r0, [sp, #8]; cmp r0, #0; blt r1b_fail;
+        b r1b_close_fail;
+        r1b_open_ok:
         movs r0, #0; str r0, [sp, #48]; str r0, [sp, #52];
         mov r0, sp; add r1, sp, #52; movs r2, #1; add r3, sp, #48; {n(Z50_READ)}
         {c('r1', Z50_FS_OK)} cmp r0, r1; bne r1b_close_fail;
@@ -2056,7 +2078,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         r1b_close_fail: mov r0, sp; {n(Z50_CLOSE)}
         r1b_fail: movs r0, #0; add sp, #64; pop {{r4, pc}};
     ''')
-    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1280))
+    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1344))
     plan.init_offsets = [init_fn - plan.tail_base]
 
     info['soft_focus'] = dict(hook=hex(Z50_JPEG), mode_word=hex(soft_mode_addr), config='A:\\Z50\\SOFT.ON')
@@ -2124,7 +2146,7 @@ def find_relocs(base_bytes: bytes, check_bases: list[bytes]) -> list[tuple[int, 
     """Discover ABS32 and MOVT relocations by comparing 3 independent 64 KiB-aligned builds."""
     b0 = base_bytes
     b1, b2 = check_bases
-    assert len(b0) == len(b1) == len(b2), 'Tail size changed across link bases!'
+    _require(len(b0) == len(b1) == len(b2), 'Tail size changed across link bases!')
     d1 = wl_card.CHECK_BASES[0] - wl_card.LINK_BASE
     d2 = wl_card.CHECK_BASES[1] - wl_card.LINK_BASE
     relocs = []
@@ -2171,7 +2193,7 @@ def build_card_patch(image: Z50StockImage, profile, resident_id: int) -> tuple[b
     tail0 = bytes(p0.tail)
     tail1 = bytes(p1.tail)
     tail2 = bytes(p2.tail)
-    assert len(tail0) % 4 == 0
+    _require(len(tail0) % 4 == 0, f'Tail size {len(tail0)} is not 4-byte aligned')
     tail_relocs = find_relocs(tail0, [tail1, tail2])
 
     # Prove relocation reproduces p2 byte-for-byte!
@@ -2190,8 +2212,8 @@ def build_card_patch(image: Z50StockImage, profile, resident_id: int) -> tuple[b
                 struct.pack_into('<HH', out, off, h1, h2)
         return bytes(out)
 
-    assert _apply_relocs(tail0, tail_relocs, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == tail2, \
-        '3-base TAIL relocation check FAILED!'
+    _require(_apply_relocs(tail0, tail_relocs, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == tail2,
+             '3-base TAIL relocation check FAILED!')
 
     # Collect edits & per-edit relocations
     card_edits = []
@@ -2207,13 +2229,13 @@ def build_card_patch(image: Z50StockImage, profile, resident_id: int) -> tuple[b
                     if ((w1 - w0) & 0xFFFFFFFF) == (wl_card.CHECK_BASES[0] - wl_card.LINK_BASE) and \
                        ((w2 - w0) & 0xFFFFFFFF) == (wl_card.CHECK_BASES[1] - wl_card.LINK_BASE):
                         erels.append((off, wl_card.ABS32))
-            assert _apply_relocs(r0, erels, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == r2, \
-                f'3-base EDIT relocation check FAILED for {nm}'
+            _require(_apply_relocs(r0, erels, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == r2,
+                     f'3-base EDIT relocation check FAILED for {nm}')
         card_edits.append(wl_card.CardEdit(address=a0, expected=exp0, replacement=r0, relocs=erels, name=nm))
 
     # Pack WLCP Format 2 body (TAIL, RELOCS, EDITS)
     def _sec(kind: int, flags: int, payload: bytes) -> bytes:
-        assert len(payload) % 4 == 0
+        _require(len(payload) % 4 == 0, 'Section payload not 4-byte aligned')
         return wl_card.SECTION.pack(kind, flags, len(payload)) + payload
 
     rel_payload = struct.pack(f'<{len(tail_relocs)}I', *((k << 28) | off for off, k in tail_relocs))

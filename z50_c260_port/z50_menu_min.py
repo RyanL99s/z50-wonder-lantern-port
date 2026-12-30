@@ -159,7 +159,9 @@ def add_menu_min(plan, info: dict) -> dict:
 
     # --- 1. Persistent state cells & string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
-    cfg_loaded_cell = plan.alloc(bytes(4))         # u32: 1 once WL.CFG loaded OR user edited a row
+    cfg_loaded_cell = plan.alloc(bytes(4))         # u32: 0=untried/missing at boot, 1=loaded or edited, 2=retried once on MENU open (missing)
+    save_ok_cell = plan.alloc(struct.pack('<I', 1))# u32: result of most recent save_cfg (1=ok, 0=fail)
+    cfg_dirty_cell = plan.alloc(bytes(4))          # u32: 1 if last save_cfg failed and should retry on EV_MENU_BACK
     cfg_path_ptr = plan.alloc(CFG_PATH)
     title_str_ptr = plan.alloc(TITLE_TEXT)
     row_labels = [plan.alloc(lbl.encode('ascii') + b'\0') for lbl, _, _ in ROW_SPECS]
@@ -235,17 +237,17 @@ def add_menu_min(plan, info: dict) -> dict:
     ))
 
     # Reserve code stubs (NO ROW_RENDER hook — stock ROW_RENDER draws native text slots!)
-    load_cfg = plan.alloc(bytes(320))
+    load_cfg = plan.alloc(bytes(352))
     save_cfg = plan.alloc(bytes(288))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
-    cycle_row = plan.alloc(bytes(192))
+    cycle_row = plan.alloc(bytes(224))
     format_row = plan.alloc(bytes(112))
-    open_root = plan.alloc(bytes(160))
+    open_root = plan.alloc(bytes(192))
     page_get_stub = plan.alloc(bytes(64))
-    route_stub = plan.alloc(bytes(256))
+    route_stub = plan.alloc(bytes(288))
     store_clamp = plan.alloc(bytes(64))
-    restore_after = plan.alloc(bytes(160))
+    restore_after = plan.alloc(bytes(192))
     restore_wrap = plan.alloc(bytes(48))
 
     # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
@@ -256,7 +258,10 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
         mov r0, sp; movs r1, #0; movs r2, #0; {_n(Z50_OPEN)}
-        {constant("r1", Z50_FS_OK)} cmp r0, r1; bne lc_done;
+        {constant("r1", Z50_FS_OK)} cmp r0, r1; beq lc_open_ok;
+        ldr r0, [sp, #8]; cmp r0, #0; blt lc_done;
+        mov r0, sp; {_n(Z50_CLOSE)} b lc_done;
+        lc_open_ok:
         movs r0, #0; str r0, [sp, #48]; str r0, [sp, #52]; str r0, [sp, #56]; str r0, [sp, #60];
         mov r0, sp; add r1, sp, #52; movs r2, #{CFG_SIZE}; add r3, sp, #48; {_n(Z50_READ)}
         mov r4, r0; mov r0, sp; {_n(Z50_CLOSE)}
@@ -270,7 +275,7 @@ def add_menu_min(plan, info: dict) -> dict:
         lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_mark; {constant("r4", soft_addr)} str r0, [r4];
         lc_mark: {constant("r4", cfg_loaded_cell)} movs r0, #1; str r0, [r4];
         lc_done: movs r0, #1; add sp, #72; pop {{r4-r6, pc}};
-    ''', load_cfg, 320))
+    ''', load_cfg, 352))
 
     # save_cfg() -> r0 = 1 on success, 0 on failure
     # AAPCS: push {r4-r6, lr} (16 B) + sub sp, #72 = 88 B (8-byte aligned).
@@ -348,6 +353,7 @@ def add_menu_min(plan, info: dict) -> dict:
     ''', refresh_all, 128))
 
     # cycle_row(r0=row, r1=delta) updates live mode word mod (max+1), marks cfg_loaded=1, refreshes text slot, persists WL.CFG.
+    # Records save_cfg() status in save_ok_cell; sets cfg_dirty_cell=1 if write failed so EV_MENU_BACK retries.
     # AAPCS: push {r4-r8, lr} = 24 B (8-byte aligned).
     plan.put(cycle_row, assemble(f'''
         push {{r4-r8, lr}};
@@ -363,22 +369,26 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r2", cfg_loaded_cell)} movs r0, #1; str r0, [r2];
         mov r0, r7; {constant("r12", refresh_row | 1)} blx r12;
         {constant("r12", save_cfg | 1)} blx r12;
+        {constant("r2", save_ok_cell)} str r0, [r2];
+        rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
         mov r0, r4; pop {{r4-r8, pc}};
         cr_bad: movs r0, #0; pop {{r4-r8, pc}};
-    ''', cycle_row, 192))
+    ''', cycle_row, 224))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
         push {{r4, lr}};
         {constant("r4", cfg_loaded_cell)} ldr r0, [r4]; cmp r0, #0; bne or_ref;
         {constant("r12", load_cfg | 1)} blx r12;
+        ldr r0, [r4]; cmp r0, #0; bne or_ref;
+        movs r0, #2; str r0, [r4];
         or_ref:
         {constant("r12", refresh_all | 1)} blx r12;
         {constant("r4", root_page_obj)} movs r2, #0; strh r2, [r4, #0x16]; strh r2, [r4, #0x18];
         movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         mov r0, r4; {constant("r1", ROW_CONTROL_IDS[0])} {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         movs r0, #0; pop {{r4, pc}};
-    ''', open_root, 160))
+    ''', open_root, 192))
 
     plan.put(page_get_stub, assemble(f'''
         cmp r0, #2; bne pg_stock;
@@ -394,6 +404,7 @@ def add_menu_min(plan, info: dict) -> dict:
     # ROUTE_FN hook (0x10384326): intercepts Left (-1) and Right/OK/Sub-OK/Touch-UP (+1)
     # on ROOT_PAGE, calls cycle_row(cur, delta), triggers instant stock page+control redraw
     # (PAGE_SHOW_REDRAW + CTRL_FOCUS_DRAW), and returns STAY_DEST (0x3A4).
+    # On EV_MENU_BACK with cfg_dirty_cell=1, retries save_cfg() before passing to stock.
     # All other pages and events pass transparently to stock ROUTE_FN.
     # AAPCS: push {r0-r6, lr} = 32 B (8-byte aligned).
     plan.put(route_stub, assemble(f'''
@@ -401,11 +412,18 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r2", root_page_obj)} cmp r0, r2; bne rt_stock;
         mov r4, r0;
         ldr r3, [sp, #4];
+        {constant("r2", EV_MENU_BACK)} cmp r3, r2; beq rt_back;
         {constant("r2", EV_LEFT)} cmp r3, r2; beq rt_prev;
         {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_next;
         {constant("r2", EV_OK)} cmp r3, r2; beq rt_next;
         {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_next;
         {constant("r2", EV_TOUCH_UP)} cmp r3, r2; beq rt_next;
+        b rt_stock;
+        rt_back:
+        {constant("r2", cfg_dirty_cell)} ldr r0, [r2]; cmp r0, #0; beq rt_stock;
+        {constant("r12", save_cfg | 1)} blx r12;
+        {constant("r2", save_ok_cell)} str r0, [r2];
+        rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
         b rt_stock;
         rt_prev: movs r1, #0; subs r1, #1; b rt_go;
         rt_next: movs r1, #1;
@@ -427,7 +445,7 @@ def add_menu_min(plan, info: dict) -> dict:
         pop {{r0-r6, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 256))
+    ''', route_stub, 288))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
@@ -438,12 +456,15 @@ def add_menu_min(plan, info: dict) -> dict:
     ''', store_clamp, 64))
 
     # On MENU open (RESTORE_SITE):
-    #   1. Retry load_cfg() once if cfg_loaded == 0 (never overwrites live in-session edits).
+    #   1. Retry load_cfg() once if cfg_loaded == 0 (never overwrites live in-session edits;
+    #      marks cfg_loaded=2 if still missing so subsequent MENU opens skip SD I/O).
     #   2. Pre-populate native text slots 280..290 so tab 7 is never blank on first highlight.
     #   3. Restore tab 7 cursor if last exited on tab 7.
     plan.put(restore_after, assemble(f'''
         {constant("r4", cfg_loaded_cell)} ldr r0, [r4]; cmp r0, #0; bne ra_ui;
         {constant("r12", load_cfg | 1)} blx r12;
+        ldr r0, [r4]; cmp r0, #0; bne ra_ui;
+        movs r0, #2; str r0, [r4];
         ra_ui:
         {constant("r12", refresh_all | 1)} blx r12;
         {constant("r4", last_tab_cell)} ldrh r0, [r4]; cmp r0, #0; beq ra_done;
@@ -454,7 +475,7 @@ def add_menu_min(plan, info: dict) -> dict:
         cmp r0, #0; beq ra_done;
         movs r1, #0; strh r1, [r0, #24]; strh r1, [r0, #22];
         ra_done: pop {{r4, pc}};
-    ''', restore_after, 160))
+    ''', restore_after, 192))
 
     plan.put(restore_wrap, assemble(f'''
         push {{r4, lr}}; {constant("r3", restore_after | 1)} mov lr, r3;
@@ -543,6 +564,8 @@ def add_menu_min(plan, info: dict) -> dict:
         last_tab_property=hex(ma.LAST_TAB_PROPERTY),
         last_tab_cell=hex(last_tab_cell),
         cfg_loaded_cell=hex(cfg_loaded_cell),
+        save_ok_cell=hex(save_ok_cell),
+        cfg_dirty_cell=hex(cfg_dirty_cell),
         render_state=hex(render_state),
         cfg_path='A:\\Z50\\WL.CFG',
         cfg_magic='WLC2',

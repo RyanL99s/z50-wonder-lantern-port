@@ -23,7 +23,9 @@ MAGIC = b'WL3L'
 EXPECTED_BYTES = 8 + N * N * N * 3
 
 
-def parse_cube_text(text: str) -> tuple[int, list[tuple[float, float, float]]]:
+def parse_cube_with_domain(
+    text: str,
+) -> tuple[int, list[tuple[float, float, float]], tuple[float, float, float], tuple[float, float, float]]:
     size = 0
     rows: list[tuple[float, float, float]] = []
     domain_min = (0.0, 0.0, 0.0)
@@ -55,8 +57,14 @@ def parse_cube_text(text: str) -> tuple[int, list[tuple[float, float, float]]]:
             rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
     if size < 2 or len(rows) != size ** 3:
         raise ValueError(f'Invalid .cube LUT: size={size}, entries={len(rows)}')
-    if domain_min != (0.0, 0.0, 0.0) or domain_max != (1.0, 1.0, 1.0):
-        print(f'Warning: non-default .cube domain {domain_min}..{domain_max}; assuming normalized 0..1 input.')
+    for c in range(3):
+        if domain_max[c] <= domain_min[c]:
+            raise ValueError(f'Invalid .cube domain: {domain_min}..{domain_max}')
+    return size, rows, domain_min, domain_max
+
+
+def parse_cube_text(text: str) -> tuple[int, list[tuple[float, float, float]]]:
+    size, rows, _, _ = parse_cube_with_domain(text)
     return size, rows
 
 
@@ -64,7 +72,22 @@ def load_cube(path: Path) -> tuple[int, list[tuple[float, float, float]]]:
     return parse_cube_text(path.read_text(encoding='utf-8', errors='ignore'))
 
 
-def sample_trilinear(size: int, rows: list[tuple[float, float, float]], r: float, g: float, b: float) -> tuple[int, int, int]:
+def _norm_domain(v: float, dmin: float, dmax: float) -> float:
+    return max(0.0, min(1.0, (v - dmin) / (dmax - dmin)))
+
+
+def sample_trilinear(
+    size: int,
+    rows: list[tuple[float, float, float]],
+    r: float,
+    g: float,
+    b: float,
+    domain_min: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    domain_max: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> tuple[int, int, int]:
+    r = _norm_domain(r, domain_min[0], domain_max[0])
+    g = _norm_domain(g, domain_min[1], domain_max[1])
+    b = _norm_domain(b, domain_min[2], domain_max[2])
     s = size - 1
     rf, gf, bf = r * s, g * s, b * s
     r0 = min(int(rf), s - 1); r1 = r0 + 1; dr = rf - r0
@@ -90,7 +113,12 @@ def sample_trilinear(size: int, rows: list[tuple[float, float, float]], r: float
     return tuple(max(0, min(255, int(round(v * 255.0)))) for v in out)  # type: ignore[return-value]
 
 
-def pack_wl3l(size: int, rows: list[tuple[float, float, float]]) -> bytes:
+def pack_wl3l(
+    size: int,
+    rows: list[tuple[float, float, float]],
+    domain_min: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    domain_max: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> bytes:
     buf = bytearray(struct.pack('<4sHH', MAGIC, N, 0))
     for bi in range(N):
         b = bi / (N - 1)
@@ -98,7 +126,7 @@ def pack_wl3l(size: int, rows: list[tuple[float, float, float]]) -> bytes:
             g = gi / (N - 1)
             for ri in range(N):
                 r = ri / (N - 1)
-                ro, go, bo = sample_trilinear(size, rows, r, g, b)
+                ro, go, bo = sample_trilinear(size, rows, r, g, b, domain_min, domain_max)
                 buf.extend((ro, go, bo))
     return bytes(buf)
 
@@ -136,7 +164,24 @@ def self_test() -> int:
     finally:
         tpath.unlink(missing_ok=True)
 
-    # 2. Reject 1D LUT explicitly
+    # 2. Non-default DOMAIN_MIN/MAX scales & clamps input properly
+    dom_txt = '\n'.join([
+        'DOMAIN_MIN 0.25 0.25 0.25',
+        'DOMAIN_MAX 0.75 0.75 0.75',
+        'LUT_3D_SIZE 2',
+        *(f'{r} {g} {b}' for b in (0, 1) for g in (0, 1) for r in (0, 1)),
+    ])
+    sz2, rows2, dmin, dmax = parse_cube_with_domain(dom_txt)
+    blob2 = pack_wl3l(sz2, rows2, dmin, dmax)
+    # Input 0.25 (index 4/16) -> 0; input 0.75 (index 12/16) -> 255; input 0.50 (index 8/16) -> ~128
+    def _px(ri, gi, bi):
+        o = 8 + (ri + N * (gi + N * bi)) * 3
+        return tuple(blob2[o:o + 3])
+    assert _px(0, 0, 0) == (0, 0, 0) and _px(4, 4, 4) == (0, 0, 0)
+    assert _px(12, 12, 12) == (255, 255, 255) and _px(16, 16, 16) == (255, 255, 255)
+    assert _px(8, 8, 8) == (128, 128, 128), _px(8, 8, 8)
+
+    # 3. Reject 1D LUT explicitly
     try:
         parse_cube_text('LUT_1D_SIZE 2\n0 0 0\n1 1 1\n')
     except ValueError:
@@ -154,11 +199,12 @@ def main() -> int:
     if len(sys.argv) != 3:
         print('Usage: python cube_to_z50_lut.py <input.cube> <output_LUT.BIN> | --self-test')
         return 1
-    size, rows = load_cube(Path(sys.argv[1]))
-    out = pack_wl3l(size, rows)
+    text = Path(sys.argv[1]).read_text(encoding='utf-8', errors='ignore')
+    size, rows, dmin, dmax = parse_cube_with_domain(text)
+    out = pack_wl3l(size, rows, dmin, dmax)
     Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True)
     Path(sys.argv[2]).write_bytes(out)
-    print(f'Converted {sys.argv[1]} ({size}^3) -> {sys.argv[2]} ({len(out)} bytes, WL3L {N}^3)')
+    print(f'Converted {sys.argv[1]} ({size}^3, domain {dmin}..{dmax}) -> {sys.argv[2]} ({len(out)} bytes, WL3L {N}^3)')
     return 0
 
 
