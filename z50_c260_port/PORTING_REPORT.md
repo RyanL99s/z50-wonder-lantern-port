@@ -1,8 +1,8 @@
 # Nikon Z50 (C 2.60) ← Wonder Lantern Z30 (C 1.20) 移植分析与验证报告
 
-> **状态：已完成固件解密、架构对比、核心函数/数据地址定位与 `CameraProfile` 脚手架校验；暂未生成可直接刷机的 `EG163026.BIN`。**
+> **当前状态（2026-12-30）：16 / 37 项功能已打包，94 / 94 Unicorn PASS，`EG163026.BIN` 已在 1 台实体 Nikon Z50 (C 2.60) 上刷入启动，6 项功能真机实测 PASS；仍属早期 WIP，变砖风险不为 0，请勿刷主力机。最新状态以根目录 [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md) 为准。**
 >
-> 原因见下文「为什么没有直接生成刷机固件」。
+> 本报告按时间顺序记录移植过程：第 1–5 节为初期分析（当时尚未生成刷机固件），第 6 节起为后续更新；早期章节中的状态描述已被后续章节取代，保留作审计记录，冲突时以后文与 README 为准。
 
 ## 1. 已获取并校验的官方固件
 
@@ -45,7 +45,7 @@
 | `loader_cell` | `0xC1832D30`（未用菜单记录） | 需单独确认未用零字 | 未验证前写入可能破坏原厂全局状态 |
 | EG Flash Bank 容量 | `0x2940000` | 待确认 | 盲目扩充 CJK 字库可能越界变砖 |
 
-## 4. 为什么没有直接生成刷机固件？
+## 4. 为什么没有直接生成刷机固件？（初期分析，历史记录）
 
 1. **安全红线**：`loader_cell`、冷启动时 `ui_service_phase`（`0xC1822A0C`）的行为、Z50 的 EG Flash 分区容量以及 `EG163026.BIN` 刷入流程的硬件侧校验（如 `ex1630_021000.bi` 引导/更新阶段是否还有额外检查）**尚未经过仿真或实机验证**。直接交付未经验证的 `.BIN` 去刷实机，变砖风险极高。
 2. **本地工具链缺失**：当前环境未安装 `keystone-engine` 与 `unicorn`（无法运行 `wonder-lantern-z30` 的 `tests/test_card_loader.py` 离线仿真测试）。
@@ -60,7 +60,7 @@
 
 ## 6. 后续深挖与真机只读探针更新（2026-12-28）
 
-> 最新状态请以根目录 [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md) 为准（当前已移植 **15 项功能**，通过 **67 / 67 Unicorn ARMv7 仿真**，`EG163026.BIN` 仍未经真机刷写）。
+> 本节记录 2026-12-28 当时状态（15 项功能、67 / 67 Unicorn 仿真、`EG163026.BIN` 尚未真机刷写），已被第 7、8 节及根目录 [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md) 的当前状态取代。
 
 ### 6.1 实体 Z50 C 2.60 只读 SAPP 探针验证（零 NOR 写入）
 复用 `n510z/z50-sapp` 引导流程（`回放 ▶ + MENU + OK` 先按住再插电池）与 `sapp_pio_log.py` 单扇区 PIO 安全日志，在实体 Z50 C 2.60 上实测：
@@ -106,7 +106,7 @@
 2. **`Z50_LOADER_CELL` 安全迁移**：从 `0xC19019F0`（`bodyvr + 0x3F0`）迁至 **`0xC19015F0`**（`th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区，0 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B）。
 3. **`jpeg_encode @ 0x100A9EBA` 漏解引用 `[r0]` 修复**：真机实拍发现 `r0` 实际为 `desc**`（指向描述符指针的指针），补上 `ldr r0, [r0]; cmp r0, #0; beq jp_out;` 并同步修正 Unicorn 测试夹具（`_run_jpeg` 传入 `args_a = &desc_a`）。
 
-### 8.2 最新构建产物（`84 / 84` Unicorn PASS）
+### 8.2 当时构建产物（`84 / 84` Unicorn PASS；2026-12-30 已扩展至 `94 / 94`，见 §8.5）
 - `EG163026.BIN`：`31,409,130 B`（`+5,040 B`），`resident_id = 0x5e0aec7f`，`loader_cell = 0xc19015f0`，SHA-256 `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0`。
 - `Z50/WL.PATCH`：`8,220 B`（`tail = 7,280 B`，`relocs = 53`，`edits = 27`，`body_crc32 = 0xbcbda23a`），SHA-256 `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed`。
 

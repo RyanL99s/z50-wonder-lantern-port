@@ -1,7 +1,7 @@
-# Ready-to-Post GitHub Review Requests
+# GitHub Review Requests (Archived Drafts)
 
-> Replace `<YOUR_REPO_URL>` with the URL of your uploaded `z50-wonder-lantern-port` repository before posting.
-> Do **not** attach `EG163026.BIN`, `WL.PATCH`, or any Nikon firmware binaries to the issue/discussion.
+> **Archived 2026-12-30 — do not repost as-is.** These drafts were written on 2026-12-27, before any hardware testing (14 features, 49/49 Unicorn, old `loader_cell=0xC19019F0`), and have already been posted (see [wonder-lantern-z30#154](https://github.com/WonderLantern/wonder-lantern-z30/issues/154)). Current status: 16/37 features, 94/94 Unicorn, single-unit hardware smoke test — see [README.md](README.md). Kept for the record only.
+> Do **not** attach `EG163026.BIN`, `WL.PATCH`, or any Nikon firmware binaries to any issue/discussion.
 
 ---
 
@@ -10,7 +10,7 @@
 ```markdown
 Hi everyone — sharing an **unofficial, source-only WIP port** of Wonder Lantern Z30 (C 1.20) to **Nikon Z50 (1630, FW C 2.60)** and asking for **static review before any hardware testing**:
 
-Repo: `<YOUR_REPO_URL>`
+Repo: `https://github.com/RyanL99s/z50-wonder-lantern-port`
 
 ### Current status (UNTESTED on physical Z50 hardware — Unicorn only!)
 - No Nikon firmware binaries are included; users build locally from their own official `Z_50_0260.bin` (SHA-256 `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`).
@@ -41,7 +41,7 @@ Hi Wonder Lantern maintainers & contributors — first, huge thanks for the clea
 
 I put together an **unofficial, source-only community WIP port** targeting **Nikon Z50 (C 2.60)** under the Wonder Lantern Community License (no Nikon firmware binaries included, strictly labeled unofficial & untested on hardware):
 
-Repo: `<YOUR_REPO_URL>`
+Repo: `https://github.com/RyanL99s/z50-wonder-lantern-port`
 
 ### Summary
 - Resident loader v2.5 adapted via verified Z50 `CameraProfile` (`z50_260.py`, 0 anchor errors).

@@ -90,6 +90,8 @@
 
 ## 四、本地构建与 Unicorn 仿真复现
 
+> **CI 范围说明：** GitHub Actions 只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。94/94 Unicorn 测试与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。
+
 环境依赖：Python 3.11+（`pip install -r requirements.txt`），同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
 - `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`
 - `Z_30_0120.bin`（SHA-256：`1a5449ef505f1f347ed4e066a6a3f588ea542240680e83f4ebcae3b16da3434a`）→ `firmware/z30_unpacked/eg2090_0120a0.bi`

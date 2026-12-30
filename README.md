@@ -79,6 +79,8 @@
 
 ## Local Build & Unicorn Simulation Reproduction
 
+> **CI scope:** GitHub Actions only runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The 94/94 Unicorn suite and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below.
+
 Prerequisites: Python 3.11+ (`pip install -r requirements.txt`), plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
 - `Z_50_0260.bin` (SHA-256: `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`) → `firmware/z50_unpacked/eg1630_026000.bi`
 - `Z_30_0120.bin` (SHA-256: `1a5449ef505f1f347ed4e066a6a3f588ea542240680e83f4ebcae3b16da3434a`) → `firmware/z30_unpacked/eg2090_0120a0.bi`
