@@ -61,32 +61,38 @@ def check_outputs() -> int:
             print(f'[FAIL] Missing build output: {p}')
             return 1
 
+    def _require(cond: bool, msg: str) -> None:
+        if not cond:
+            raise ValueError(msg)
+
     eg_bytes = eg.read_bytes()
     eg_sha = hashlib.sha256(eg_bytes).hexdigest()
-    assert len(eg_bytes) == EXPECTED_EG_SIZE, f'EG size {len(eg_bytes)} != {EXPECTED_EG_SIZE}'
-    assert eg_sha == EXPECTED_EG_SHA256, f'EG sha256 {eg_sha} != {EXPECTED_EG_SHA256}'
+    _require(len(eg_bytes) == EXPECTED_EG_SIZE, f'EG size {len(eg_bytes)} != {EXPECTED_EG_SIZE}')
+    _require(eg_sha == EXPECTED_EG_SHA256, f'EG sha256 {eg_sha} != {EXPECTED_EG_SHA256}')
     print(f'[PASS] EG163026.BIN exact match ({len(eg_bytes):,} B, sha256={eg_sha[:16]}...)')
 
     wp_bytes = wp.read_bytes()
     wp_sha = hashlib.sha256(wp_bytes).hexdigest()
-    assert len(wp_bytes) == EXPECTED_PATCH_SIZE, f'WL.PATCH size {len(wp_bytes)} != {EXPECTED_PATCH_SIZE}'
-    assert wp_sha == EXPECTED_PATCH_SHA256, f'WL.PATCH sha256 {wp_sha} != {EXPECTED_PATCH_SHA256}'
+    _require(len(wp_bytes) == EXPECTED_PATCH_SIZE, f'WL.PATCH size {len(wp_bytes)} != {EXPECTED_PATCH_SIZE}')
+    _require(wp_sha == EXPECTED_PATCH_SHA256, f'WL.PATCH sha256 {wp_sha} != {EXPECTED_PATCH_SHA256}')
     print(f'[PASS] Z50/WL.PATCH exact match ({len(wp_bytes):,} B, sha256={wp_sha[:16]}...)')
 
     meta = json.loads(wpm.read_text(encoding='utf-8'))
-    assert meta['relocation_3base_verified'] is True
-    assert len(meta['features']) - 1 == 16, f'Expected 16 features, got {len(meta["features"]) - 1}'
+    _require(meta['relocation_3base_verified'] is True, '3-base relocation check not verified')
+    _require(len(meta['features']) - 1 == 16, f'Expected 16 features, got {len(meta["features"]) - 1}')
     # Enforce <180 Mbps safety cap on all bitrate rows
     for mode, row in meta['features']['bitrate_slowmo_uncap']['rows'].items():
         if row['max_mbps'] >= 180:
             print(f'[FAIL] Unsafe bitrate >= 180 Mbps in {mode}: {row}')
             errors += 1
     # Verify camera-verified 6-byte native d8 grid3x3 addresses
-    assert set(meta['features']['grid3x3']['addresses']) == EXPECTED_GRID_ADDRS
+    _require(set(meta['features']['grid3x3']['addresses']) == EXPECTED_GRID_ADDRS, 'Unexpected grid3x3 addresses')
     eg_meta = json.loads(egm.read_text(encoding='utf-8'))
-    assert eg_meta['loader_cell'] == '0xc19015f0'
+    _require(eg_meta['loader_cell'] == '0xc19015f0', f'Unexpected loader_cell: {eg_meta["loader_cell"]}')
+    _require(meta['resident_id'] == eg_meta['resident_id'],
+             f'resident_id mismatch between EG ({eg_meta["resident_id"]}) and WL.PATCH ({meta["resident_id"]})')
     if errors == 0:
-        print('[PASS] Safety invariants (<180 Mbps, native d8 grid3x3, 3-base relocs, 16 features, loader_cell)')
+        print('[PASS] Safety invariants (<180 Mbps, native d8 grid3x3, 3-base relocs, 16 features, loader_cell, paired resident_id)')
     return errors
 
 

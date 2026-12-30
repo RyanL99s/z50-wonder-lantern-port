@@ -119,3 +119,8 @@
 
 ### 8.4 `menu-framework` & 第 8 标签锚点（`z50_menu_anchors.py`）
 - 新增 [MENU_FRAMEWORK_Z50_ANCHORS.md](MENU_FRAMEWORK_Z50_ANCHORS.md) 与 [z50_menu_anchors.py](z50_menu_anchors.py)，已对照原厂 `eg1630_026000.bi` 全项 `[PASS]`（`PAGE_GET=0x1041468A`、`TAB_BAR_RAM=0xC1837738`、`TAB_META_RAM=0xC187A378`、`ROW_RENDER=0x1041B72C`、`TEXT_ASCII_FN=0x10413658`、`LAST_TAB_PROPERTY=0x3107`、`STORE_SITE=0x103F8084`、`RESTORE_SITE=0x103F8138` 等）。下一步将搭建英文 ASCII 最小版第 8 标签菜单（仅更新 `Z50/WL.PATCH`，无需重刷底座）。
+
+### 8.5 响应 `wonder-lantern-z30#154` 审查意见（2026-12-30）
+- 依据 `@RealCaCl2` 在 `#154` 的建议，`build_z50_card.py` 将 `loader_cell` 校验（以及 `EG163026.BIN` CRC-16 与反向还原校验）从 Python `assert` 改为显式 `ValueError`（新增 `Z50_KNOWN_OCCUPIED_RANGES` 与 `validate_loader_cell`，`python -O` 下仍生效）；`check_repro.py` 亦改用显式 `ValueError` 并校验 `EG163026.json` 与 `WL.PATCH.json` 的 `resident_id` 一致性。
+- 在 [HOOK_AND_LOADER_CELL_AUDIT.md](HOOK_AND_LOADER_CELL_AUDIT.md) 补充 `377dc424` / `bf19d68d`（`0xC19019F0`, `0x5710151b`）与 `0d131992`+（`0xC19015F0`, `0x5e0aec7f`）成对哈希对照表。
+- `test_z50_card_unicorn.py` 扩展至 **`94 / 94` PASS（`python -O` 下验证）**，覆盖 `validate_loader_cell` 全部负向用例（含初始值为 0 且零精确引用的 `0xC19019F0` 与 `0xC1901524`、`python -O` 子进程验证）以及 `0x5e0aec7f` ↔ `0x5710151b` **双向 `S=05` 错配拒绝**；输出二进制与 `0d131992` 逐字节一致。

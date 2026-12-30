@@ -22,7 +22,7 @@
 
 ---
 
-## 二、当前状态总览（16 / 37 已实现，84 / 84 Unicorn PASS，单机真机初步验证）
+## 二、当前状态总览（16 / 37 已实现，94 / 94 Unicorn PASS，单机真机初步验证）
 
 | # | 功能 | 控制方式 | 状态 |
 | :---: | :--- | :--- | :--- |
@@ -53,8 +53,9 @@
 ## 三、已完成静态安全审计发现（欢迎开发者复核）
 
 1. **`ex1630_021000.bi` 不是固件更新器**：该文件（`524,290 B`，Cortex-M 向量表位于 `0x08000000`）中对 `EG1630`、`BIN`、`CRC`、`Z_50`、`UPDATE`、`FLASH` 均为 **0 命中**，是副/电源 MCU 固件。真正的更新器位于 **`EG` (`eg1630_026000.bi`) 内部**：分发表 `0x113683F0` / `0x11368550` 明确列出 `EX1630??.BIN`、`EG1630??.BIN`、`Z_50_???.BIN`，校验回调 `0x101B7EA2` / `0x101B7EA6` / `0x101B7EAA` 均为 `movs r0, #1; bx lr`。
-2. **`loader_cell` 已迁至 `0xC19015F0`（详见 [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md)）**：
-   - 从 `bodyvr + 0x3F0`（`0xC19019F0`）迁入 `th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区 `0xC1901528..0xC19015FF`（`0` 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B）。
+2. **`loader_cell` 已迁至 `0xC19015F0` 并加固校验（详见 [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md)）**：
+   - 从 `bodyvr + 0x3F0`（`0xC19019F0`）迁入 `th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区 `0xC1901528..0xC19015FF`（`0` 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B；注意静态无引用本身不能单独证明运行期绝对空闲）。
+   - 按 `@RealCaCl2` 在 `wonder-lantern-z30#154` 的审阅建议：`build_z50_card.py` 已将 `assert` 替换为显式 `ValueError`（`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES`，`python -O` 下仍生效），保留旧哈希对照表，并补齐负向测试与 `0x5e0aec7f` ↔ `0x5710151b` 双向 `S=05` 错配拒绝测试（`python -O` 下 **`94/94` PASS**）。
    - 同时修复致命常量 **`Z50_FS_OK`: `0x04370080` → `0x04390080`**（Z50 中 `130` 处命中）及真机捕获的 **`jpeg_encode @ 0x100A9EBA` 漏解引用 `[r0]`**（`r0` 为 `desc**`）。
 3. **IMU 触发钩子（`0x101B0190`）与 Z30 同构**：Z50 `fff781fc 0128 c7d1` vs Z30 `0x1021C360` `fff76afc 0128 c7d1`。
 4. **容量边界**：输出 `EG163026.BIN` 为 `31,409,130 B`（`0x1DF43EA`），距 `0x1E00000`（30 MiB）仍有约 **47 KiB** 余量，距 32 MiB 仍有约 **2.05 MiB** 余量。
@@ -79,8 +80,8 @@
 
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
-| `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`8,220 B`，`body_crc32=0xbcbda23a`） | `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | 本机 `check_repro.py`（84/84 Unicorn）+ **1× 实体 Z50 C 2.60（`S=01`, `T=00001C70`）** |
+| `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
+| `Z50/WL.PATCH`（`8,220 B`，`body_crc32=0xbcbda23a`，`resident_id=0x5e0aec7f`） | `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | 本机 `check_repro.py`（**94/94** Unicorn，`python -O`）+ **1× 实体 Z50 C 2.60（`S=01`, `T=00001C70`）** |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -103,8 +104,8 @@ python z50_c260_port/build_z50_card.py
 # 3. 校验可复现哈希、仓库卫生与安全不变量（<180 Mbps、原生 d8 九宫格等）
 python z50_c260_port/check_repro.py
 
-# 4. 执行全部 84 项 Unicorn ARMv7 端到端仿真测试
-python z50_c260_port/test_z50_card_unicorn.py
+# 4. 执行全部 94 项 Unicorn ARMv7 端到端仿真测试（含 python -O 校验）
+python -O z50_c260_port/test_z50_card_unicorn.py
 
 # 5. 可选：自检并转换任意 Adobe .cube 3D LUT 为 17x17x17 WL3L（Z50/LUT.BIN）
 python z50_c260_port/cube_to_z50_lut.py --self-test

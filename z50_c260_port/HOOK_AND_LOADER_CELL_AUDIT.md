@@ -49,13 +49,25 @@ establishes the exact layout of the tail of `scatter[0]`:
 | **`0xC1901600..0xC19019FF`** | **`0x400` B (1,024 B)** | **`bodyvr` static buffer**: passed by `0x1020703C` (`ldr r0, =0xC1901600; movs r1, #0xa; b.w 0x1020E03E`, where `0x1020E03E` is `bx lr`; `0x1020703C` has **0** BL/B.W/pointer callers) | `0xC18EC600` (`0x10272BC0` → `0x10272DC2: bx lr`; next symbol `0xC18ECA08`, delta **`+0x408`**) |
 | `0xC1901A00..` | — | Start of `scatter[11]` ZI/BSS (zeroed by DMA `0x1002C228`) | `0xC18F8280` |
 
-### 1.4 Decision applied: migrated to `0xC19015F0` (2026-12-29)
+### 1.4 Decision applied: migrated to `0xC19015F0` + explicit guardrails (2026-12-29 / 2026-12-30)
 
 - **Not zero-filled after init** by `scatter[11]` or `0x1002C228`.
-- **However, `0xC19019F0` IS factually at `bodyvr + 0x3F0`** (the last 16 bytes of a linker-allocated `0x400`-byte `bodyvr` buffer), **NOT** anonymous tail padding. Even though `0x1020703C` has `0` static callers and tail-calls `bx lr` (`0x1020E03E`) in stock Z50 C 2.60, any dynamic/unseen owner of `bodyvr` would share that range.
-- **Migrated `Z50_LOADER_CELL` → `0xC19015F0`** (inside the `0xD8`-byte all-zero alignment gap `0xC1901528..0xC19015FF`, strictly outside both `th_brk` and `bodyvr` and `0x410` B below `scatter[11]`; `0` static references in stock `eg1630_026000.bi`).
+- **However, `0xC19019F0` IS factually at `bodyvr + 0x3F0`** (the last 16 bytes of a linker-allocated `0x400`-byte `bodyvr` buffer), **NOT** anonymous tail padding. Even though `0x1020703C` has `0` static callers and tail-calls `bx lr` (`0x1020E03E`) in stock Z50 C 2.60, absence of an exact pointer to `0xC19019F0` cannot rule out writes through the `bodyvr` base (`0xC1901600`).
+- **Migrated `Z50_LOADER_CELL` → `0xC19015F0`** (inside the `0xD8`-byte all-zero alignment gap `0xC1901528..0xC19015FF`, strictly outside both `th_brk` and `bodyvr` and `0x410` B below `scatter[11]`; `0` static references in stock `eg1630_026000.bi`). **Caveat**: static absence of references alone does not verify the gap free on hardware under every workload.
+- **Explicit build validation (`validate_loader_cell`, never `assert`)**: `build_z50_card.py` now checks `Z50_LOADER_CELL` against `Z50_KNOWN_OCCUPIED_RANGES` (`RTOS globals`, `th_brk`, `bodyvr`, `scatter[11] ZI/BSS`), alignment, `scatter[0]` bounds, initial zero word, and exact references via explicit `ValueError` (so checks stay active under `python -O`), rejecting `0xC19019F0` and `0xC1901524` even though their initial word is `0` with `0` exact references. `check_repro.py` also enforces explicit `ValueError` checks plus `resident_id` pairing between `EG163026.json` and `WL.PATCH.json`.
 - **Also fixed `Z50_FS_OK`**: changed from Z30's `0x04370080` (`0` hits in Z50) to Z50 C 2.60's **`0x04390080`** (`130` hits; verified via `open=0x102E3646`, `read=0x102E37B8`, `close=0x102E36D2`, `[0x102E3830]-9`).
-- **Real-hardware note**: Physical Nikon Z50 (C 2.60) accepted `EG163026.BIN` (`31,409,130 B`, SHA-256 `22901258...`) and booted cleanly to `S=0F` (`WL.SKIP`) and `S=01` (`WL.PATCH`, `B=C2BD0000`, `T=00001C70`, `E=0000001B`). One transient `S=07` (zero writes) occurred on the first Stage 2 boot and cleared on reboot without modifying `WL.PATCH`.
+- **Real-hardware note**: Physical Nikon Z50 (C 2.60) accepted `EG163026.BIN` (`31,409,130 B`, SHA-256 `22901258...`, `resident_id=0x5e0aec7f`) and booted cleanly to `S=0F` (`WL.SKIP`) and `S=01` (`WL.PATCH`, `B=C2BD0000`, `T=00001C70`, `E=0000001B`). One transient `S=07` (zero writes) occurred on the first Stage 2 boot and cleared on reboot without modifying `WL.PATCH`.
+- **Verification**: **`94 / 94` Unicorn ARMv7 tests PASS under `python -O`** (including `validate_loader_cell` negative tests and bidirectional `S=05` mismatch rejection between `0x5e0aec7f` and `0x5710151b`).
+
+### 1.5 Pinned Revision & Paired Artifact History (`resident_id` includes `loader_cell`)
+
+Because `resident_id = crc32(b'WL-Z50-C260-v2.5' + u32le(loader_cell))`, `EG163026.BIN` and `Z50/WL.PATCH` **must always be generated and paired together**. Mismatched pairs are rejected in both directions with `S=05` and zero memory writes.
+
+| Pinned commit | `loader_cell` | `Z50_FS_OK` | `resident_id` | `EG163026.BIN` (`31,409,130 B`) SHA-256 | `Z50/WL.PATCH` size & SHA-256 | Notes |
+| :--- | :---: | :---: | :---: | :--- | :--- | :--- |
+| `377dc424` | `0xC19019F0` | `0x04370080` | `0x5710151b` | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | `7,504 B` / `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | Reproduced on `Fenestra#22`; **do not flash** (`FS_OK` bug + `bodyvr+0x3F0`) |
+| `bf19d68d` | `0xC19019F0` | `0x04370080` | `0x5710151b` | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | `8,216 B` / `c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d` | Added `track-recover` (#16); **do not flash** (`FS_OK` bug + `bodyvr+0x3F0`) |
+| `0d131992`+ (current) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | `8,220 B` / `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | Fixed `FS_OK`, migrated cell, fixed `jpeg_encode [r0]`; 1× Z50 C 2.60 `S=0F`/`S=01` |
 
 ---
 

@@ -14,7 +14,7 @@
 
 ---
 
-## Status Summary (16 / 37 Implemented, 84 / 84 Unicorn Tests Passed, Single-Unit HW Smoke Test)
+## Status Summary (16 / 37 Implemented, 94 / 94 Unicorn Tests Passed, Single-Unit HW Smoke Test)
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
@@ -37,7 +37,7 @@
 
 ### Recent Critical Fixes (2026-12-29)
 - **`Z50_FS_OK`**: Fixed from Z30's `0x04370080` (`0` hits in Z50) to Z50 C 2.60's **`0x04390080`** (`130` hits; verified via `open`/`read`/`close` and `[0x102E3830]-9`).
-- **`Z50_LOADER_CELL`**: Migrated from `0xC19019F0` (`bodyvr + 0x3F0`) to **`0xC19015F0`** (`0xD8` B all-zero alignment gap between `th_brk` and `bodyvr`, `0` static refs).
+- **`Z50_LOADER_CELL` & explicit guardrails (2026-12-29 / 2026-12-30)**: Migrated from `0xC19019F0` (`bodyvr + 0x3F0`) to **`0xC19015F0`** (`0xD8` B all-zero alignment gap between `th_brk` and `bodyvr`, `0` static refs; note static absence alone does not verify hardware-free). Per `@RealCaCl2`'s review on `wonder-lantern-z30#154`, replaced `assert` checks with explicit `ValueError` validation (`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES` active under `python -O`), kept pinned historical hashes in [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md#15-pinned-revision--paired-artifact-history-resident_id-includes-loader_cell), and added negative + bidirectional `S=05` (`0x5e0aec7f` ↔ `0x5710151b`) mismatch tests (`94/94` Unicorn tests PASS under `python -O`).
 - **`jpeg_encode @ 0x100A9EBA`**: Added missing `ldr r0, [r0]; cmp r0, #0; beq jp_out;` (`r0` is `desc**` on hardware); updated Unicorn `_run_jpeg` fixture to match.
 - **`menu-framework` & 8th-tab anchors**: Added [z50_menu_anchors.py](z50_c260_port/z50_menu_anchors.py) and [MENU_FRAMEWORK_Z50_ANCHORS.md](z50_c260_port/MENU_FRAMEWORK_Z50_ANCHORS.md) (verified against stock `eg1630_026000.bi`).
 
@@ -69,8 +69,8 @@
 
 | Artifact / Symbol | Verified Value | Verified By |
 | :--- | :--- | :--- |
-| `EG163026.BIN` (`31,409,130 B`, `loader_cell=0xC19015F0`, `Z50_FS_OK=0x04390080`) | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Local `check_repro.py` + **1× physical Z50 C 2.60 (`S=0F` / `S=01`)** *(previous `0xC19019F0`/`0x04370080` build `e1d34164...` was reproduced on `Fenestra#22`)* |
-| `Z50/WL.PATCH` (`8,220 B`, `body_crc32=0xbcbda23a`) | `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | Local `check_repro.py` (84/84 Unicorn) + **1× physical Z50 C 2.60 (`S=01`, `T=00001C70`)** |
+| `EG163026.BIN` (`31,409,130 B`, `loader_cell=0xC19015F0`, `Z50_FS_OK=0x04390080`, `resident_id=0x5e0aec7f`) | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Local `check_repro.py` + **1× physical Z50 C 2.60 (`S=0F` / `S=01`)** *(previous `0xC19019F0`/`0x04370080` build `e1d34164...` pinned in audit doc, reproduced on `Fenestra#22`)* |
+| `Z50/WL.PATCH` (`8,220 B`, `body_crc32=0xbcbda23a`, `resident_id=0x5e0aec7f`) | `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | Local `check_repro.py` (**94/94** Unicorn under `python -O`) + **1× physical Z50 C 2.60 (`S=01`, `T=00001C70`)** |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
 | Physical SAPP read-only probe (`0` NOR writes) | Boot 128K `0x0FD0999D`, 256K `0x7EAD26AD`, MAIN `0x8921510D` (`12.47 s`) | Physical Z50 C 2.60 (64 GB exFAT SDXC works natively; trailing 2B CRC-16 left `0xFFFF` in NOR) |
@@ -93,8 +93,8 @@ python z50_c260_port/build_z50_card.py
 # 3. Verify exact reproducible hashes, hygiene, and safety invariants (<180 Mbps, native d8 grid)
 python z50_c260_port/check_repro.py
 
-# 4. Run all 84 Unicorn ARMv7 end-to-end simulation tests
-python z50_c260_port/test_z50_card_unicorn.py
+# 4. Run all 94 Unicorn ARMv7 end-to-end simulation tests (also safe under python -O)
+python -O z50_c260_port/test_z50_card_unicorn.py
 
 # 5. Optional: test / convert any Adobe .cube 3D LUT to 17x17x17 WL3L format (Z50/LUT.BIN)
 python z50_c260_port/cube_to_z50_lut.py --self-test

@@ -287,12 +287,12 @@ class Z50Sim:
         self.uc.emu_start(addr | 1, STOP_ADDR, count=max_insns)
         return self.uc.reg_read(UC_ARM_REG_R0)
 
-    def run_loader_ticks(self, ticks: int = 12):
+    def run_loader_ticks(self, ticks: int = 12, cell_addr: int = CELL):
         load_fn = int(self.report['functions']['load'], 16)
         for _ in range(ticks):
             self.call_thumb(load_fn)
         self.sync_alias_to_code()
-        cell_val = struct.unpack('<I', self.uc.mem_read(CELL, 4))[0]
+        cell_val = struct.unpack('<I', self.uc.mem_read(cell_addr, 4))[0]
         log = self.written_logs.get('A:\\Z50\\WL.LOG', b'').decode('ascii', 'replace').strip()
         return cell_val, log
 
@@ -334,11 +334,41 @@ def main() -> int:
     _, log_crc = sim_crc.run_loader_ticks(12)
     check('Corrupt CRC rejected (S=07, zero writes)', 'S=07' in log_crc and bytes(sim_crc.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, log_crc)
 
-    # --- Test 4: Wrong resident_id ---
-    bad_rid = bytearray(patch); struct.pack_into('<I', bad_rid, 8, 0xDEADBEEF)
-    sim_rid = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': bytes(bad_rid)})
-    _, log_rid = sim_rid.run_loader_ticks(12)
-    check('Wrong resident_id rejected (S=05, zero writes)', 'S=05' in log_rid and bytes(sim_rid.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, log_rid)
+    # --- Test 4: Bidirectional resident_id mismatch rejection (new 0xC19015F0 <-> old 0xC19019F0) ---
+    import build_z50_card as bzc
+    old_cell = 0xC19019F0
+    old_rid_val = zlib.crc32(b'WL-Z50-C260-v2.5' + struct.pack('<I', old_cell)) & 0xFFFFFFFF
+    new_rid_val = int(report['resident_id'], 16)
+    check('resident_id distinct for old (0xC19019F0) vs new (0xC19015F0)',
+          old_rid_val == 0x5710151B and new_rid_val == 0x5E0AEC7F and old_rid_val != new_rid_val,
+          f'old={old_rid_val:#x} new={new_rid_val:#x}')
+    # Direction A: new resident (0x5E0AEC7F) + old-cell WL.PATCH (0x5710151B)
+    old_patch = bytearray(patch); struct.pack_into('<I', old_patch, 8, old_rid_val)
+    sim_rid_a = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': bytes(old_patch)})
+    _, log_rid_a = sim_rid_a.run_loader_ticks(12)
+    check('New EG + old-cell WL.PATCH rejected (S=05, R=5E0AEC7F, zero writes)',
+          'S=05' in log_rid_a and 'R=5E0AEC7F' in log_rid_a
+          and bytes(sim_rid_a.uc.mem_read(BASE, len(stock_code_snap))) == stock_code_snap, log_rid_a)
+    # Direction B: genuinely assembled old-cell resident (0xC19019F0, 0x5710151B) + new WL.PATCH (0x5E0AEC7F)
+    from dataclasses import replace as dc_replace
+    stock_eg = bzc.Z50_EG_PATH.read_bytes()
+    stock_img = bzc.Z50StockImage(stock_eg)
+    old_prof = dc_replace(bzc.z50_260.z50_c260(), data={**bzc.z50_260.z50_c260().data, 'loader_cell': old_cell})
+    old_plan = bzc.SimplePlan(stock_img, old_prof, tail_base=BASE + ((len(stock_eg) - 2 + 15) & ~15), card=False)
+    saved_p = bzc._patch_loader_paths_z50()
+    try:
+        bzc.wl_loader.add(old_plan, old_rid_val)
+    finally:
+        bzc._restore_loader_paths(saved_p)
+    old_eg_bytes = old_plan.finish_eg()
+    old_code_snap = old_eg_bytes[:len(stock_code_snap)]
+    old_report = dict(report, functions=old_plan.features['card_loader']['functions'])
+    sim_rid_b = Z50Sim(old_eg_bytes, old_report, {'A:\\Z50\\WL.PATCH': patch})
+    sim_rid_b.uc.mem_write(old_cell, struct.pack('<I', 0))
+    _, log_rid_b = sim_rid_b.run_loader_ticks(12, cell_addr=old_cell)
+    check('Old-cell EG + new WL.PATCH rejected (S=05, R=5710151B, zero writes)',
+          'S=05' in log_rid_b and 'R=5710151B' in log_rid_b
+          and bytes(sim_rid_b.uc.mem_read(BASE, len(old_code_snap))) == old_code_snap, log_rid_b)
 
     # --- Test 5: Stock byte mismatch ---
     sim_mm = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
@@ -1226,6 +1256,45 @@ def main() -> int:
     check('track-recover resets & skips hold on NULL session',
           r_zs == (148, 88, 12, 12) and o_zs == (0x7777, 0x8888)
           and _tr_counters(sim2, tr_state2) == (0, 3, 1))
+
+    # --- loader_cell explicit validation negative tests (incl. python -O) ---
+    import subprocess
+    # Positive case: 0xC19015F0 alignment gap passes
+    bzc.validate_loader_cell(stock_img, stock_eg, 0xC19015F0)
+    check('validate_loader_cell accepts 0xC19015F0 alignment gap', True)
+
+    def _expect_cell_reject(label: str, eg_bytes: bytes, cell: int, substr: str):
+        try:
+            bzc.validate_loader_cell(stock_img, eg_bytes, cell)
+        except ValueError as exc:
+            check(label, substr in str(exc), str(exc))
+            return
+        check(label, False, f'expected ValueError containing {substr!r}')
+
+    _expect_cell_reject('validate_loader_cell rejects bodyvr+0x3F0 (0xC19019F0, initial=0, refs=0)',
+                        stock_eg, 0xC19019F0, 'bodyvr')
+    _expect_cell_reject('validate_loader_cell rejects th_brk+4 (0xC1901524, initial=0, refs=0)',
+                        stock_eg, 0xC1901524, 'th_brk')
+    _expect_cell_reject('validate_loader_cell rejects scatter[11] ZI start (0xC1901A00)',
+                        stock_eg, 0xC1901A00, 'scatter[11]')
+    _expect_cell_reject('validate_loader_cell rejects unaligned cell (0xC19015F2)',
+                        stock_eg, 0xC19015F2, 'aligned')
+    _expect_cell_reject('validate_loader_cell rejects non-zero word (0xC19014DC)',
+                        stock_eg, 0xC19014DC, 'zero')
+    mock_ref_eg = bytearray(stock_eg); mock_ref_eg[-6:-2] = struct.pack('<I', 0xC19015F0)
+    _expect_cell_reject('validate_loader_cell rejects referenced word in EG',
+                        bytes(mock_ref_eg), 0xC19015F0, 'reference')
+    # Ensure python -O cannot disable the check
+    port_dir = str(Path(__file__).resolve().parent)
+    probe_cmd = (
+        f'import sys; sys.path.insert(0, {port_dir!r}); '
+        'import build_z50_card as b; '
+        'eg = b.Z50_EG_PATH.read_bytes(); img = b.Z50StockImage(eg); '
+        'b.validate_loader_cell(img, eg, 0xC19019F0)'
+    )
+    opt_res = subprocess.run([sys.executable, '-O', '-c', probe_cmd], capture_output=True, text=True)
+    check('validate_loader_cell still rejects 0xC19019F0 under python -O',
+          opt_res.returncode != 0 and 'bodyvr' in opt_res.stderr, opt_res.stderr.strip().splitlines()[-1] if opt_res.stderr.strip() else '')
 
     print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
     return 0

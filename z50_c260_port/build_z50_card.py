@@ -63,7 +63,39 @@ RAM_LO, RAM_HI = z50_260.RAM_RANGE
 # Strictly zero, unreferenced word inside the 216 B linker alignment padding gap
 # (0xC1901528..0xC19015FF) between th_brk (0xC1901520..0xC1901527) and bodyvr (0xC1901600..0xC19019FF).
 # Verified zero word-aligned references in eg1630_026000.bi; 0x410 B below scatter[11] ZI start (0xC1901A00).
+# Note: static absence of references alone does not prove hardware-free; see HOOK_AND_LOADER_CELL_AUDIT.md.
 Z50_LOADER_CELL = 0xC19015F0
+
+# Known occupied/zero-filled ranges around scatter[0] tail (from HOOK_AND_LOADER_CELL_AUDIT.md).
+# Any candidate cell overlapping these ranges is rejected EVEN IF its initial ROM word is 0x00000000
+# and it has zero exact word references (e.g. bodyvr+0x3F0 @ 0xC19019F0).
+Z50_KNOWN_OCCUPIED_RANGES = (
+    (0xC19014E8, 0xC1901520, 'RTOS globals (0x10037CC4..0x10052078)'),
+    (0xC1901520, 0xC1901528, 'th_brk / thai lazy-init handle+flag (0x105508BC)'),
+    (0xC1901600, 0xC1901A00, 'bodyvr static buffer (0x1020703C -> 0x1020E03E)'),
+    (0xC1901A00, 0xC299156C, 'scatter[11] ZI/BSS zero-filled by boot DMA 0x1002C228'),
+)
+
+
+def validate_loader_cell(image: 'Z50StockImage', eg_raw: bytes, cell: int) -> None:
+    """Explicitly reject unsafe loader_cell choices (never disabled by python -O)."""
+    if cell % 4 != 0:
+        raise ValueError(f'loader_cell {cell:#x} is not 4-byte aligned')
+    cell_end = cell + 4
+    for lo, hi, owner in Z50_KNOWN_OCCUPIED_RANGES:
+        if cell < hi and cell_end > lo:
+            raise ValueError(
+                f'loader_cell {cell:#x} overlaps known occupied range {lo:#x}..{hi:#x}: {owner}'
+            )
+    _, dst, ln, _ = SCATTER
+    if not (dst <= cell and cell_end <= dst + ln):
+        raise ValueError(
+            f'loader_cell {cell:#x} is outside scatter[0] range {dst:#x}..{dst + ln:#x}'
+        )
+    if image.words(cell, 1) != (0,):
+        raise ValueError(f'loader_cell {cell:#x} is not initially zero in stock scatter[0]')
+    if eg_raw.find(struct.pack('<I', cell)) >= 0:
+        raise ValueError(f'loader_cell {cell:#x} has an exact 32-bit reference in stock EG')
 
 # Verified Z50 resident loader v2.5 addresses (from z50_260.py, all verified 1-of-1)
 Z50_IMU_SITE = 0x101B0190
@@ -205,6 +237,9 @@ def _z50_complete_loader_profile():
 
 def build_resident_eg(image: Z50StockImage, profile) -> tuple[bytes, dict]:
     """Build minimal resident EG163026.BIN (stock + loader v2.5 only, ~30.0 MiB)."""
+    cell = profile.data['loader_cell']
+    validate_loader_cell(image, image.data, cell)
+
     # Place tail right after stock EG body, 16-byte aligned.
     tail_base = BASE + ((len(image.data) - 2 + 15) & ~15)
     plan = SimplePlan(image, profile, tail_base=tail_base, card=False)
@@ -218,7 +253,7 @@ def build_resident_eg(image: Z50StockImage, profile) -> tuple[bytes, dict]:
 
     # Pre-compute resident_id deterministically (CRC32 of stock + loader version + cell).
     resident_id = zlib.crc32(
-        b'WL-Z50-C260-v' + wl_loader.VERSION.encode('ascii') + struct.pack('<I', Z50_LOADER_CELL)
+        b'WL-Z50-C260-v' + wl_loader.VERSION.encode('ascii') + struct.pack('<I', cell)
     ) & 0xFFFFFFFF
 
     saved = _patch_loader_paths_z50()
@@ -228,15 +263,18 @@ def build_resident_eg(image: Z50StockImage, profile) -> tuple[bytes, dict]:
         _restore_loader_paths(saved)
 
     eg_out = plan.finish_eg()
-    assert binascii.crc_hqx(eg_out, 0) == 0, 'EG163026.BIN CRC-16 invalid!'
+    if binascii.crc_hqx(eg_out, 0) != 0:
+        raise ValueError('EG163026.BIN CRC-16 invalid!')
 
     # Reverse-edit restore check (must reproduce stock EG byte-for-byte!)
     check_buf = bytearray(eg_out[:len(image.data) - 2])
     for addr, expected, replacement, name in plan.edits:
         off = addr - BASE
-        assert check_buf[off:off + len(replacement)] == replacement, f'Resident edit mismatch: {name}'
+        if check_buf[off:off + len(replacement)] != replacement:
+            raise ValueError(f'Resident edit mismatch: {name}')
         check_buf[off:off + len(expected)] = expected
-    assert bytes(check_buf) == image.data[:-2], 'Resident reverse restore check FAILED!'
+    if bytes(check_buf) != image.data[:-2]:
+        raise ValueError('Resident reverse restore check FAILED!')
 
     report = {
         'model': 'Nikon Z50',
@@ -1920,9 +1958,8 @@ def main() -> int:
     image = Z50StockImage(eg_raw)
     profile = _z50_complete_loader_profile()
 
-    # Safety check: loader_cell must be zero & unreferenced in stock EG
-    assert image.words(Z50_LOADER_CELL, 1) == (0,), 'Z50_LOADER_CELL is not zero!'
-    assert eg_raw.find(struct.pack('<I', Z50_LOADER_CELL)) < 0, 'Z50_LOADER_CELL is referenced!'
+    # Safety check: explicit build errors (not assert, which disappears under python -O).
+    validate_loader_cell(image, eg_raw, profile.data['loader_cell'])
 
     eg_out, res_report = build_resident_eg(image, profile)
     rid = int(res_report['resident_id'], 16)
