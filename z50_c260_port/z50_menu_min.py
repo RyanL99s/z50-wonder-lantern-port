@@ -40,7 +40,8 @@ import z50_menu_anchors as ma  # noqa: E402
 
 # --- Verified Z50 C 2.60 constants beyond z50_menu_anchors.py ---
 STAY_DEST = 0x3A4                  # Verified in ROUTE_FN (0x1038432E: movw sb, #0x3a4)
-ROOT_PAGE = 0x3A5                  # First free index strictly above stock group-2 max (0x3A3) & STAY_DEST
+BACK_DEST = 0x3A5                  # Verified in 0x190 row 0 [5] ev=0x249 (back to tab bar; Z30 was 0x3BC)
+ROOT_PAGE = 0x3B0                  # Free index strictly above group-2 max (0x3A3), STAY (0x3A4), BACK (0x3A5)
 SETUP_PAGE = 0x190                 # Stock Setup menu page index
 SETUP_PAGE_OBJ = 0xC183BBA0        # Stock page 0x190 RAM object
 SETUP_TAB_TERMINATOR = 0x307       # Index 98 in 0x1111A34C (99 entries x 16 B)
@@ -55,6 +56,25 @@ PAGE_GET_RESUME = 0x10414694
 PAGE_GET_BHS = 0x104146A6
 ROW_RENDER_STOCK = bytes.fromhex('2de9ff4f8046806a')    # 8 B @ 0x1041B72C
 ROW_RENDER_RESUME = 0x1041B734
+ROUTE_STOCK = bytes.fromhex('2de9f04705000e4640f2a439')  # 12 B @ 0x10384326
+ROUTE_RESUME = 0x10384332
+
+# Verified Z50 menu event IDs (from ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
+EV_MENU_BACK = 0x242
+EV_UP = 0x247
+EV_DOWN = 0x248
+EV_LEFT = 0x249                    # Cycles current row -1 inside ROOT_PAGE
+EV_RIGHT = 0x24A                   # Cycles current row +1
+EV_OK = 0x24F                      # Cycles current row +1
+EV_DIAL_PREV = 0x261
+EV_DIAL_NEXT = 0x262
+EV_SUB_OK = 0x263                  # Cycles current row +1
+EV_TOUCH_UP = 0x270                # Cycles current row +1
+EV_FN_BACK = 0x1041CE23
+EV_FN_UP = 0x1041CE07
+EV_FN_DOWN = 0x1041CE13
+EV_FN_NOP = 0x1041CE21
+EV_PRED_DIAL = 0x1041CEA1
 
 # Z50 filesystem natives (from z50_260.py / build_z50_card.py)
 Z50_FS_OK = 0x04390080
@@ -98,6 +118,8 @@ def _verify_stock_menu_sites(im: bzc.Z50StockImage) -> None:
              'Unexpected stock PAGE_GET bytes')
     _require(im.read(ma.ROW_RENDER, len(ROW_RENDER_STOCK)) == ROW_RENDER_STOCK,
              'Unexpected stock ROW_RENDER bytes')
+    _require(im.read(ma.ROUTE_FN, len(ROUTE_STOCK)) == ROUTE_STOCK,
+             'Unexpected stock ROUTE_FN bytes')
     _require(im.words(ma.PAGE_TABLE_LITERAL, 1)[0] == ma.PAGE_TABLE_ROM,
              'Unexpected stock PAGE_TABLE_LITERAL')
     stock_pages = struct.unpack('<8H', im.read(ma.PAGE_TABLE_ROM, 16))
@@ -159,7 +181,24 @@ def add_menu_min(plan, info: dict) -> dict:
     for i, cid in enumerate(ROW_CONTROL_IDS):
         root_ctrls.extend(struct.pack('<7I', 0, 0xFFFF, 0xFFFF, 0, 2, i, cid))
     root_ctrls_addr = plan.alloc(bytes(root_ctrls))
-    root_meta = plan.alloc(struct.pack('<7I', 0x1002, root_geom, 0, root_ctrls_addr, 0, (3 << 16) | 3, 0))
+    # Minimal row event table (terminated by 0x307) so stock ROUTE_FN can move cursor & MENU-back safely
+    row_ev_entries = (
+        (EV_MENU_BACK, EV_FN_BACK, 0, 1),
+        (EV_UP, EV_FN_UP, 0, STAY_DEST),
+        (EV_DOWN, EV_FN_DOWN, 0, STAY_DEST),
+        (EV_DIAL_PREV, EV_FN_UP, EV_PRED_DIAL, STAY_DEST),
+        (EV_DIAL_NEXT, EV_FN_DOWN, EV_PRED_DIAL, STAY_DEST),
+        (EV_LEFT, EV_FN_NOP, 0, STAY_DEST),
+        (EV_RIGHT, EV_FN_NOP, 0, STAY_DEST),
+        (EV_OK, EV_FN_NOP, 0, STAY_DEST),
+        (EV_SUB_OK, EV_FN_NOP, 0, STAY_DEST),
+        (EV_TOUCH_UP, EV_FN_NOP, 0, STAY_DEST),
+        (SETUP_TAB_TERMINATOR, 0, 0, STAY_DEST),
+    )
+    root_ev_tbl = plan.alloc(struct.pack(f'<{len(row_ev_entries) * 4}I',
+                                         *[w for entry in row_ev_entries for w in entry]))
+    root_dispatch = plan.alloc(struct.pack('<3I', root_ev_tbl, root_ev_tbl, root_ev_tbl))
+    root_meta = plan.alloc(struct.pack('<7I', 0x1002, root_geom, 0, root_ctrls_addr, root_dispatch, (3 << 16) | 3, 0))
     root_page_obj = plan.alloc(struct.pack(
         '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
     ))
@@ -172,6 +211,7 @@ def add_menu_min(plan, info: dict) -> dict:
     open_root = plan.alloc(bytes(32))
     page_get_stub = plan.alloc(bytes(64))
     row_render_stub = plan.alloc(bytes(160))
+    route_stub = plan.alloc(bytes(160))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(96))
     restore_wrap = plan.alloc(bytes(48))
@@ -287,6 +327,33 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr.w pc, ={ROW_RENDER_RESUME | 1};
     ''', row_render_stub, 160))
 
+    # ROUTE_FN hook (0x10384326): intercepts Left (-1) and Right/OK/Sub-OK/Touch-UP (+1)
+    # on ROOT_PAGE, calling cycle_row(cur, delta) and returning STAY_DEST (0x3A4).
+    # All other pages and events pass transparently to stock ROUTE_FN.
+    plan.put(route_stub, assemble(f'''
+        push {{r0-r4, lr}};
+        {constant("r2", root_page_obj)} cmp r0, r2; bne rt_stock;
+        mov r4, r0;
+        ldr r3, [sp, #4];
+        {constant("r2", EV_LEFT)} cmp r3, r2; beq rt_prev;
+        {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_next;
+        {constant("r2", EV_OK)} cmp r3, r2; beq rt_next;
+        {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_next;
+        {constant("r2", EV_TOUCH_UP)} cmp r3, r2; beq rt_next;
+        b rt_stock;
+        rt_prev: movs r1, #0; subs r1, #1; b rt_go;
+        rt_next: movs r1, #1;
+        rt_go:
+        ldrh r0, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r0, r0, r2;
+        {constant("r12", cycle_row | 1)} blx r12;
+        add sp, #4; pop {{r1-r4, lr}};
+        {constant("r0", STAY_DEST)} bx lr;
+        rt_stock:
+        pop {{r0-r4, lr}};
+        push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
+        ldr.w pc, ={ROUTE_RESUME | 1};
+    ''', route_stub, 160))
+
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
         {constant("r2", last_tab_cell)} movs r3, #0; cmp r1, #{ma.TABS}; it hs; movhs r3, #1; strh r3, [r2];
@@ -371,6 +438,8 @@ def add_menu_min(plan, info: dict) -> dict:
               'menu-min: serve custom root page', expected=PAGE_GET_STOCK)
     plan.edit(ma.ROW_RENDER, jump(ma.ROW_RENDER, row_render_stub, len(ROW_RENDER_STOCK)),
               'menu-min: ASCII row render hook', expected=ROW_RENDER_STOCK)
+    plan.edit(ma.ROUTE_FN, jump(ma.ROUTE_FN, route_stub, len(ROUTE_STOCK)),
+              'menu-min: root page key route hook', expected=ROUTE_STOCK)
 
     # Run load_cfg AFTER the base INIT (so WL.CFG overrides .ON defaults when present)
     plan.init_offsets = list(getattr(plan, 'init_offsets', ())) + [load_cfg - plan.tail_base]
@@ -385,7 +454,10 @@ def add_menu_min(plan, info: dict) -> dict:
         row_height=ma.TAB_ROW,
         root_page=ROOT_PAGE,
         root_page_obj=hex(root_page_obj),
+        root_dispatch=hex(root_dispatch),
+        root_ev_tbl=hex(root_ev_tbl),
         stay_dest=hex(STAY_DEST),
+        back_dest=hex(BACK_DEST),
         redirected_events=[hex(e) for e in sorted(redirected)],
         last_tab_property=hex(ma.LAST_TAB_PROPERTY),
         last_tab_cell=hex(last_tab_cell),
@@ -401,6 +473,7 @@ def add_menu_min(plan, info: dict) -> dict:
             open_root=hex(open_root),
             page_get_stub=hex(page_get_stub),
             row_render_stub=hex(row_render_stub),
+            route_stub=hex(route_stub),
             store_clamp=hex(store_clamp),
             restore_after=hex(restore_after),
             restore_wrap=hex(restore_wrap),

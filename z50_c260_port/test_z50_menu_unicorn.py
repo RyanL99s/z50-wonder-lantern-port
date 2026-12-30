@@ -84,8 +84,8 @@ def main() -> int:
     def reloc(h: str) -> int:
         return int(h, 16) + delta
 
-    check('Menu-min patch loads cleanly (S=01, E=36)',
-          'S=01' in log and 'E=00000024' in log, log)
+    check('Menu-min patch loads cleanly (S=01, E=37)',
+          'S=01' in log and 'E=00000025' in log, log)
 
     # --- 3. Verify 8-tab RAM metadata & event table ---
     flags, geom_p, layout_p, ctrls_p, disp_p, rows, extra = struct.unpack(
@@ -118,7 +118,7 @@ def main() -> int:
     # --- 4. PAGE_TABLE_LITERAL ---
     pt_ptr = struct.unpack('<I', sim.uc.mem_read(ma.PAGE_TABLE_LITERAL, 4))[0]
     pages = struct.unpack('<8H', sim.uc.mem_read(pt_ptr, 16))
-    check('PAGE_TABLE redirected with 8th entry = ROOT_PAGE (0x3A5)',
+    check('PAGE_TABLE redirected with 8th entry = ROOT_PAGE (0x3B0)',
           pages[7] == mm.ROOT_PAGE and pages[:7] == (0x12, 0x28, 0xD1, 0x125, 0x190, 0x2A6, 0x33A),
           str([hex(x) for x in pages]))
 
@@ -146,7 +146,7 @@ def main() -> int:
     # --- 6. PAGE_GET hook ---
     root_obj = reloc(minfo['root_page_obj'])
     got_root = sim.call_thumb(ma.PAGE_GET, r0=2, r1=mm.ROOT_PAGE)
-    check('PAGE_GET(2, 0x3A5) returns custom root page object', got_root == root_obj, hex(got_root))
+    check('PAGE_GET(2, 0x3B0) returns custom root page object', got_root == root_obj, hex(got_root))
     # Stock PAGE_GET(2, 1) calls 0xC2011538[2] -> mock table
     sim.uc.mem_write(ma.PAGE_TABLES_RAM + 8, struct.pack('<I', ma.TAB_BAR_RAM - 44))
     got_bar = sim.call_thumb(ma.PAGE_GET, r0=2, r1=1)
@@ -280,6 +280,67 @@ def main() -> int:
     )
     check('Corrupt WL.CFG (BAD!) ignored; .ON defaults (1,2,2) preserved',
           'S=01' in log_b and modes_b == (1, 2, 2), f'modes={modes_b}')
+
+    # --- 13. ROUTE_FN hook: interactive key events & stock passthrough ---
+    # Fresh instance at (0,0,0) to verify Left/Right/OK/Sub-OK/Touch-UP via real ROUTE_FN entry
+    sim_rt = tbase.Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
+    cell_rt, log_rt = sim_rt.run_loader_ticks(12)
+    d_rt = ((cell_rt >> 16) << 16) - link_base
+    rt_root = int(minfo['root_page_obj'], 16) + d_rt
+    rt_modes_a = [int(x, 16) + d_rt for x in minfo['mode_addrs']]
+    rt_disp = int(minfo['root_dispatch'], 16) + d_rt
+    rt_ev = int(minfo['root_ev_tbl'], 16) + d_rt
+
+    def _rt_modes():
+        return tuple(struct.unpack('<I', sim_rt.uc.mem_read(a, 4))[0] for a in rt_modes_a)
+
+    # Verify root_meta.dispatch points to valid 3-row event table ending at 0x307
+    dp3 = struct.unpack('<3I', sim_rt.uc.mem_read(rt_disp, 12))
+    ev_last = struct.unpack('<I', sim_rt.uc.mem_read(rt_ev + 10 * 16, 4))[0]
+    check('root_meta.dispatch populated (3 rows, terminator 0x307)',
+          dp3 == (rt_ev, rt_ev, rt_ev) and ev_last == mm.SETUP_TAB_TERMINATOR, hex(ev_last))
+
+    # Row 0 (Date Stamp): Right (+1)->1, OK (+1)->2, Sub-OK (+1)->0, Touch-UP (+1)->1, Left (-1)->0
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
+    rc_r = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
+    m_r = _rt_modes()
+    rc_ok = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK)
+    m_ok = _rt_modes()
+    rc_sub = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_SUB_OK)
+    m_sub = _rt_modes()
+    rc_tch = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_TOUCH_UP)
+    m_tch = _rt_modes()
+    rc_l = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
+    m_l = _rt_modes()
+    check('ROUTE_FN cycles row 0 via Right/OK/Sub-OK/Touch-UP/Left & returns STAY (0x3A4)',
+          (rc_r, rc_ok, rc_sub, rc_tch, rc_l) == (mm.STAY_DEST,) * 5
+          and (m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]) == (1, 2, 0, 1, 0),
+          f'vals={[m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]]}')
+
+    # Row 2 (cursor = screen 1 + scroll 1 = 2, Starlight): Right -> 1, Left -> 0, Left -> 3
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 1, 1))
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
+    rt_cfg = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
+    check('ROUTE_FN uses screen+scroll cursor (row 2) & persists WL.CFG',
+          _rt_modes() == (0, 0, 3) and rt_cfg == struct.pack('<IBBBB', mm.CFG_MAGIC, 0, 0, 3, 0),
+          f'modes={_rt_modes()} cfg={rt_cfg.hex()}')
+
+    # Stock passthrough on ROUTE_FN (non-root page AND Up event on root page)
+    pass_hits = []
+    def _mock_route_resume():
+        pass_hits.append((sim_rt.uc.reg_read(UC_ARM_REG_R0), sim_rt.uc.reg_read(UC_ARM_REG_R1)))
+        sp = sim_rt.uc.reg_read(UC_ARM_REG_SP)
+        regs = struct.unpack('<8I', sim_rt.uc.mem_read(sp, 32))  # push.w {r4-r8,sb,sl,lr}
+        sim_rt.uc.reg_write(UC_ARM_REG_SP, sp + 32)
+        sim_rt.uc.reg_write(UC_ARM_REG_R0, 0x3A4)
+        sim_rt.uc.reg_write(UC_ARM_REG_PC, regs[7])
+    sim_rt.stubs[mm.ROUTE_RESUME] = _mock_route_resume
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_UP)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=ma.TAB_BAR_RAM, r1=mm.EV_OK)
+    check('ROUTE_FN passes Up on root & OK on tab bar transparently to stock',
+          pass_hits == [(rt_root, mm.EV_UP), (ma.TAB_BAR_RAM, mm.EV_OK)], str(pass_hits))
 
     print(f'\nALL {passed} MENU-MIN UNICORN SIMULATION TESTS PASSED!')
     return 0
