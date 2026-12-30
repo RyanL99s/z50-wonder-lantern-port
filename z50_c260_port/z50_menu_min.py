@@ -75,6 +75,11 @@ EV_FN_UP = 0x1041CE07
 EV_FN_DOWN = 0x1041CE13
 EV_FN_NOP = 0x1041CE21
 EV_PRED_DIAL = 0x1041CEA1
+# Verified Z50 stock redraw helpers (cross-matched 1-of-1 against Z30 C 1.20)
+PAGE_SHOW_REDRAW = 0x1041CADA      # Z30 0x1045F732: (group=2, page_idx) -> redraw & post-draw (0x10412728)
+PAGE_HISTORY_BACK = 0x1041CAF4     # Z30 0x1045F74C: proves sentinel range 0x3A5..0x3AD (cmp r1, #8)
+CTRL_FOCUS_DRAW = 0x1041AA18       # Z30 0x1045D54C (exact 16 B match): (page_obj, control_id)
+UI_POST_DRAW = 0x10412728          # Z30 0x10453FAC (exact 16 B match): called by PAGE_SHOW_REDRAW
 
 # Z50 filesystem natives (from z50_260.py / build_z50_card.py)
 Z50_FS_OK = 0x04390080
@@ -203,7 +208,7 @@ def add_menu_min(plan, info: dict) -> dict:
         '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
     ))
 
-    # --- 3. Reserve code stubs ---
+    # Reserve code stubs
     load_cfg = plan.alloc(bytes(224))
     save_cfg = plan.alloc(bytes(208))
     cycle_row = plan.alloc(bytes(144))
@@ -211,7 +216,7 @@ def add_menu_min(plan, info: dict) -> dict:
     open_root = plan.alloc(bytes(32))
     page_get_stub = plan.alloc(bytes(64))
     row_render_stub = plan.alloc(bytes(160))
-    route_stub = plan.alloc(bytes(160))
+    route_stub = plan.alloc(bytes(224))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(96))
     restore_wrap = plan.alloc(bytes(48))
@@ -328,10 +333,11 @@ def add_menu_min(plan, info: dict) -> dict:
     ''', row_render_stub, 160))
 
     # ROUTE_FN hook (0x10384326): intercepts Left (-1) and Right/OK/Sub-OK/Touch-UP (+1)
-    # on ROOT_PAGE, calling cycle_row(cur, delta) and returning STAY_DEST (0x3A4).
+    # on ROOT_PAGE, calls cycle_row(cur, delta), triggers instant stock page+control redraw
+    # (PAGE_SHOW_REDRAW + CTRL_FOCUS_DRAW), and returns STAY_DEST (0x3A4).
     # All other pages and events pass transparently to stock ROUTE_FN.
     plan.put(route_stub, assemble(f'''
-        push {{r0-r4, lr}};
+        push {{r0-r5, lr}};
         {constant("r2", root_page_obj)} cmp r0, r2; bne rt_stock;
         mov r4, r0;
         ldr r3, [sp, #4];
@@ -344,15 +350,24 @@ def add_menu_min(plan, info: dict) -> dict:
         rt_prev: movs r1, #0; subs r1, #1; b rt_go;
         rt_next: movs r1, #1;
         rt_go:
-        ldrh r0, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r0, r0, r2;
+        ldrh r5, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r5, r5, r2;
+        mov r0, r5;
         {constant("r12", cycle_row | 1)} blx r12;
-        add sp, #4; pop {{r1-r4, lr}};
+        ldrh r1, [r4, #2]; movs r0, #2;
+        {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        cmp r5, #3; bhs rt_ret;
+        ldr r0, [r4, #40]; ldr r0, [r0, #12];
+        movs r1, #28; mla r0, r5, r1, r0; ldr r1, [r0, #24];
+        mov r0, r4;
+        {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
+        rt_ret:
+        add sp, #4; pop {{r1-r5, lr}};
         {constant("r0", STAY_DEST)} bx lr;
         rt_stock:
-        pop {{r0-r4, lr}};
+        pop {{r0-r5, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 160))
+    ''', route_stub, 224))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
@@ -477,6 +492,12 @@ def add_menu_min(plan, info: dict) -> dict:
             store_clamp=hex(store_clamp),
             restore_after=hex(restore_after),
             restore_wrap=hex(restore_wrap),
+        ),
+        redraw_helpers=dict(
+            page_show_redraw=hex(PAGE_SHOW_REDRAW),
+            page_history_back=hex(PAGE_HISTORY_BACK),
+            ctrl_focus_draw=hex(CTRL_FOCUS_DRAW),
+            ui_post_draw=hex(UI_POST_DRAW),
         ),
         rows=[lbl for lbl, _, _ in ROW_SPECS],
         mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr)],

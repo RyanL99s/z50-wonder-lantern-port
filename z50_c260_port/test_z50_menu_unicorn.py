@@ -300,6 +300,18 @@ def main() -> int:
     check('root_meta.dispatch populated (3 rows, terminator 0x307)',
           dp3 == (rt_ev, rt_ev, rt_ev) and ev_last == mm.SETUP_TAB_TERMINATOR, hex(ev_last))
 
+    # Mock stock redraw helpers to prove instant LCD refresh is invoked with exact ABI
+    redraw_calls = []
+    focus_calls = []
+    sim_rt.stubs[mm.PAGE_SHOW_REDRAW] = lambda: (
+        redraw_calls.append((sim_rt.uc.reg_read(UC_ARM_REG_R0), sim_rt.uc.reg_read(UC_ARM_REG_R1))),
+        sim_rt._ret(0),
+    )
+    sim_rt.stubs[mm.CTRL_FOCUS_DRAW] = lambda: (
+        focus_calls.append((sim_rt.uc.reg_read(UC_ARM_REG_R0), sim_rt.uc.reg_read(UC_ARM_REG_R1))),
+        sim_rt._ret(0),
+    )
+
     # Row 0 (Date Stamp): Right (+1)->1, OK (+1)->2, Sub-OK (+1)->0, Touch-UP (+1)->1, Left (-1)->0
     sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
     rc_r = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
@@ -316,15 +328,22 @@ def main() -> int:
           (rc_r, rc_ok, rc_sub, rc_tch, rc_l) == (mm.STAY_DEST,) * 5
           and (m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]) == (1, 2, 0, 1, 0),
           f'vals={[m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]]}')
+    check('ROUTE_FN invokes PAGE_SHOW_REDRAW(2,0x3B0) & CTRL_FOCUS_DRAW(root,0x12CE) 5x',
+          redraw_calls == [(2, mm.ROOT_PAGE)] * 5
+          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[0])] * 5,
+          f'redraw={len(redraw_calls)} focus={focus_calls[-1] if focus_calls else None}')
 
     # Row 2 (cursor = screen 1 + scroll 1 = 2, Starlight): Right -> 1, Left -> 0, Left -> 3
+    redraw_calls.clear(); focus_calls.clear()
     sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 1, 1))
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     rt_cfg = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    check('ROUTE_FN uses screen+scroll cursor (row 2) & persists WL.CFG',
-          _rt_modes() == (0, 0, 3) and rt_cfg == struct.pack('<IBBBB', mm.CFG_MAGIC, 0, 0, 3, 0),
+    check('ROUTE_FN uses screen+scroll cursor (row 2), redraws CID 0x12D0 & persists WL.CFG',
+          _rt_modes() == (0, 0, 3) and rt_cfg == struct.pack('<IBBBB', mm.CFG_MAGIC, 0, 0, 3, 0)
+          and redraw_calls == [(2, mm.ROOT_PAGE)] * 3
+          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[2])] * 3,
           f'modes={_rt_modes()} cfg={rt_cfg.hex()}')
 
     # Stock passthrough on ROUTE_FN (non-root page AND Up event on root page)
