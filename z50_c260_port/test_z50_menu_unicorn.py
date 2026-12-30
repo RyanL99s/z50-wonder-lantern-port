@@ -156,7 +156,32 @@ def main() -> int:
     got_oob = sim.call_thumb(ma.PAGE_GET, r0=7, r1=0)
     check('PAGE_GET(7, 0) returns 0 (out-of-range)', got_oob == 0, hex(got_oob))
 
-    # --- 7. RESTORE_SITE wrap ---
+    # --- 7. RESTORE_SITE wrap + P1 (pre-populate slots 280..290 + NULL guard + deferred WL.CFG retry) ---
+    # Track AAPCS 8-byte stack alignment across all native calls made by menu stubs.
+    sp_misaligned = []
+    def _wrap_aapcs(name: str, fn):
+        def _w():
+            sp = sim.uc.reg_read(UC_ARM_REG_SP)
+            if sp % 8 != 0:
+                sp_misaligned.append((name, hex(sp)))
+            return fn()
+        return _w
+    for _nm, _addr in (
+        ('MEMSET', mm.Z50_MEMSET), ('SET_PATH', mm.Z50_SET_PATH),
+        ('OPEN', mm.Z50_OPEN), ('READ', mm.Z50_READ), ('CLOSE', mm.Z50_CLOSE),
+        ('FD_WRITE', mm.Z50_FD_WRITE), ('FD_CLOSE', mm.Z50_FD_CLOSE),
+    ):
+        if _addr in sim.stubs:
+            sim.stubs[_addr] = _wrap_aapcs(_nm, sim.stubs[_addr])
+
+    rendered = []
+    def _mock_text_ascii():
+        s_ptr = sim.uc.reg_read(UC_ARM_REG_R0)
+        slot = sim.uc.reg_read(UC_ARM_REG_R1)
+        rendered.append((slot, sim._cstr(s_ptr)))
+        sim._ret(0)
+    sim.stubs[ma.TEXT_ASCII_FN] = _wrap_aapcs('TEXT_ASCII_FN', _mock_text_ascii)
+
     sim.uc.mem_write(last_cell, struct.pack('<H', 1))
     sim.uc.mem_write(ma.TAB_BAR_RAM + 22, struct.pack('<HH', 4, 3))
     sim.uc.mem_write(root_obj + 22, struct.pack('<HH', 2, 1))
@@ -167,31 +192,43 @@ def main() -> int:
         sim.uc.reg_write(UC_ARM_REG_SP, sp + 8)
         sim.uc.reg_write(UC_ARM_REG_PC, pc)
     sim.stubs[ma.RESTORE_RESUME] = _mock_restore_resume
+    # 7a. When TEXT_SLOTS_RAM[280].ptr == 0 (early boot), refresh_all must safely NO-OP.
+    sim.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0))
+    rendered.clear()
     sim.call_thumb(ma.RESTORE_SITE)
     bar_row, bar_scr = struct.unpack('<HH', sim.uc.mem_read(ma.TAB_BAR_RAM + 22, 4))
     rt_row, rt_scr = struct.unpack('<HH', sim.uc.mem_read(root_obj + 22, 4))
-    check('RESTORE_SITE reopens on tab 7 & root row 0 when last_tab_cell=1',
-          (bar_row, bar_scr) == (7, 0) and (rt_row, rt_scr) == (0, 0),
-          f'bar=({bar_row},{bar_scr}) root=({rt_row},{rt_scr})')
+    check('RESTORE_SITE reopens on tab 7 & root row 0 when last_tab_cell=1 (NULL slot guard safe)',
+          (bar_row, bar_scr) == (7, 0) and (rt_row, rt_scr) == (0, 0) and rendered == [],
+          f'bar=({bar_row},{bar_scr}) root=({rt_row},{rt_scr}) rendered={len(rendered)}')
+
+    # 7b. Initialize TEXT_SLOTS_RAM[280].ptr as 0x10411702 does; even with last_tab_cell=0,
+    #     opening MENU (RESTORE_SITE) must pre-populate slots 280..290 so tab 7 is never blank!
+    sim.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0xC6200000))
+    sim.uc.mem_write(last_cell, struct.pack('<H', 0))
+    rendered.clear()
+    sim.call_thumb(ma.RESTORE_SITE)
+    check('RESTORE_SITE pre-populates slots 280..290 even when last_tab_cell=0 (no blank 8th tab)',
+          rendered == [
+              (280, 'Wonder Lantern'),
+              (281, 'Date Stamp'), (286, 'Off'),
+              (282, 'Red Night'), (287, 'Off'),
+              (283, 'Starlight'), (288, 'Off'),
+              (284, 'Film Grain'), (289, 'Off'),
+              (285, 'Soft Focus'), (290, 'Off'),
+          ], str(rendered))
 
     # --- 8. Verify native 0x1209 row controls & open_root populates text slots 280..290 ---
-    rendered = []
-    def _mock_text_ascii():
-        s_ptr = sim.uc.reg_read(UC_ARM_REG_R0)
-        slot = sim.uc.reg_read(UC_ARM_REG_R1)
-        rendered.append((slot, sim._cstr(s_ptr)))
-        sim._ret(0)
-    sim.stubs[ma.TEXT_ASCII_FN] = _mock_text_ascii
     or_redraw = []
     or_focus = []
-    sim.stubs[mm.PAGE_SHOW_REDRAW] = lambda: (
+    sim.stubs[mm.PAGE_SHOW_REDRAW] = _wrap_aapcs('PAGE_SHOW_REDRAW', lambda: (
         or_redraw.append((sim.uc.reg_read(UC_ARM_REG_R0), sim.uc.reg_read(UC_ARM_REG_R1))),
         sim._ret(0),
-    )
-    sim.stubs[mm.CTRL_FOCUS_DRAW] = lambda: (
+    ))
+    sim.stubs[mm.CTRL_FOCUS_DRAW] = _wrap_aapcs('CTRL_FOCUS_DRAW', lambda: (
         or_focus.append((sim.uc.reg_read(UC_ARM_REG_R0), sim.uc.reg_read(UC_ARM_REG_R1))),
         sim._ret(0),
-    )
+    ))
     rm_ptr = struct.unpack('<I', sim.uc.mem_read(root_obj + 40, 4))[0]
     rc_ptr = struct.unpack('<I', sim.uc.mem_read(rm_ptr + 12, 4))[0]
     c_row0 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr, 28))
@@ -372,6 +409,49 @@ def main() -> int:
     sim_rt.call_thumb(ma.ROUTE_FN, r0=ma.TAB_BAR_RAM, r1=mm.EV_OK)
     check('ROUTE_FN passes Up on root & OK on tab bar transparently to stock',
           pass_hits == [(rt_root, mm.EV_UP), (ma.TAB_BAR_RAM, mm.EV_OK)], str(pass_hits))
+
+    # --- 14. Deferred WL.CFG retry on MENU open (simulates SD not ready at boot) ---
+    # Boot without WL.CFG -> cfg_loaded == 0
+    sim_def = tbase.Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch, 'A:\\Z50\\STAMP.ON': b'1'})
+    cell_d, log_d = sim_def.run_loader_ticks(12)
+    d_def = ((cell_d >> 16) << 16) - link_base
+    cfg_flag_d = int(minfo['cfg_loaded_cell'], 16) + d_def
+    modes_d_addr = [int(x, 16) + d_def for x in minfo['mode_addrs']]
+    def _d_modes():
+        return tuple(struct.unpack('<I', sim_def.uc.mem_read(a, 4))[0] for a in modes_d_addr)
+    check('Boot without WL.CFG leaves cfg_loaded=0 & keeps .ON default (1,0,0,0,0)',
+          struct.unpack('<I', sim_def.uc.mem_read(cfg_flag_d, 4))[0] == 0
+          and _d_modes() == (1, 0, 0, 0, 0),
+          f'flag={struct.unpack("<I", sim_def.uc.mem_read(cfg_flag_d, 4))[0]} modes={_d_modes()}')
+    # Now SD mounts with WL.CFG (2,3,1,3,2); opening MENU (RESTORE_SITE) retries load_cfg()!
+    sim_def.vfs['A:\\Z50\\WL.CFG'] = bytearray(struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 2, 3, 1, 3, 2, 0, 0, 0))
+    sim_def.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0xC6200000))
+    def_rendered = []
+    sim_def.stubs[ma.TEXT_ASCII_FN] = lambda: (
+        def_rendered.append((sim_def.uc.reg_read(UC_ARM_REG_R1), sim_def._cstr(sim_def.uc.reg_read(UC_ARM_REG_R0)))),
+        sim_def._ret(0),
+    )
+    def _mock_restore_resume_d():
+        sp = sim_def.uc.reg_read(UC_ARM_REG_SP)
+        r4, pc = struct.unpack('<II', sim_def.uc.mem_read(sp, 8))
+        sim_def.uc.reg_write(UC_ARM_REG_SP, sp + 8)
+        sim_def.uc.reg_write(UC_ARM_REG_PC, pc)
+    sim_def.stubs[ma.RESTORE_RESUME] = _mock_restore_resume_d
+    sim_def.call_thumb(ma.RESTORE_SITE)
+    check('RESTORE_SITE retries load_cfg() when cfg_loaded=0, sets cfg_loaded=1 & renders loaded values',
+          struct.unpack('<I', sim_def.uc.mem_read(cfg_flag_d, 4))[0] == 1
+          and _d_modes() == (2, 3, 1, 3, 2)
+          and (286, 'Date+Time') in def_rendered and (289, '3') in def_rendered,
+          f'modes={_d_modes()} rendered={def_rendered}')
+    # Once cfg_loaded=1, changing WL.CFG on disk must NOT overwrite live in-session values on MENU reopen
+    sim_def.vfs['A:\\Z50\\WL.CFG'] = bytearray(struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 0, 0, 0, 0))
+    sim_def.call_thumb(ma.RESTORE_SITE)
+    check('RESTORE_SITE skips load_cfg() once cfg_loaded=1 (never overwrites live edits)',
+          _d_modes() == (2, 3, 1, 3, 2), f'modes={_d_modes()}')
+
+    # --- 15. AAPCS 8-byte stack alignment check across all native calls in menu stubs ---
+    check('All native calls inside menu stubs are AAPCS 8-byte SP aligned',
+          len(sp_misaligned) == 0, f'misaligned={sp_misaligned}')
 
     print(f'\nALL {passed} MENU-MIN UNICORN SIMULATION TESTS PASSED!')
     return 0

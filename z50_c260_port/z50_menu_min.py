@@ -66,6 +66,7 @@ TITLE_SLOT = 280
 LABEL_SLOTS = (281, 282, 283, 284, 285)
 VALUE_SLOTS = (286, 287, 288, 289, 290)
 TITLE_TEXT = b'Wonder Lantern\0'
+TEXT_SLOTS_RAM = 0xC201D9C8        # 300 x 12 B table; [entry+4] is 0x33 B buffer ptr (init @ 0x10411702)
 ROW_CTRL_FLAGS = 0x1209            # ASCII label + ASCII value (matches Z30 framework.py)
 
 # Verified Z50 menu event IDs (from ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
@@ -158,6 +159,7 @@ def add_menu_min(plan, info: dict) -> dict:
 
     # --- 1. Persistent state cells & string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
+    cfg_loaded_cell = plan.alloc(bytes(4))         # u32: 1 once WL.CFG loaded OR user edited a row
     cfg_path_ptr = plan.alloc(CFG_PATH)
     title_str_ptr = plan.alloc(TITLE_TEXT)
     row_labels = [plan.alloc(lbl.encode('ascii') + b'\0') for lbl, _, _ in ROW_SPECS]
@@ -233,23 +235,24 @@ def add_menu_min(plan, info: dict) -> dict:
     ))
 
     # Reserve code stubs (NO ROW_RENDER hook — stock ROW_RENDER draws native text slots!)
-    load_cfg = plan.alloc(bytes(288))
-    save_cfg = plan.alloc(bytes(256))
+    load_cfg = plan.alloc(bytes(320))
+    save_cfg = plan.alloc(bytes(288))
     refresh_row = plan.alloc(bytes(128))
-    refresh_all = plan.alloc(bytes(96))
-    cycle_row = plan.alloc(bytes(160))
+    refresh_all = plan.alloc(bytes(128))
+    cycle_row = plan.alloc(bytes(192))
     format_row = plan.alloc(bytes(112))
-    open_root = plan.alloc(bytes(128))
+    open_root = plan.alloc(bytes(160))
     page_get_stub = plan.alloc(bytes(64))
-    route_stub = plan.alloc(bytes(224))
+    route_stub = plan.alloc(bytes(256))
     store_clamp = plan.alloc(bytes(64))
-    restore_after = plan.alloc(bytes(96))
+    restore_after = plan.alloc(bytes(160))
     restore_wrap = plan.alloc(bytes(48))
 
     # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
     # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
+    # AAPCS: push {r4-r6, lr} (16 B) + sub sp, #72 = 88 B (8-byte aligned).
     plan.put(load_cfg, assemble(f'''
-        push {{r4-r6, lr}}; sub sp, #68;
+        push {{r4-r6, lr}}; sub sp, #72;
         mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
         mov r0, sp; movs r1, #0; movs r2, #0; {_n(Z50_OPEN)}
@@ -264,13 +267,15 @@ def add_menu_min(plan, info: dict) -> dict:
         lc_r1: ldrb r0, [sp, #57]; cmp r0, #3; bhi lc_r2; {constant("r4", rn_addr)} str r0, [r4];
         lc_r2: ldrb r0, [sp, #58]; cmp r0, #3; bhi lc_r3; {constant("r4", star_addr)} str r0, [r4];
         lc_r3: ldrb r0, [sp, #59]; cmp r0, #3; bhi lc_r4; {constant("r4", grain_addr)} str r0, [r4];
-        lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_done; {constant("r4", soft_addr)} str r0, [r4];
-        lc_done: movs r0, #1; add sp, #68; pop {{r4-r6, pc}};
-    ''', load_cfg, 288))
+        lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_mark; {constant("r4", soft_addr)} str r0, [r4];
+        lc_mark: {constant("r4", cfg_loaded_cell)} movs r0, #1; str r0, [r4];
+        lc_done: movs r0, #1; add sp, #72; pop {{r4-r6, pc}};
+    ''', load_cfg, 320))
 
     # save_cfg() -> r0 = 1 on success, 0 on failure
+    # AAPCS: push {r4-r6, lr} (16 B) + sub sp, #72 = 88 B (8-byte aligned).
     plan.put(save_cfg, assemble(f'''
-        push {{r4-r6, lr}}; sub sp, #68;
+        push {{r4-r6, lr}}; sub sp, #72;
         {constant("r0", CFG_MAGIC)} str r0, [sp, #52];
         {constant("r4", stamp_addr)} ldr r0, [r4]; strb r0, [sp, #56];
         {constant("r4", rn_addr)} ldr r0, [r4]; strb r0, [sp, #57];
@@ -289,8 +294,8 @@ def add_menu_min(plan, info: dict) -> dict:
         movs r0, #1; b sc_ret;
         sc_fail: ldr r0, [sp, #8]; cmp r0, #0; blt sc_zero; {_n(Z50_FD_CLOSE)}
         sc_zero: movs r0, #0;
-        sc_ret: add sp, #68; pop {{r4-r6, pc}};
-    ''', save_cfg, 256))
+        sc_ret: add sp, #72; pop {{r4-r6, pc}};
+    ''', save_cfg, 288))
 
     # --- 5. Row helpers: cycle_row, format_row, refresh_row, refresh_all ---
     # format_row(r0=row) -> r0=label_cstr, r1=value_cstr, r2=cur_val (0 if out of range)
@@ -327,8 +332,11 @@ def add_menu_min(plan, info: dict) -> dict:
     ''', refresh_row, 128))
 
     # refresh_all() -> writes title slot 280 + all 5 rows' label/value slots
+    # Guarded by TEXT_SLOTS_RAM[TITLE_SLOT].ptr != 0 so early calls never deref NULL.
     plan.put(refresh_all, assemble(f'''
         push {{r4, lr}};
+        {constant("r0", TEXT_SLOTS_RAM)} ldr.w r0, [r0, #{TITLE_SLOT * 12 + 4}];
+        cmp r0, #0; beq ra_end;
         {constant("r0", title_str_ptr)} {constant("r1", TITLE_SLOT)} movs r2, #0;
         {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
         movs r4, #0;
@@ -337,11 +345,12 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r4; {constant("r12", refresh_row | 1)} blx r12;
         adds r4, r4, #1; b ra_loop;
         ra_end: pop {{r4, pc}};
-    ''', refresh_all, 96))
+    ''', refresh_all, 128))
 
-    # cycle_row(r0=row, r1=delta) updates live mode word mod (max+1), refreshes text slot, persists WL.CFG.
+    # cycle_row(r0=row, r1=delta) updates live mode word mod (max+1), marks cfg_loaded=1, refreshes text slot, persists WL.CFG.
+    # AAPCS: push {r4-r8, lr} = 24 B (8-byte aligned).
     plan.put(cycle_row, assemble(f'''
-        push {{r4-r7, lr}};
+        push {{r4-r8, lr}};
         cmp r0, #{ROW_COUNT}; bhs cr_bad;
         mov r4, r0; mov r5, r1; mov r7, r0;
         {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
@@ -351,21 +360,25 @@ def add_menu_min(plan, info: dict) -> dict:
         cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
         cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
         cr_store: str r0, [r6]; mov r4, r0;
+        {constant("r2", cfg_loaded_cell)} movs r0, #1; str r0, [r2];
         mov r0, r7; {constant("r12", refresh_row | 1)} blx r12;
         {constant("r12", save_cfg | 1)} blx r12;
-        mov r0, r4; pop {{r4-r7, pc}};
-        cr_bad: movs r0, #0; pop {{r4-r7, pc}};
-    ''', cycle_row, 160))
+        mov r0, r4; pop {{r4-r8, pc}};
+        cr_bad: movs r0, #0; pop {{r4-r8, pc}};
+    ''', cycle_row, 192))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
         push {{r4, lr}};
+        {constant("r4", cfg_loaded_cell)} ldr r0, [r4]; cmp r0, #0; bne or_ref;
+        {constant("r12", load_cfg | 1)} blx r12;
+        or_ref:
         {constant("r12", refresh_all | 1)} blx r12;
         {constant("r4", root_page_obj)} movs r2, #0; strh r2, [r4, #0x16]; strh r2, [r4, #0x18];
         movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         mov r0, r4; {constant("r1", ROW_CONTROL_IDS[0])} {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         movs r0, #0; pop {{r4, pc}};
-    ''', open_root, 128))
+    ''', open_root, 160))
 
     plan.put(page_get_stub, assemble(f'''
         cmp r0, #2; bne pg_stock;
@@ -382,8 +395,9 @@ def add_menu_min(plan, info: dict) -> dict:
     # on ROOT_PAGE, calls cycle_row(cur, delta), triggers instant stock page+control redraw
     # (PAGE_SHOW_REDRAW + CTRL_FOCUS_DRAW), and returns STAY_DEST (0x3A4).
     # All other pages and events pass transparently to stock ROUTE_FN.
+    # AAPCS: push {r0-r6, lr} = 32 B (8-byte aligned).
     plan.put(route_stub, assemble(f'''
-        push {{r0-r5, lr}};
+        push {{r0-r6, lr}};
         {constant("r2", root_page_obj)} cmp r0, r2; bne rt_stock;
         mov r4, r0;
         ldr r3, [sp, #4];
@@ -407,13 +421,13 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r4;
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         rt_ret:
-        add sp, #4; pop {{r1-r5, lr}};
+        add sp, #4; pop {{r1-r6, lr}};
         {constant("r0", STAY_DEST)} bx lr;
         rt_stock:
-        pop {{r0-r5, lr}};
+        pop {{r0-r6, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 224))
+    ''', route_stub, 256))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
@@ -423,7 +437,15 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr.w pc, ={ma.STORE_RESUME | 1};
     ''', store_clamp, 64))
 
+    # On MENU open (RESTORE_SITE):
+    #   1. Retry load_cfg() once if cfg_loaded == 0 (never overwrites live in-session edits).
+    #   2. Pre-populate native text slots 280..290 so tab 7 is never blank on first highlight.
+    #   3. Restore tab 7 cursor if last exited on tab 7.
     plan.put(restore_after, assemble(f'''
+        {constant("r4", cfg_loaded_cell)} ldr r0, [r4]; cmp r0, #0; bne ra_ui;
+        {constant("r12", load_cfg | 1)} blx r12;
+        ra_ui:
+        {constant("r12", refresh_all | 1)} blx r12;
         {constant("r4", last_tab_cell)} ldrh r0, [r4]; cmp r0, #0; beq ra_done;
         movs r0, #2; movs r1, #{ma.TAB_BAR_PAGE_INDEX}; {constant("r12", ma.PAGE_GET | 1)} blx r12;
         cmp r0, #0; beq ra_done;
@@ -432,7 +454,7 @@ def add_menu_min(plan, info: dict) -> dict:
         cmp r0, #0; beq ra_done;
         movs r1, #0; strh r1, [r0, #24]; strh r1, [r0, #22];
         ra_done: pop {{r4, pc}};
-    ''', restore_after, 96))
+    ''', restore_after, 160))
 
     plan.put(restore_wrap, assemble(f'''
         push {{r4, lr}}; {constant("r3", restore_after | 1)} mov lr, r3;
@@ -520,6 +542,7 @@ def add_menu_min(plan, info: dict) -> dict:
         redirected_events=[hex(e) for e in sorted(redirected)],
         last_tab_property=hex(ma.LAST_TAB_PROPERTY),
         last_tab_cell=hex(last_tab_cell),
+        cfg_loaded_cell=hex(cfg_loaded_cell),
         render_state=hex(render_state),
         cfg_path='A:\\Z50\\WL.CFG',
         cfg_magic='WLC2',

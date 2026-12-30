@@ -554,7 +554,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
 
     import re as _re
     jpeg_asm_src = _re.sub(r'//[^\n]*', '', f'''
-        push {{r0-r5, lr}};
+        push {{r0-r6, lr}};
         mov r5, lr;
         {''.join(c('r1', s + 5) + 'cmp r5, r1; beq jp_hit;' for s in Z50_JPEG_CALLERS)}
         b jp_out;
@@ -572,12 +572,12 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         mov r1, r4;
         bl jp_process;
         jp_out:
-        pop {{r0-r5, lr}};
+        pop {{r0-r6, lr}};
         push.w {{r4-r8, lr}}; movs r6, #1; mov r5, r0; movs r1, #0;
         {c('r12', (Z50_JPEG + 10) | 1)} bx r12;
 
         jp_process:
-        push {{r4-r11, lr}};
+        push {{r4-r11, r12, lr}};
         sub sp, #112;
         movs r5, #0; str r5, [sp, #60];
         mov r4, r0;
@@ -1105,7 +1105,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         movs r5, #1; str r5, [r4, #12];
         jp_ret:
         add sp, #112;
-        pop {{r4-r11, pc}};
+        pop {{r4-r11, r12, pc}};
 
         // r0 = cache fn, r1 = plane mask (bit0=Y, bit1=CbCr)
         // Fast path: when stride == width (contiguous), chunk in 0x44000 B (< 0x45000 syscall threshold!)
@@ -1127,9 +1127,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r6, r1; bls jcr_y_last; b jcr_y_go;
         jcr_y_last: mov r1, r6;
         jcr_y_go:
-        push {{r1}};
+        push {{r1, r2}};
         mov r0, r5; blx r4;
-        pop {{r1}};
+        pop {{r1, r2}};
         adds r5, r5, r1; subs r6, r6, r1; b jcr_y_chk;
         jcr_y_rows:
         movs r5, #0;
@@ -1153,9 +1153,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r6, r1; bls jcr_c_last; b jcr_c_go;
         jcr_c_last: mov r1, r6;
         jcr_c_go:
-        push {{r1}};
+        push {{r1, r2}};
         mov r0, r5; blx r4;
-        pop {{r1}};
+        pop {{r1, r2}};
         adds r5, r5, r1; subs r6, r6, r1; b jcr_c_chk;
         jcr_c_rows:
         movs r5, #0;
@@ -1167,36 +1167,36 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
 
         // r0 = cache fn, r2 = y0, r3 = row count (stamp-only: Y + CbCr rows)
         jp_cache_band:
-        push {{r4-r7, lr}};
+        push {{r4-r8, lr}};
         mov r4, r0; mov r5, r2; add r6, r2, r3;
-        ldr r0, [sp, #20 + 20]; cmp r6, r0; bls jcb_y; mov r6, r0;
+        ldr r0, [sp, #24 + 20]; cmp r6, r0; bls jcb_y; mov r6, r0;
         jcb_y: cmp r5, r6; bhs jcb_c_init;
-        ldr r0, [sp, #20 + 0]; ldr r1, [sp, #20 + 8]; mla r0, r5, r1, r0;
-        ldr r1, [sp, #20 + 16]; blx r4;
+        ldr r0, [sp, #24 + 0]; ldr r1, [sp, #24 + 8]; mla r0, r5, r1, r0;
+        ldr r1, [sp, #24 + 16]; blx r4;
         adds r5, #1; b jcb_y;
         jcb_c_init:
         mov r5, r2; mov r7, r6;
-        ldr r0, [sp, #20 + 24]; cmp r0, #2; bne jcb_c;
+        ldr r0, [sp, #24 + 24]; cmp r0, #2; bne jcb_c;
         lsrs r5, r5, #1; adds r7, r7, #1; lsrs r7, r7, #1;
         jcb_c: cmp r5, r7; bhs jcb_done;
-        ldr r0, [sp, #20 + 4]; ldr r1, [sp, #20 + 12]; mla r0, r5, r1, r0;
-        ldr r1, [sp, #20 + 16]; blx r4;
+        ldr r0, [sp, #24 + 4]; ldr r1, [sp, #24 + 12]; mla r0, r5, r1, r0;
+        ldr r1, [sp, #24 + 16]; blx r4;
         adds r5, #1; b jcb_c;
-        jcb_done: pop {{r4-r7, pc}};
+        jcb_done: pop {{r4-r8, pc}};
 
         // r0 = cache fn, r2 = y0, r3 = row count (stamp + grain/soft: CbCr rows ONLY!)
         jp_cache_band_c:
-        push {{r4-r7, lr}};
+        push {{r4-r8, lr}};
         mov r4, r0; mov r5, r2; add r7, r2, r3;
-        ldr r0, [sp, #20 + 20]; cmp r7, r0; bls jcbc_fmt; mov r7, r0;
+        ldr r0, [sp, #24 + 20]; cmp r7, r0; bls jcbc_fmt; mov r7, r0;
         jcbc_fmt:
-        ldr r0, [sp, #20 + 24]; cmp r0, #2; bne jcbc_loop;
+        ldr r0, [sp, #24 + 24]; cmp r0, #2; bne jcbc_loop;
         lsrs r5, r5, #1; adds r7, r7, #1; lsrs r7, r7, #1;
         jcbc_loop: cmp r5, r7; bhs jcbc_done;
-        ldr r0, [sp, #20 + 4]; ldr r1, [sp, #20 + 12]; mla r0, r5, r1, r0;
-        ldr r1, [sp, #20 + 16]; blx r4;
+        ldr r0, [sp, #24 + 4]; ldr r1, [sp, #24 + 12]; mla r0, r5, r1, r0;
+        ldr r1, [sp, #24 + 16]; blx r4;
         adds r5, #1; b jcbc_loop;
-        jcbc_done: pop {{r4-r7, pc}};
+        jcbc_done: pop {{r4-r8, pc}};
     ''')
     jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4352)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
@@ -1360,7 +1360,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     af_tbl_addr = plan.alloc(_pack_tasks(Z50_AF_TASKS))
     # Populate pri_tick_slot (called from grid3x3 overlay wrapper + directly testable in Unicorn)
     pri_tick_src = _re.sub(r'//[^\n]*', '', f'''
-        push {{r0-r11, lr}};
+        push {{r0-r12, lr}};
         {c('r4', pri_state_addr)}
         ldr r0, [r4, #0]; ldr r1, [r4, #8]; orrs r0, r1; beq pt_done;
         {c('r0', Z50_MS_CLOCK)} ldr r5, [r0];
@@ -1379,11 +1379,11 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         str r7, [r4, #4];
         {c('r0', net_tbl_addr)} movs r1, #{len(Z50_NET_TASKS)}; subs r2, r6, #1; bl pt_apply_tbl;
         pt_done:
-        pop {{r0-r11, pc}};
+        pop {{r0-r12, pc}};
 
         // r0 = table, r1 = count, r2 = pri_idx (0 or 1)
         pt_apply_tbl:
-        push {{r4-r11, lr}};
+        push {{r4-r12, lr}};
         sub sp, #16;
         mov r8, r0; mov r9, r1; mov r10, r2;
         movs r4, #1;
@@ -1412,7 +1412,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r4, #1; b pat_tid;
         pat_end:
         add sp, #16;
-        pop {{r4-r11, pc}};
+        pop {{r4-r12, pc}};
     ''')
     plan.put(pri_tick_slot, assemble(pri_tick_src, pri_tick_slot, 256))
 
@@ -1724,20 +1724,20 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         // ss_cfg inline hook @ 0x1007322C (8 bytes: ldrb.w r2,[r8,#0x1c]; strb.w r9,[sp])
         // Caller expects r0 = return value of Z50_AUDIO_CFG(sp, r6) at 0x10073258; r4..r9 intact.
         ss_cfg:
-        push {{r1-r4, lr}};
+        push {{r1-r5, lr}};
         {_ss_guard('ss_cfg_stock')}
-        {c('r3', 0x01010502)} str r3, [sp, #20];
-        str r2, [sp, #24];
-        movs r3, #0; str r3, [sp, #28];
-        add r0, sp, #20;
+        {c('r3', 0x01010502)} str r3, [sp, #24];
+        str r2, [sp, #28];
+        movs r3, #0; str r3, [sp, #32];
+        add r0, sp, #24;
         mov r1, r6;
         {n(Z50_AUDIO_CFG)}
-        pop {{r1-r4, lr}};
+        pop {{r1-r5, lr}};
         .balign 4;
         ldr.w pc, [pc, #0];
         .word {Z50_SS_CFG_MATCH_RET};
         ss_cfg_stock:
-        pop {{r1-r4, lr}};
+        pop {{r1-r5, lr}};
         ldrb.w r2, [r8, #0x1c];
         strb.w r9, [sp];
         .balign 4;
