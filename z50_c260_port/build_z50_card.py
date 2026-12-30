@@ -589,15 +589,15 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r0', stamp_mode_addr)} ldr r0, [r0]; str r0, [sp, #44];
 
         // Plane-selective cache invalidate:
-        //   - stamp-only (soft=lut=grain=0): skip full-frame cache churn (stamp handles its own ~50 rows)
-        //   - grain/soft-only (lut=stamp=0): Y plane only (saves 3,712 CbCr cache calls on 20.7 MP)
-        //   - otherwise: Y + CbCr planes
+        //   - stamp-only (soft=lut=grain=0): mask=0 (stamp handles its own 7*scale Y+CbCr rows)
+        //   - grain/soft without LUT (even if stamp=1!): mask=1 (Y plane only; stamp handles its own CbCr rows!)
+        //   - LUT enabled: mask=3 (Y + CbCr planes)
         movs r0, #0; str r0, [sp, #64];
         ldr r0, [sp, #28]; ldr r1, [sp, #32]; orrs r0, r0, r1;
         ldr r1, [sp, #40]; orrs r0, r0, r1;
         cmp r0, #0; beq jp_stamp_pass;
         movs r1, #1;
-        ldr r0, [sp, #32]; ldr r2, [sp, #44]; orrs r0, r0, r2;
+        ldr r0, [sp, #32];
         cmp r0, #0; beq jp_inv_go;
         movs r1, #3;
         jp_inv_go:
@@ -868,66 +868,74 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         mul r4, r4, r3; adds r0, r0, r4, asr #14; usat r0, #8, r0;
         le_ret: bx lr;
 
-        // --- film-grain: 4-pixel u32 batching + 1 xorshift32/word + eor 0x80808080 + GRAIN_KW u16 LUT ---
-        // Exact same math as original (Y=0 and Y=255 untouched, chroma untouched, midtones +-mod).
-        // Zero inner stack loads, zero per-pixel branches, 1 mul/pixel, 4x fewer DRAM reads/writes!
+        // --- film-grain: branchless 4-pixel ARMv7 SIMD (QADD8 + SSUB8 + USUB8 + SEL) ---
+        // Zero mul, zero LUT ldrh, zero inner branches, 4x fewer DRAM ops!
+        // Protects deep shadows/blacks (Y < 16 incl. 0) and highlights/whites (Y > 239 incl. 255).
+        // Ranges: mode 1 -> [-4,+3], mode 2 -> [-8,+7], mode 3 -> [-16,+15].
         jp_grain_pass:
         ldr r0, [sp, #40];
         cmp r0, #0; beq jp_stamp_pass;
-        cmp r0, #3; bls gr_mode_ok; movs r0, #3;
-        gr_mode_ok: subs r0, #1; lsls r0, r0, #9;
-        {c('r11', grain_kw_addr)} add r11, r11, r0;
+        cmp r0, #1; beq gr_m1;
+        cmp r0, #2; beq gr_m2;
+        {c('r10', 0x1F1F1F1F)} {c('r11', 0x10101010)} b gr_m_ok;
+        gr_m1:
+        {c('r10', 0x07070707)} {c('r11', 0x04040404)} b gr_m_ok;
+        gr_m2:
+        {c('r10', 0x0F0F0F0F)} {c('r11', 0x08080808)}
+        gr_m_ok:
         {c('r8', 0x80808080)}
+        {c('r12', 0x10101010)}
+        {c('r3', 0xEFEFEFEF)}
         {c('r9', 0x6D2B79F5)}
         movs r5, #0;
         gr_y:
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
-        ldr r0, [sp, #16]; add r10, r6, r0;
+        ldr r0, [sp, #16]; add r7, r6, r0;
         // Lead bytes until r6 is 4-byte aligned
         gr_lead:
-        cmp r6, r10; bhs gr_next_y;
+        cmp r6, r7; bhs gr_next_y;
         tst r6, #3; beq gr_w4_init;
+        ldrb r0, [r6];
+        cmp r0, #16; blo gr_lead_st;
+        cmp r0, #239; bhi gr_lead_st;
         eor r9, r9, r9, lsl #13;
         eor r9, r9, r9, lsr #17;
         eor r9, r9, r9, lsl #5;
-        ldrb r0, [r6];
-        ldrh r1, [r11, r0, lsl #1];
-        eor r2, r9, r8; sxtb r2, r2;
-        mul r2, r2, r1; adds r0, r0, r2, asr #14; usat r0, #8, r0;
+        and r1, r9, r10; uxtb r1, r1; uxtb r2, r11; subs r1, r1, r2;
+        adds r0, r0, r1; usat r0, #8, r0;
+        gr_lead_st:
         strb r0, [r6], #1; b gr_lead;
         gr_w4_init:
-        bic r4, r10, #3;
+        bic r4, r7, #3;
         gr_w4:
         cmp r6, r4; bhs gr_tail;
         ldr r0, [r6];
         eor r9, r9, r9, lsl #13;
         eor r9, r9, r9, lsr #17;
         eor r9, r9, r9, lsl #5;
-        eor r12, r9, r8;
-        // Lane 0 (bits 0..7)
-        uxtb r1, r0; ldrh r3, [r11, r1, lsl #1]; sxtb r2, r12;
-        mul r2, r2, r3; adds r1, r1, r2, asr #14; usat r1, #8, r1; bfi r0, r1, #0, #8;
-        // Lane 1 (bits 8..15)
-        ubfx r1, r0, #8, #8; ldrh r3, [r11, r1, lsl #1]; sbfx r2, r12, #8, #8;
-        mul r2, r2, r3; adds r1, r1, r2, asr #14; usat r1, #8, r1; bfi r0, r1, #8, #8;
-        // Lane 2 (bits 16..23)
-        ubfx r1, r0, #16, #8; ldrh r3, [r11, r1, lsl #1]; sbfx r2, r12, #16, #8;
-        mul r2, r2, r3; adds r1, r1, r2, asr #14; usat r1, #8, r1; bfi r0, r1, #16, #8;
-        // Lane 3 (bits 24..31)
-        lsrs r1, r0, #24; ldrh r3, [r11, r1, lsl #1]; asrs r2, r12, #24;
-        mul r2, r2, r3; adds r1, r1, r2, asr #14; usat r1, #8, r1; bfi r0, r1, #24, #8;
+        and r1, r9, r10;
+        ssub8 r1, r1, r11;
+        eor r2, r0, r8;
+        qadd8 r2, r2, r1;
+        eor r2, r2, r8;
+        usub8 r1, r0, r12;
+        sel r2, r2, r0;
+        usub8 r1, r3, r0;
+        sel r0, r2, r0;
         str r0, [r6], #4;
         b gr_w4;
         gr_tail:
-        cmp r6, r10; bhs gr_next_y;
+        cmp r6, r7; bhs gr_next_y;
+        ldrb r0, [r6];
+        cmp r0, #16; blo gr_tail_st;
+        cmp r0, #239; bhi gr_tail_st;
         eor r9, r9, r9, lsl #13;
         eor r9, r9, r9, lsr #17;
         eor r9, r9, r9, lsl #5;
-        ldrb r0, [r6];
-        ldrh r1, [r11, r0, lsl #1];
-        eor r2, r9, r8; sxtb r2, r2;
-        mul r2, r2, r1; adds r0, r0, r2, asr #14; usat r0, #8, r0;
+        and r1, r9, r10; uxtb r1, r1; uxtb r2, r11; subs r1, r1, r2;
+        adds r0, r0, r1; usat r0, #8, r0;
+        gr_tail_st:
         strb r0, [r6], #1; b gr_tail;
         gr_next_y: adds r5, #1; b gr_y;
 
@@ -964,9 +972,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r3, [sp, #20]; subs r3, r3, r1; subs r3, r3, r10; cmp r3, #0; blt jp_clean;
         bic r2, r2, #1; bic r3, r3, #1;
         str r2, [sp, #88]; str r3, [sp, #92];
-        // If stamp-only (soft=lut=grain=0), invalidate ONLY the stamp rows (7*scale rows)!
-        ldr r0, [sp, #64]; cmp r0, #0; bne st_draw_init;
-        {c('r0', Z50_CACHE_INV | 1)} mov r2, r3; movs r3, #7; mul r3, r3, r10; bl jp_cache_band;
+        // Stamp cache invalidate:
+        //   mask=0 (stamp-only): inv Y + CbCr stamp rows (7*scale)
+        //   mask=1 (stamp + grain/soft, no LUT): inv CbCr stamp rows ONLY (Y already invalidated!)
+        //   mask=3 (LUT enabled): Y + CbCr already invalidated
+        ldr r0, [sp, #64];
+        cmp r0, #3; beq st_draw_init;
+        mov r1, r0;
+        {c('r0', Z50_CACHE_INV | 1)} mov r2, r3; movs r3, #7; mul r3, r3, r10;
+        cmp r1, #0; bne st_inv_c;
+        bl jp_cache_band; b st_draw_init;
+        st_inv_c: bl jp_cache_band_c;
         st_draw_init:
         {c('r11', font_addr)}
         movs r4, #0;
@@ -1007,10 +1023,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         st_next_row: adds r5, #1; b st_row;
         st_next_gl: adds r4, #1; b st_gl;
         st_done:
-        // If stamp-only, clean ONLY the stamp rows and skip full-frame jp_clean!
-        ldr r0, [sp, #64]; cmp r0, #0; bne jp_clean;
-        {c('r0', Z50_CACHE_CLN | 1)} ldr r2, [sp, #92]; movs r3, #7; mul r3, r3, r10; bl jp_cache_band;
-        b jp_done;
+        // Stamp cache clean:
+        //   mask=0 (stamp-only): clean Y + CbCr stamp rows and skip full-frame jp_clean
+        //   mask=1 (stamp + grain/soft, no LUT): clean CbCr stamp rows, then fall through to Y-only jp_clean
+        //   mask=3 (LUT enabled): fall through to full-frame jp_clean
+        ldr r0, [sp, #64];
+        cmp r0, #3; beq jp_clean;
+        mov r1, r0;
+        {c('r0', Z50_CACHE_CLN | 1)} ldr r2, [sp, #92]; movs r3, #7; mul r3, r3, r10;
+        cmp r1, #0; bne st_cln_c;
+        bl jp_cache_band; b jp_done;
+        st_cln_c: bl jp_cache_band_c; b jp_clean;
 
         st_two:
         movs r1, #10; udiv r2, r0, r1; mls r0, r2, r1, r0;
@@ -1024,28 +1047,64 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         pop {{r4-r11, pc}};
 
         // r0 = cache fn, r1 = plane mask (bit0=Y, bit1=CbCr)
+        // Fast path: when stride == width (contiguous), chunk in 0x44000 B (< 0x45000 syscall threshold!)
+        // Cuts 20.7 MP Y-plane calls from 3,712 -> 75 (49.5x fewer dsb sy barriers)!
         jp_cache_rows:
         push {{r4-r8, lr}};
         mov r4, r0; mov r8, r1;
         tst r8, #1; beq jcr_c_init;
-        movs r5, #0;
+        ldr r0, [sp, #24 + 0];
+        ldr r1, [sp, #24 + 8];
+        ldr r2, [sp, #24 + 16];
         ldr r6, [sp, #24 + 20];
+        cmp r1, r2; bne jcr_y_rows;
+        mul r6, r2, r6;
+        mov r5, r0;
+        jcr_y_chk:
+        cmp r6, #0; beq jcr_c_init;
+        movw r1, #0x4000; movt r1, #0x0004;
+        cmp r6, r1; bls jcr_y_last; b jcr_y_go;
+        jcr_y_last: mov r1, r6;
+        jcr_y_go:
+        push {{r1}};
+        mov r0, r5; blx r4;
+        pop {{r1}};
+        adds r5, r5, r1; subs r6, r6, r1; b jcr_y_chk;
+        jcr_y_rows:
+        movs r5, #0;
         jcr_y: cmp r5, r6; bhs jcr_c_init;
         ldr r0, [sp, #24 + 0]; ldr r1, [sp, #24 + 8]; mla r0, r5, r1, r0;
         ldr r1, [sp, #24 + 16]; blx r4;
         adds r5, #1; b jcr_y;
         jcr_c_init:
         tst r8, #2; beq jcr_done;
-        movs r5, #0;
         ldr r6, [sp, #24 + 20];
-        ldr r0, [sp, #24 + 24]; cmp r0, #2; bne jcr_c; adds r6, r6, #1; lsrs r6, r6, #1;
+        ldr r0, [sp, #24 + 24]; cmp r0, #2; bne jcr_c_chk_prep; adds r6, r6, #1; lsrs r6, r6, #1;
+        jcr_c_chk_prep:
+        ldr r1, [sp, #24 + 12];
+        ldr r2, [sp, #24 + 16];
+        cmp r1, r2; bne jcr_c_rows;
+        ldr r5, [sp, #24 + 4];
+        mul r6, r2, r6;
+        jcr_c_chk:
+        cmp r6, #0; beq jcr_done;
+        movw r1, #0x4000; movt r1, #0x0004;
+        cmp r6, r1; bls jcr_c_last; b jcr_c_go;
+        jcr_c_last: mov r1, r6;
+        jcr_c_go:
+        push {{r1}};
+        mov r0, r5; blx r4;
+        pop {{r1}};
+        adds r5, r5, r1; subs r6, r6, r1; b jcr_c_chk;
+        jcr_c_rows:
+        movs r5, #0;
         jcr_c: cmp r5, r6; bhs jcr_done;
         ldr r0, [sp, #24 + 4]; ldr r1, [sp, #24 + 12]; mla r0, r5, r1, r0;
         ldr r1, [sp, #24 + 16]; blx r4;
         adds r5, #1; b jcr_c;
         jcr_done: pop {{r4-r8, pc}};
 
-        // r0 = cache fn, r2 = y0, r3 = row count (stamp-only fast path!)
+        // r0 = cache fn, r2 = y0, r3 = row count (stamp-only: Y + CbCr rows)
         jp_cache_band:
         push {{r4-r7, lr}};
         mov r4, r0; mov r5, r2; add r6, r2, r3;
@@ -1063,6 +1122,20 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r1, [sp, #20 + 16]; blx r4;
         adds r5, #1; b jcb_c;
         jcb_done: pop {{r4-r7, pc}};
+
+        // r0 = cache fn, r2 = y0, r3 = row count (stamp + grain/soft: CbCr rows ONLY!)
+        jp_cache_band_c:
+        push {{r4-r7, lr}};
+        mov r4, r0; mov r5, r2; add r7, r2, r3;
+        ldr r0, [sp, #20 + 20]; cmp r7, r0; bls jcbc_fmt; mov r7, r0;
+        jcbc_fmt:
+        ldr r0, [sp, #20 + 24]; cmp r0, #2; bne jcbc_loop;
+        lsrs r5, r5, #1; adds r7, r7, #1; lsrs r7, r7, #1;
+        jcbc_loop: cmp r5, r7; bhs jcbc_done;
+        ldr r0, [sp, #20 + 4]; ldr r1, [sp, #20 + 12]; mla r0, r5, r1, r0;
+        ldr r1, [sp, #20 + 16]; blx r4;
+        adds r5, #1; b jcbc_loop;
+        jcbc_done: pop {{r4-r7, pc}};
     ''')
     jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 3584)
     jpeg_stub = plan.alloc(jpeg_pipe_code)

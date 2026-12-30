@@ -738,14 +738,22 @@ def main() -> int:
     cc_stamp = _cc[0]
     check('stamp-only cache maintenance skips full-frame churn (28 vs 128)',
           cc_stamp == 28, f'cache_calls={cc_stamp}')
-    # Grain-only touches Y plane only (2*32=64 calls vs 128 for Y+CbCr)
+    # Grain-only on contiguous 256x32 Y plane uses 1 INV + 1 CLN = 2 chunked calls (vs 64 row / 128 Y+CbCr)
     sim2.uc.mem_write(st2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 3))
     _cc[0] = 0
     _run_jpeg([128] * (256 * 32), [128] * (256 * 32), 256, 32, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
     cc_grain = _cc[0]
-    check('grain-only cache maintenance touches Y plane only (64 vs 128)',
-          cc_grain == 64, f'cache_calls={cc_grain}')
+    check('grain-only cache maintenance uses chunked Y-only (2 vs 64/128)',
+          cc_grain == 2, f'cache_calls={cc_grain}')
+    # Grain + Stamp on contiguous 256x32: 2 chunked Y + 14 CbCr stamp-band = 16 calls (vs 128 full-frame!)
+    sim2.uc.mem_write(st2, struct.pack('<I', 1))
+    _cc[0] = 0
+    _run_jpeg([128] * (256 * 32), [128] * (256 * 32), 256, 32, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    cc_gr_st = _cc[0]
+    check('grain+stamp cache maintenance scopes CbCr to stamp band (16 vs 128)',
+          cc_gr_st == 16, f'cache_calls={cc_gr_st}')
+    sim2.uc.mem_write(st2, struct.pack('<I', 0))
     # Odd-width (15x5, stride 16) LUT NV16 & NV12: last column x=14 converts, stride pad x=15 untouched
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
