@@ -722,6 +722,146 @@ def main() -> int:
     check('date-stamp rejects invalid year (1999), frame untouched',
           list(y_bad) == y_st_in and list(c_bad) == c_st_in)
 
+    # --- Test 18b: plane-selective cache scoping, odd-dim safety, and all 6 tetrahedral cases ---
+    _cc = [0]
+    _old_inv, _old_cln = sim2.stubs[0x101DB04C], sim2.stubs[0x101DB010]
+    sim2.stubs[0x101DB04C] = lambda: (_cc.__setitem__(0, _cc[0] + 1), sim2._ret(1))
+    sim2.stubs[0x101DB010] = lambda: (_cc.__setitem__(0, _cc[0] + 1), sim2._ret(1))
+    # Restore valid year for stamp-only cache test
+    sim2.uc.mem_write(info_a + 0x2538, struct.pack('<HBBBB', 2026, 12, 30, 15, 45))
+    sim2.uc.mem_write(sf2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
+    sim2.uc.mem_write(st2, struct.pack('<I', 1))
+    _cc[0] = 0
+    _run_jpeg([128] * (256 * 32), [128] * (256 * 32), 256, 32, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    cc_stamp = _cc[0]
+    check('stamp-only cache maintenance skips full-frame churn (28 vs 128)',
+          cc_stamp == 28, f'cache_calls={cc_stamp}')
+    # Grain-only touches Y plane only (2*32=64 calls vs 128 for Y+CbCr)
+    sim2.uc.mem_write(st2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 3))
+    _cc[0] = 0
+    _run_jpeg([128] * (256 * 32), [128] * (256 * 32), 256, 32, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    cc_grain = _cc[0]
+    check('grain-only cache maintenance touches Y plane only (64 vs 128)',
+          cc_grain == 64, f'cache_calls={cc_grain}')
+    # Odd-width (15x5, stride 16) LUT NV16 & NV12: last column x=14 converts, stride pad x=15 untouched
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
+    def _run_jpeg_strided(yb_init, cb_init, w, h, st_y, st_c, fmt):
+        args_a, desc_a, yb_a, cb_a = 0xC61FFF00, 0xC6200000, 0xC6201000, 0xC6208000
+        sim2.uc.mem_write(yb_a, bytes(yb_init))
+        sim2.uc.mem_write(cb_a, bytes(cb_init))
+        desc = bytearray(0x30)
+        desc[0] = fmt
+        struct.pack_into('<HH', desc, 2, st_y, st_c)
+        struct.pack_into('<HH', desc, 0x0A, w, h)
+        struct.pack_into('<II', desc, 0x14, yb_a, cb_a)
+        sim2.uc.mem_write(desc_a, bytes(desc))
+        sim2.uc.mem_write(args_a, struct.pack('<I', desc_a))
+        sim2.uc.reg_write(UC_ARM_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
+        sim2.uc.reg_write(UC_ARM_REG_LR, 0x100B95C8 + 5)
+        sim2.uc.reg_write(UC_ARM_REG_R0, args_a)
+        sim2.uc.reg_write(UC_ARM_REG_R4, cap_ctx_a)
+        sim2.uc.emu_start(0x100A9EBA | 1, (0x100B95C8 + 4) & ~1, count=4_000_000)
+        return bytes(sim2.uc.mem_read(yb_a, len(yb_init))), bytes(sim2.uc.mem_read(cb_a, len(cb_init)))
+    yb_odd16 = [76 if (x < 15) else 0xA5 for _ in range(5) for x in range(16)]
+    cb_odd16 = [85, 255] * (8 * 5)
+    yo16, _ = _run_jpeg_strided(yb_odd16, cb_odd16, 15, 5, 16, 16, 1)
+    yb_odd12 = [76 if (x < 15) else 0xA5 for _ in range(5) for x in range(16)]
+    cb_odd12 = [85, 255] * (8 * 3)
+    yo12, _ = _run_jpeg_strided(yb_odd12, cb_odd12, 15, 5, 16, 16, 2)
+    check('odd-dim (15x5, stride 16) LUT NV16 & NV12 grade col 14, preserve pad col 15',
+          all(yo16[y * 16 + 14] == 148 and yo16[y * 16 + 15] == 0xA5 for y in range(5))
+          and all(yo12[y * 16 + 14] == 148 and yo12[y * 16 + 15] == 0xA5 for y in range(5)))
+    # Nonlinear 17^3 WL3L LUT testing all 6 tetrahedral branches against Python reference
+    def _nl(r, g, b):
+        return (
+            min(255, int((r ** 1.3 * 0.8 + g * 0.15 + b * 0.05) * 255)),
+            min(255, int((g ** 0.8 * 0.85 + r * 0.05 + b * 0.10) * 255)),
+            min(255, int((b ** 1.1 * 0.75 + g * 0.15 + r * 0.10) * 255)),
+        )
+    nl_tbl = bytearray()
+    for bi in range(17):
+        for gi in range(17):
+            for ri in range(17):
+                nl_tbl.extend(_nl(ri / 16.0, gi / 16.0, bi / 16.0))
+    sim2.uc.mem_write(lut_ptr_val, bytes(nl_tbl))
+    # 6 YCbCr pairs hitting all 6 sort orders of (dr, dg, db) inside [0..15]
+    # Use neutral Cb=Cr=128 first plus varied chroma so R,G,B fractional parts cover all 6 orders
+    test_px = [
+        (108, 128, 128),  # R=G=B
+        (140, 122, 138),  # varied 1
+        (165, 145, 118),  # varied 2
+        (90, 160, 110),   # varied 3
+        (180, 100, 150),  # varied 4
+        (72, 152, 172),   # varied 5
+        (210, 132, 100),  # varied 6
+        (123, 141, 95),   # varied 7
+        (100, 120, 138),  # dr=2, dg=0, db=5 -> order 2 (db > dr >= dg)
+    ]
+    def _usat8(v):
+        return 0 if v < 0 else (255 if v > 255 else v)
+    def _ref_tetra(y0, cb0, cr0):
+        cb, cr = cb0 - 128, cr0 - 128
+        R = _usat8(y0 + ((359 * cr) >> 8))
+        G = _usat8(y0 - ((88 * cb + 183 * cr) >> 8))
+        B = _usat8(y0 + ((454 * cb) >> 8))
+        ri, dr = R >> 4, R & 15
+        gi, dg = G >> 4, G & 15
+        bi, db = B >> 4, B & 15
+        base = ri * 3 + gi * 51 + bi * 867
+        if dr >= dg:
+            if dg >= db:
+                oa, ob, w = 3, 54, (16 - dr, dr - dg, dg - db, db)
+                order = 0
+            elif dr >= db:
+                oa, ob, w = 3, 870, (16 - dr, dr - db, db - dg, dg)
+                order = 1
+            else:
+                oa, ob, w = 867, 870, (16 - db, db - dr, dr - dg, dg)
+                order = 2
+        else:
+            if dr >= db:
+                oa, ob, w = 51, 54, (16 - dg, dg - dr, dr - db, db)
+                order = 3
+            elif dg >= db:
+                oa, ob, w = 51, 918, (16 - dg, dg - db, db - dr, dr)
+                order = 4
+            else:
+                oa, ob, w = 867, 918, (16 - db, db - dg, dg - dr, dr)
+                order = 5
+        rgbp = []
+        for ch in range(3):
+            v = (nl_tbl[base + ch] * w[0] + nl_tbl[base + oa + ch] * w[1]
+                 + nl_tbl[base + ob + ch] * w[2] + nl_tbl[base + 921 + ch] * w[3]) >> 4
+            rgbp.append(v)
+        rp, gp, bp = rgbp
+        yp = _usat8((77 * rp + 150 * gp + 29 * bp) >> 8)
+        cbp = _usat8(((-43 * rp - 85 * gp + 128 * bp) >> 8) + 128)
+        crp = _usat8(((128 * rp - 107 * gp - 21 * bp) >> 8) + 128)
+        return yp, cbp, crp, order
+    orders_seen = set()
+    # Add systematic pixels to guarantee all 6 tetrahedral cases are hit
+    for y_v in (40, 100, 160, 210):
+        for cb_v, cr_v in ((110, 145), (145, 110), (118, 122), (138, 134), (105, 138), (142, 118),
+                           (132, 134), (135, 131), (133, 133)):
+            test_px.append((y_v, cb_v, cr_v))
+    y_nl_in = [p[0] for p in test_px for _ in range(2)]
+    c_nl_in = [x for p in test_px for x in (p[1], p[2])]
+    y_nl_out, c_nl_out = _run_jpeg(y_nl_in, c_nl_in, len(y_nl_in), 1, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    max_err = 0
+    for i, (y0, cb0, cr0) in enumerate(test_px):
+        ey, ecb, ecr, ord_i = _ref_tetra(y0, cb0, cr0)
+        orders_seen.add(ord_i)
+        max_err = max(max_err, abs(y_nl_out[2 * i] - ey), abs(y_nl_out[2 * i + 1] - ey),
+                      abs(c_nl_out[2 * i] - ecb), abs(c_nl_out[2 * i + 1] - ecr))
+    check('tetrahedral 17^3 LUT matches Python ref (0 LSB, all 6 tetrahedra)',
+          max_err == 0 and len(orders_seen) == 6,
+          f'max_err={max_err} orders={sorted(orders_seen)}')
+    sim2.stubs[0x101DB04C], sim2.stubs[0x101DB010] = _old_inv, _old_cln
+
     # --- Test 19: iso-double-click real Thumb-2 execution ---
     def _setup_isodbl(target_sim):
         msg_q = [0]
