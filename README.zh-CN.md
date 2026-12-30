@@ -56,7 +56,7 @@
 1. **`ex1630_021000.bi` 不是固件更新器**：该文件（`524,290 B`，Cortex-M 向量表位于 `0x08000000`）中对 `EG1630`、`BIN`、`CRC`、`Z_50`、`UPDATE`、`FLASH` 均为 **0 命中**，是副/电源 MCU 固件。真正的更新器位于 **`EG` (`eg1630_026000.bi`) 内部**：分发表 `0x11368550`（16 B 步长）为 `EX1630??.BIN` → `0x101B7EA7`、`EG1630??.BIN` → `0x101B7EA3`、`Z_50_???.BIN` → `0x0`（空指针）、`_TPT01??.BIN` → `0x101B7EAB`；三个非空回调均为 `movs r0, #1; bx lr`。
 2. **`loader_cell` 已迁至 `0xC19015F0` 并加固校验（详见 [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md)）**：
    - 从 `bodyvr + 0x3F0`（`0xC19019F0`）迁入 `th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区 `0xC1901528..0xC19015FF`（`0` 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B；注意静态无引用本身不能单独证明运行期绝对空闲）。
-   - 按 `@RealCaCl2` 在 `wonder-lantern-z30#154` 的审阅建议：`build_z50_card.py` 已将 `assert` 替换为显式 `ValueError`（`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES`，`python -O` 下仍生效），保留旧哈希对照表，并补齐负向测试与 `0x5e0aec7f` ↔ `0x5710151b` 双向 `S=05` 错配拒绝测试（`python -O` 下 **`94/94` PASS**）。
+   - 按 `@RealCaCl2` 在 `wonder-lantern-z30#154` 的审阅建议：`build_z50_card.py` 已将 `assert` 替换为显式 `ValueError`（`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES`，`python -O` 下仍生效），保留旧哈希对照表，并补齐负向测试与 `0x5e0aec7f` ↔ `0x5710151b` 双向 `S=05` 错配拒绝测试（当时 `python -O` 下 `94/94` PASS；当前已扩展至 **`105/105` 主补丁 + `34/34` 菜单 PASS**）。
    - 同时修复致命常量 **`Z50_FS_OK`: `0x04370080` → `0x04390080`**（Z50 中 `130` 处命中）及真机捕获的 **`jpeg_encode @ 0x100A9EBA` 漏解引用 `[r0]`**（`r0` 为 `desc**`）。
 3. **IMU 触发钩子（`0x101B0190`）与 Z30 同构**：Z50 `fff781fc 0128 c7d1` vs Z30 `0x1021C360` `fff76afc 0128 c7d1`。
 4. **容量边界**：输出 `EG163026.BIN` 为 `31,409,130 B`（`0x1DF43EA`），距 `0x1E00000`（30 MiB）仍有约 **47 KiB** 余量，距 32 MiB 仍有约 **2.05 MiB** 余量。

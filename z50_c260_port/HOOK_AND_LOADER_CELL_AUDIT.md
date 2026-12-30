@@ -67,7 +67,8 @@ Because `resident_id = crc32(b'WL-Z50-C260-v2.5' + u32le(loader_cell))`, `EG1630
 | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
 | `377dc424` | `0xC19019F0` | `0x04370080` | `0x5710151b` | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | `7,504 B` / `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | Reproduced on `Fenestra#22`; **do not flash** (`FS_OK` bug + `bodyvr+0x3F0`) |
 | `bf19d68d` | `0xC19019F0` | `0x04370080` | `0x5710151b` | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | `8,216 B` / `c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d` | Added `track-recover` (#16); **do not flash** (`FS_OK` bug + `bodyvr+0x3F0`) |
-| `0d131992`+ (current) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | `8,220 B` / `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | Fixed `FS_OK`, migrated cell, fixed `jpeg_encode [r0]`; 1× Z50 C 2.60 `S=0F`/`S=01` |
+| `0d131992`/`19a8a19a` (`main` baseline) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | `8,220 B` / `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | Fixed `FS_OK`, migrated cell, fixed `jpeg_encode [r0]`; 1× Z50 C 2.60 `S=0F`/`S=01` (`94/94` Unicorn) |
+| `d8a67326` (`review` current) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `11,528 B` / `23586e99bea2eabcb7d90a08f4cbe71e205b540924beed5379702663a56d2c5b`; Menu `17,312 B` / `531a1e3f225e29ab518153c06baa62dceb7d7d2cf64733f19120dbe15478a941` | Pass 5 + `[sp,#112]` dedup guard + AAPCS 8B align + ms_clock grain seed + `LUT.BIN` free + odd NV12 + menu P1 (`105/105` + `34/34` Unicorn; **HW retest pending**) |
 
 ---
 

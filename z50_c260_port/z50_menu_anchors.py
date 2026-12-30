@@ -60,7 +60,7 @@ IMAGE_LOOKUP = 0x1046323A
 IMAGE_CLAMP = 0x10463170
 
 # --- Framework UI helpers ---
-ROW_RENDER = 0x1041B72C               # (page, ctrl, out_desc)
+ROW_RENDER = 0x1041B72C               # (page_obj, ctrl*, out_desc*, row_idx) @ call site 0x1041BA84 (NOT hooked in z50_menu_min.py)
 ROUTE_FN = 0x10384326
 TOUCH_PAGE_FN = 0x10386C88
 TEXT_ASCII_FN = 0x10413658

@@ -48,8 +48,8 @@
 - **`TAB_BAR_RAM` = `0xC183770C`**（slot 1：`id = 0x10002`, `parent = 0x0`, `meta = 0xC187A378`）；注：`0xC1837738`（`+44`）是 slot 2 子页（`id = 0x20002`, `parent = 0xC183770C`, `meta = 0xC187A390`, `2×2` 行），并非标签栏；`PAGE_TABLES_RAM` = `0xC2011538`
 - **`SETUP_TAB` = `4`**（page `0x190`），`SETUP_TAB_EVENTS_ROM = 0x1111A34C`，打开事件 **`(0x24A, 0x24F, 0x263, 0x270)`**，`SETUP_TAB_OPEN_NOP = 0x1041CE20`（`bx lr`）
 
-## 下一步（可立即搭建最小可用版）
-1. 基于 `z50_menu_anchors.py` + `PAGE_GET` (`0x1041468A`) + `ROW_RENDER` (`0x1041B72C`) + `TEXT_ASCII_FN` (`0x10413658`) 搭建 **英文 ASCII 第 8 标签最小可用版** `z50_menu_min.py`（3 个真机已验证开关：`Date Stamp` / `Red Night` / `Starlight` + `WL.CFG` 持久化，使用 `Z50_FS_OK = 0x04390080`）。
-2. 首版先复用原厂图标槽（如 `set[8]` = `0xEA1`），暂不挂接 `IMAGE_LOOKUP`；通过 Unicorn 仿真后再生成独立测试 `Z50/WL.PATCH`。
-3. 最小版**不需要**移植 Z30 的 `shot`/`config`/`data`/`nav_0..3`/`ev_nop`；全程仅更新 SD 卡 `Z50/WL.PATCH`（不重刷 `EG163026.BIN`）。
+## 已实现（`z50_menu_min.py`，实验性第 8 标签菜单）
+1. 原计划尝试 hook `ROW_RENDER (0x1041B72C)`，真机二分确认真实调用点 `0x1041BA84` 传入 `(page_obj, ctrl*, out_desc*, row_idx)` 与早期 3 参假设不符，导致 `MENU` 黑屏；现已**完全移除 `ROW_RENDER` hook**，保持原厂字节不变。
+2. 现版 [z50_menu_min.py](z50_menu_min.py) 改用 Z50 原生 `0x1209` 文本槽（`TEXT_ASCII_FN @ 0x10413658` → `0xC201D9C8` 表 `280..290`），提供 **5 个开关**（`Date Stamp` / `Red Night` / `Starlight` / `Film Grain` / `Soft Focus`）与 `WLC2` 12 B `A:\Z50\WL.CFG` 持久化，复用原厂备用图标集 `set[8] = 0xEA1`（不挂接 `IMAGE_LOOKUP`）。
+3. 最小版不移植 Z30 的 `shot`/`config`/`data`/`nav_0..3`/`ev_nop`；全程仅更新 SD 卡 `Z50/WL.PATCH`（不重刷 `EG163026.BIN`）。`0ab13223` 已在真机确认可进入第 8 标签并上下左右/OK 调整；最新 `review` 分支修复（首次空白、重启 `WL.CFG` 重试、AAPCS 栈对齐与 `save_cfg` 失败重试）待上机复测。
 
