@@ -44,8 +44,8 @@
   - `[5]` `set=5`, `id=0x12A9` (Retouch)
   - `[6]` `set=6`, `id=0x12AA` (My Menu)
 
-- **`TAB_META_RAM`（运行期 RAM 地址）@ `0xC187A378`**（page 1 `TAB_BAR_RAM = 0xC1837738` 内指针，ROM 初值 `@0x11D44D48`）
-- **`TAB_BAR_PARENT_RAM` = `0xC183770C`**，`TAB_BAR_RAM` = `0xC1837738`（`+44`），`PAGE_TABLES_RAM` = `0xC2011538`
+- **`TAB_META_RAM`（运行期 RAM 地址）@ `0xC187A378`**（page 1 `TAB_BAR_RAM = 0xC183770C` `+0x28` 处指针，即 `0xC1837734`，ROM 初值 `@0x11D44D48`）
+- **`TAB_BAR_RAM` = `0xC183770C`**（slot 1：`id = 0x10002`, `parent = 0x0`, `meta = 0xC187A378`）；注：`0xC1837738`（`+44`）是 slot 2 子页（`id = 0x20002`, `parent = 0xC183770C`, `meta = 0xC187A390`, `2×2` 行），并非标签栏；`PAGE_TABLES_RAM` = `0xC2011538`
 - **`SETUP_TAB` = `4`**（page `0x190`），`SETUP_TAB_EVENTS_ROM = 0x1111A34C`，打开事件 **`(0x24A, 0x24F, 0x263, 0x270)`**，`SETUP_TAB_OPEN_NOP = 0x1041CE20`（`bx lr`）
 
 ## 下一步（可立即搭建最小可用版）

@@ -19,7 +19,7 @@
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
 | 1 | `bitrate-slowmo-uncap` | Always on (`0x106459CC`, 512/512B match) | **HW PASS** (`DSC_1495.MOV` 4K 29.97p: `143,417 kbps` video / `144,886 kbps` total; capped `< 180 Mbps`) |
-| 2 | `wifi-5ghz` | Always on (`0x112B6D0C` -> RAM copy) | **HW Partial** (connects; phone shows Wi-Fi 3 / 2.4 GHz — upstream only edits country request table) |
+| 2 | `wifi-5ghz` | Always on (`0x112B6D0C` -> RAM copy) | **HW Partial** (connects; phone shows Wi-Fi 3 / 2.4 GHz — upstream only edits country request table; 34 slots = slot 0 null + 22 valid + 11 reserved) |
 | 3 | `video-rot` | Always on (`0x102C4EDA` / `0x102C42FA`) | **HW PASS** (portrait video auto-orients portrait on PC) |
 | 4 | `mtp-fast` | Always on (`0x1053C0DC`) | Unicorn PASS (not yet HW tested) |
 | 5 | `grid3x3` | Native `d8` toggle (`0x106627C2..0x1066280E`, 6×u16 `3→2`) | **HW PASS** (native `d8` shows 3×3 grid) |
@@ -50,8 +50,8 @@
 
 ## Specific Questions for Reviewers (Help Wanted!)
 
-1. **Standalone `EG163026.BIN` updater checks (corrected — inside `EG`, not `EX`)**: `ex1630_021000.bi` (`524,290 B`, Cortex-M @ `0x08000000`) has **0** hits for `EG1630`/`BIN`/`CRC`/`Z_50`/`UPDATE`/`FLASH`. The real updater is inside `eg1630_026000.bi` (`0x113683F0`/`0x11368550` table lists `EX1630??.BIN`, `EG1630??.BIN`, `Z_50_???.BIN` with `movs r0, #1; bx lr` handlers at `0x101B7EA2`/`A6`/`AA`). Are there any hidden Gen 2 digest / signature checks elsewhere in the updater flow?
-2. **EG Flash physical capacity**: Output `EG163026.BIN` is `31,409,130 B` (`0x1DF43EA`, +5,040 B vs stock `0x1DF303A`, stock fonts retained) — ~47 KiB below `0x1E00000` (30 MiB) and ~2.05 MiB below 32 MiB. Is that safely within Z50's EG flash partition limit?
+1. **Standalone `EG163026.BIN` updater checks (corrected — inside `EG`, not `EX`)**: `ex1630_021000.bi` (`524,290 B`, Cortex-M @ `0x08000000`) has **0** hits for `EG1630`/`BIN`/`CRC`/`Z_50`/`UPDATE`/`FLASH`. The real updater is inside `eg1630_026000.bi` (`0x11368550`, 16 B stride: `EX1630??.BIN` → `0x101B7EA7`, `EG1630??.BIN` → `0x101B7EA3`, `Z_50_???.BIN` → `0x0`, `_TPT01??.BIN` → `0x101B7EAB`; each non-null handler is `movs r0, #1; bx lr`). Are there any hidden Gen 2 digest / signature checks elsewhere in the updater flow?
+2. **EG Flash physical capacity headroom**: Output `EG163026.BIN` is `31,409,130 B` (`0x1DF43EA`, +5,040 B vs stock `0x1DF303A`, stock fonts retained) — ~47 KiB below `0x1E00000` (30 MiB) and ~2.05 MiB below 32 MiB. One physical Z50 accepted and booted `0x1DF43EA`, but what is the true EG flash partition ceiling?
 3. **`loader_cell` migrated `0xC19019F0` → `0xC19015F0` (see [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md))**: Moved out of `bodyvr + 0x3F0` into the `0xD8`-byte all-zero alignment gap `0xC1901528..0xC19015FF` between `th_brk` and `bodyvr` (`0` static references, `0x410` B below `scatter[11]` ZI start `0xC1901A00`). Booted cleanly on hardware (`S=0F` / `S=01`).
 4. **Hook safety & ABI audit**: Please inspect `z50_c260_port/build_z50_card.py` — especially `starlight` (`0x1010D9C0`), `iso-double-click` (`0x102EFF4E`), `date-stamp` (`0x3AC + 0x2538`), and `net-priority`/`af-priority` (`TD_REF_DSNAME = 0x10035D3D`, `TK_CHG_PRI = 0x10035E48`).
 5. **Remaining offsets**: Any known Z50 C 2.60 addresses for battery pack voltage (mV), lens status (`DIST`/`POS`/`SERIAL`), `SHOOT_STATE`/`LOCKED`, or `custom-disp` histogram draw site?
@@ -107,6 +107,6 @@ python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.B
 
 ## 中文简要说明
 
-- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0` 与 `jpeg_encode [r0]` 解引用；已在 **1 台实体 Z50 (C 2.60)** 上通过首刷与阶段 1/2/部分阶段 3 实测（`grid3x3`/`bitrate`/`video-rot`/`REDNIGHT`/`STAMP`/`STAR` 稳定生效），但**仍属早期 WIP，不能保证 0% 变砖风险**。
+- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0` 与 `jpeg_encode [r0]` 解引用；通过 **`94/94` Unicorn ARMv7 仿真（含 `python -O` 校验）**，并在 **1 台实体 Z50 (C 2.60)** 上通过首刷与阶段 1/2/部分阶段 3 实测（`grid3x3`/`bitrate`/`video-rot`/`REDNIGHT`/`STAMP`/`STAR` 稳定生效），但**仍属早期 WIP，不能保证 0% 变砖风险**。
 - **版权说明**：本仓库**不包含任何尼康原厂固件或二进制补丁**，请使用从尼康官网自行获取的 `Z_50_0260.bin` 在本地构建。
 - **后续计划**：优化 `film-grain` 20.7 MP 处理速度、排查 `ISODBL.ON` 键掩码、搭建最小版英文 ASCII 第 8 标签菜单（锚点见 [z50_menu_anchors.py](z50_c260_port/z50_menu_anchors.py)）。

@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: MIT
 """Nikon Z50 C 2.60 CameraProfile candidate mapped from Wonder Lantern Z30 C 1.20.
 
-WARNING: RESEARCH / PORTING SCAFFOLD ONLY — DO NOT FLASH TO A CAMERA YET.
+WARNING: UNOFFICIAL WIP PORT — BRICK RISK IS NOT 0%.
 Addresses below were recovered and cross-verified against the official unmodified
 Z_50_0260.bin (SHA-256: 69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49)
 and Z_30_0120.bin (SHA-256: 1a5449ef505f1f347ed4e066a6a3f588ea542240680e83f4ebcae3b16da3434a).
 
-Before building a flashable resident EG163026.BIN:
-  1. Pick and verify a guaranteed-unused zeroed RAM word for `loader_cell`.
-  2. Verify `ui_service_phase` (0xC1822A0C) cold-boot -> liveview transition (0 -> 1/2).
-  3. Adapt `core_api` image-pool lease hooks for Z50 (Z50 inlines mutex lock/unlock
-     `0x10172F44`/`0x10172F3E` instead of Z30's `pool_is_empty`/`image_pool_unlock` wrappers).
-  4. Verify resident loader in Unicorn (`tests/test_card_loader.py`) and check
-     Z50 EG bank flash capacity before writing any SD card updater image.
+Status notes (2026-12-30):
+  - `build_z50_card.py` injects `loader_cell = 0xC19015F0` (alignment gap between `th_brk` and `bodyvr`)
+    and enforces explicit `ValueError` validation via `validate_loader_cell()`.
+  - `EG163026.BIN` passed a single-unit physical Z50 C 2.60 smoke test (`S=0F` / `S=01`).
+  - `ui_service_phase` (0xC1822A0C), `core_api` image-pool lease hooks, and EG flash partition
+    headroom still require further multi-unit / long-run verification.
 """
 from __future__ import annotations
 
@@ -45,7 +44,7 @@ RAM_RANGE = (0xC1800000, 0xC9200000)
 # Verified standalone updater table @ 0x113683F0 / 0x11368550 lists 'EG1630??.BIN'
 # alongside 'EX1630??.BIN' and 'Z_50_???.BIN' (same updater model as Z30's EG209020.BIN).
 UNVERIFIED_ITEMS = (
-    'data.loader_cell (must select and verify an unused zeroed RAM word in scatter[0]/bss)',
+    'data.loader_cell (intentionally omitted from base profile; build_z50_card.py sets 0xC19015F0 + explicit checks)',
     'natives.image_pool_unlock / anchors.pool_is_empty (Z50 inlines lock 0x10172F44 / unlock 0x10172F3E)',
     'data.image_pool_count / data.image_pool_owner_tag / data.image_pool_dram',
     'data.overlay_busy (needs UI/OSD setting-page flag analysis on Z50)',
@@ -214,7 +213,7 @@ def z50_c260() -> CameraProfile:
             ipi_handler=0x100527A8,         # byte-for-byte identical ARM handler & ptr @ 0x10051BD8
             imu_success=0x101B0198,         # verified from imu_tick disassembly
             imu_failure=0x101B0128,         # verified from imu_tick disassembly
-            fs_success=0x04390080,          # verified in Z50 C 2.60 (130 refs; 0x102E3830-9 & 0x102E3484; Z30 was 0x04370080!)
+            fs_success=0x04390080,          # verified in Z50 C 2.60 (130 refs; fn 0x102E3484 returns [0x102E3830]-9; Z30 was 0x04370080)
             fs_create=0x301,                # same EXPEED 6 FS create flags (verify in Unicorn/HW)
             language_key=0x1400,            # confirmed present in Z50 (4 movw r0,#0x1400 sites)
             jpeg_encode_calls=(0x100B95C8, 0x100B971A, 0x100B995C, 0x100B9ACC, 0x100B9C66),

@@ -18,9 +18,9 @@ PAGE_TABLES_LITERAL = 0x104147D0      # holds 0xC2011538
 PAGE_TABLES_RAM = 0xC2011538
 TAB_BAR_GROUP = 2
 TAB_BAR_PAGE_INDEX = 1
-TAB_BAR_PARENT_RAM = 0xC183770C
-TAB_BAR_RAM = 0xC1837738              # 0xC183770C + 44
-TAB_META_RAM = 0xC187A378             # pointer stored inside page 1 (ROM @0x11D44D48)
+TAB_BAR_RAM = 0xC183770C              # slot 1 (id=0x10002, parent=0x0, meta ptr @+0x28 = 0xC1837734 / ROM 0x11D44D48)
+TAB_BAR_CHILD2_RAM = 0xC1837738       # slot 2 (id=0x20002, parent=0xC183770C, meta=0xC187A390, 2x2 rows — NOT tab bar)
+TAB_META_RAM = 0xC187A378             # pointer stored inside page 1 at TAB_BAR_RAM + 0x28 (ROM @0x11D44D48)
 TAB_META_ROM = 0x11D8798C             # ROM initial copy: flags, geom, layout, controls, dispatch, rows
 TAB_META_CONTROLS_ROM = 0x11118488    # 7 x 28B (IDs 0x12A4..0x12AA, icon sets 0..6)
 TAB_META_GEOM_ROM = 0x112895B0
@@ -90,6 +90,14 @@ def verify_against_stock(eg_path: Path) -> None:
     assert u32(TAB_META_ROM + 16) == TAB_META_DISPATCH_ROM
     assert u32(TAB_META_DISPATCH_ROM + SETUP_TAB * 4) == SETUP_TAB_EVENTS_ROM
     assert rd(SETUP_TAB_OPEN_NOP, 2) == b'\x70\x47'  # bx lr
+    # Verify TAB_BAR_RAM (slot 1 inside scatter[0]) matches id=0x10002, parent=0, meta=TAB_META_RAM
+    s0_src, s0_dst = 0x11D0D614, 0xC1800000
+    bar_rom = s0_src + (TAB_BAR_RAM - s0_dst)
+    bar_id, bar_parent = struct.unpack('<II', rd(bar_rom, 8))
+    bar_meta = u32(bar_rom + 0x28)
+    assert bar_id == 0x10002 and bar_parent == 0 and bar_meta == TAB_META_RAM, (
+        hex(bar_id), hex(bar_parent), hex(bar_meta)
+    )
     print('[PASS] All Z50 C 2.60 menu-framework & 8th-tab anchors verified against stock EG!')
 
 

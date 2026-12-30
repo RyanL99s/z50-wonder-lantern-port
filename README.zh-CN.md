@@ -27,7 +27,7 @@
 | # | 功能 | 控制方式 | 状态 |
 | :---: | :--- | :--- | :--- |
 | 1 | 高码率录像 (`bitrate-slowmo-uncap`) | 常开（表 `0x106459CC`，512/512B 一致） | **真机 PASS**（`DSC_1495.MOV` 4K 29.97p 视频 `143,417 kbps` / 总 `144,886 kbps`，安全限 `<180 Mbps`） |
-| 2 | Wi-Fi 5 GHz (`wifi-5ghz`) | 常开（表 `0x112B6D0C` → RAM 副本） | **真机部分**（热点连通，手机显示 Wi-Fi 3 / 2.4 GHz；上游仅改国家请求表不强制切 5 GHz） |
+| 2 | Wi-Fi 5 GHz (`wifi-5ghz`) | 常开（表 `0x112B6D0C` → RAM 副本，34 槽 = 槽 0 占位 + 22 有效 + 11 保留） | **真机部分**（热点连通，手机显示 Wi-Fi 3 / 2.4 GHz；上游仅改国家请求表不强制切 5 GHz） |
 | 3 | 视频自动方向 (`video-rot`) | 常开（`0x102C4EDA` / `0x102C42FA`） | **真机 PASS**（竖拍视频电脑端自动竖屏） |
 | 4 | MTP 加速 (`mtp-fast`) | 常开（`0x1053C0DC`） | Unicorn PASS（暂未真机测） |
 | 5 | 九宫格 3×3 (`grid3x3`) | 原生 `d8` 开关（6 字节 `0x106627C2..0x1066280E`） | **真机 PASS**（原生 `d8` 显示 3×3 九宫格） |
@@ -52,7 +52,7 @@
 
 ## 三、已完成静态安全审计发现（欢迎开发者复核）
 
-1. **`ex1630_021000.bi` 不是固件更新器**：该文件（`524,290 B`，Cortex-M 向量表位于 `0x08000000`）中对 `EG1630`、`BIN`、`CRC`、`Z_50`、`UPDATE`、`FLASH` 均为 **0 命中**，是副/电源 MCU 固件。真正的更新器位于 **`EG` (`eg1630_026000.bi`) 内部**：分发表 `0x113683F0` / `0x11368550` 明确列出 `EX1630??.BIN`、`EG1630??.BIN`、`Z_50_???.BIN`，校验回调 `0x101B7EA2` / `0x101B7EA6` / `0x101B7EAA` 均为 `movs r0, #1; bx lr`。
+1. **`ex1630_021000.bi` 不是固件更新器**：该文件（`524,290 B`，Cortex-M 向量表位于 `0x08000000`）中对 `EG1630`、`BIN`、`CRC`、`Z_50`、`UPDATE`、`FLASH` 均为 **0 命中**，是副/电源 MCU 固件。真正的更新器位于 **`EG` (`eg1630_026000.bi`) 内部**：分发表 `0x11368550`（16 B 步长）为 `EX1630??.BIN` → `0x101B7EA7`、`EG1630??.BIN` → `0x101B7EA3`、`Z_50_???.BIN` → `0x0`（空指针）、`_TPT01??.BIN` → `0x101B7EAB`；三个非空回调均为 `movs r0, #1; bx lr`。
 2. **`loader_cell` 已迁至 `0xC19015F0` 并加固校验（详见 [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md)）**：
    - 从 `bodyvr + 0x3F0`（`0xC19019F0`）迁入 `th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区 `0xC1901528..0xC19015FF`（`0` 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B；注意静态无引用本身不能单独证明运行期绝对空闲）。
    - 按 `@RealCaCl2` 在 `wonder-lantern-z30#154` 的审阅建议：`build_z50_card.py` 已将 `assert` 替换为显式 `ValueError`（`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES`，`python -O` 下仍生效），保留旧哈希对照表，并补齐负向测试与 `0x5e0aec7f` ↔ `0x5710151b` 双向 `S=05` 错配拒绝测试（`python -O` 下 **`94/94` PASS**）。

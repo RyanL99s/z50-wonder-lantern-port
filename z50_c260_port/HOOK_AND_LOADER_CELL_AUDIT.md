@@ -17,10 +17,10 @@ Standard Thumb-2 copy/zero helpers:
 
 Only the entries touching or adjacent to `0xC1800000..0xC29E1000` are shown below:
 
-| Index | Kind | `dst` range | `len` | `src` | Covers `0xC19019F0`? |
+| Index | Kind | `dst` range | `len` | `src` | Covers old `0xC19019F0` / new `0xC19015F0`? |
 | :---: | :---: | :--- | :--- | :--- | :---: |
-| `scatter[0]` | `COPY` | `0xC1800000..0xC1901A00` | `0x101A00` | `0x11D0D614` | **Yes** (offset `0x1019F0`, stock value `0x00000000`) |
-| `scatter[11]` | `ZERO` | `0xC1901A00..0xC299156C` | `0x108FB6C` | `0x11E0F040` | **No** (starts `0x10` B above `0xC19019F0`) |
+| `scatter[0]` | `COPY` | `0xC1800000..0xC1901A00` | `0x101A00` | `0x11D0D614` | **Yes** (both initially `0x00000000`) |
+| `scatter[11]` | `ZERO` | `0xC1901A00..0xC299156C` | `0x108FB6C` | `0x11E0F040` | **No** (`0x10` B above old `0xC19019F0`; `0x410` B above new `0xC19015F0`) |
 | `scatter[1]` | `COPY` | `0xC29E0000..0xC29E0E4C` | `0xE4C` | `0x11E0F040` | No |
 | `scatter[2]` | `COPY` | `0xC9200000..0xC9203178` | `0x3178` | `0x11E0FEC0` | No |
 | `scatter[12]` | `ZERO` | `0xC9203178..0xC95C9000` | `0x3C5E88` | `0x11E13038` | No |
@@ -75,11 +75,13 @@ Because `resident_id = crc32(b'WL-Z50-C260-v2.5' + u32le(loader_cell))`, `EG1630
 
 Every entry below matches unmodified `eg1630_026000.bi` byte-for-byte (`build_z50_card.py` fails immediately if any byte differs). All Thumb return addresses carry the `| 1` interworking bit when branched via `bx`/`ldr pc`.
 
-### 2.1 Resident loader edit (`EG163026.BIN`, 1 edit)
+### 2.1 Resident loader edit (`EG163026.BIN`, 1 code edit + CRC-16 footer)
 
 | Name | Address | Len | Expected original bytes | Displaced instructions | Stub / Replacement | Resume / exit points |
 | :--- | :--- | :---: | :--- | :--- | :--- | :--- |
 | `card-loader IMU trigger` | `0x101B0190` | 8 B | `fff781fc0128c7d1` | `bl #0x101afa96; cmp r0, #1; bne #0x101b0128` | `ldr.w pc, [pc, #0]; .word 0x11E13539` (`stub \| 1`) | Match: `0x101B0198`; Fail: `0x101B0128` |
+
+*(Plus the old stock CRC-16 placeholder at `0x11E13038` is zeroed `93c5 -> 0000`, and a new CRC-16 is appended at EOF `0x11E143E8`.)*
 
 ### 2.2 SD-card code hooks (`Z50/WL.PATCH`, 12 code hooks, `LINK_BASE = 0x20000000`)
 
