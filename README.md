@@ -14,7 +14,9 @@
 
 ---
 
-## Status Summary (16 / 37 Implemented, 94 / 94 Unicorn Tests Passed, Single-Unit HW Smoke Test)
+## Status Summary (16 / 37 Packaged, 94 / 94 Unicorn Tests Passed, Single-Unit HW Smoke Test)
+
+“Packaged” does not mean hardware-verified. Six features passed on one camera; others are partial, failed, slow, or not yet tested on hardware.
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
