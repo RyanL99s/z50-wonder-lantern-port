@@ -582,10 +582,18 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         push.w {{r4-r8, lr}}; movs r6, #1; mov r5, r0; movs r1, #0;
         {c('r12', (Z50_JPEG + 10) | 1)} bx r12;
 
+        // jp_process 120-byte stack frame (push 40 B + sub sp 120 B = 160 B, AAPCS 8-byte aligned):
+        //   [sp+0..24]   : y_buf, c_buf, y_stride, c_stride, w, h, fmt
+        //   [sp+28..44]  : soft_mode, lut_ptr, info_ptr, grain_mode, stamp_mode
+        //   [sp+48..63]  : pass scratch (lut: kw_ptr/y_ptr/c_ptr/rng; stamp: 15B text 'YY MM DD HH:MM)
+        //   [sp+64]      : cache_mask (0=stamp-only, 1=Y-only, 3=Y+CbCr)
+        //   [sp+68..108] : pass scratch (lut cache/acc/RGBoff/y_end/y_idx; grain b32; stamp ox/oy)
+        //   [sp+112]     : dedup_active guard (isolated from ALL pass scratch!)
+        //   [sp+116]     : reserved (8-byte alignment pad)
         jp_process:
         push {{r4-r11, r12, lr}};
-        sub sp, #112;
-        movs r5, #0; str r5, [sp, #60];
+        sub sp, #120;
+        movs r5, #0; str r5, [sp, #112];
         mov r4, r0;
         str r1, [sp, #36];
         ldrb r0, [r4, #0]; cmp r0, #1; beq jp_fmt_ok; cmp r0, #2; bne jp_done;
@@ -603,8 +611,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r0', stamp_mode_addr)} ldr r0, [r0]; str r0, [sp, #44];
 
         // Deduplicate back-to-back calls on the exact same (y_buf, w, h) within 500 ms.
-        // Guarded by [sp, #60] = 1 (active) so early exits never pollute the table.
-        movs r0, #0; str r0, [sp, #60];
+        // Guarded by [sp, #112] = 1 (active) so early exits never pollute the table.
+        movs r0, #0; str r0, [sp, #112];
         {c('r0', Z50_JP_MS_CLOCK)} ldr r6, [r0];
         ldr r7, [sp, #0];
         ldr r8, [sp, #16]; ldr r9, [sp, #20]; orr r8, r8, r9, lsl #16;
@@ -620,7 +628,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         movw r9, #500; cmp r3, r9; blo jp_done;
         jp_dd_next: adds r1, #1; b jp_dd_chk;
         jp_dd_miss:
-        movs r0, #1; str r0, [sp, #60];
+        movs r0, #1; str r0, [sp, #112];
 
         // Plane-selective cache invalidate:
         //   - stamp-only (soft=lut=grain=0): mask=0 (stamp handles its own 7*scale Y+CbCr rows)
@@ -698,7 +706,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_gr_ok: subs r0, #1; lsls r0, r0, #9;
         {c('r1', grain_kw_addr)} add r1, r1, r0;
         lut_gr_set: str r1, [sp, #48];
-        {c('r0', 0x6D2B79F5)} str r0, [sp, #60];
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r0, [r0];
+        {c('r1', 0x6D2B79F5)} eors r0, r0, r1; it eq; moveq r0, r1;
+        str r0, [sp, #60];
         mvn r0, #0; str r0, [sp, #68];  // invalid 24-bit cache key
         movs r5, #0; str r5, [sp, #108];
         ldr r0, [sp, #24]; cmp r0, #2; beq lut_nv12_row;
@@ -928,7 +938,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r8', 0x80808080)}
         {c('r12', 0x10101010)}
         {c('r3', 0xEFEFEFEF)}
-        {c('r9', 0x6D2B79F5)}
+        {c('r9', Z50_JP_MS_CLOCK)} ldr r9, [r9];
+        {c('r0', 0x6D2B79F5)} eors r9, r9, r0; it eq; moveq r9, r0;
         movs r5, #0;
         gr_y:
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
@@ -1109,7 +1120,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r1, [sp, #64]; cmp r1, #0; beq jp_done;
         {c('r0', Z50_CACHE_CLN | 1)} bl jp_cache_rows;
         jp_done:
-        ldr r0, [sp, #60]; cmp r0, #1; bne jp_ret;
+        ldr r0, [sp, #112]; cmp r0, #1; bne jp_ret;
         {c('r3', jp_dedup_idx)} ldr r4, [r3]; and r4, r4, #3; adds r5, r4, #1; str r5, [r3];
         {c('r5', jp_dedup_tbl)} lsls r4, r4, #4; add r4, r5, r4;
         ldr r5, [sp, #0]; str r5, [r4, #0];
@@ -1117,7 +1128,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r1', Z50_JP_MS_CLOCK)} ldr r1, [r1]; str r1, [r4, #8];
         movs r5, #1; str r5, [r4, #12];
         jp_ret:
-        add sp, #112;
+        add sp, #120;
         pop {{r4-r11, r12, pc}};
 
         // r0 = cache fn, r1 = plane mask (bit0=Y, bit1=CbCr)
@@ -1211,7 +1222,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcbc_loop;
         jcbc_done: pop {{r4-r8, pc}};
     ''')
-    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4608)
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4864)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
     plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
 

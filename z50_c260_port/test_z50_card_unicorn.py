@@ -902,6 +902,40 @@ def main() -> int:
     y_dd3, _ = _run_jpeg(list(y_dd1), [128] * (96 * 4), 96, 4, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=600)
     check('jpeg_encode dedup skips duplicate (y_buf,w,h) within 500ms, runs fresh after 600ms',
           y_dd2 == y_dd1 and y_dd3 != y_dd1)
+    # Distinct-ms grain seed check: two shots at different timestamps produce different noise patterns.
+    y_gs1, _ = _run_jpeg([128] * (96 * 4), [128] * (96 * 4), 96, 4, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=1000)
+    y_gs2, _ = _run_jpeg([128] * (96 * 4), [128] * (96 * 4), 96, 4, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=1007)
+    check('film-grain PRNG seed mixes ms_clock (different timestamps yield distinct grain)',
+          y_gs1 != y_gs2)
+    # LUT dedup regression (guard [sp,#112] must NOT be clobbered by LUT PRNG [sp,#60]!):
+    sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 2))
+    sim2.uc.mem_write(st2, struct.pack('<I', 0))
+    _lut_inv_cnt = [0]
+    _cur_inv = sim2.stubs[0x101DB04C]
+    sim2.stubs[0x101DB04C] = lambda: (_lut_inv_cnt.__setitem__(0, _lut_inv_cnt[0] + 1), _cur_inv())
+    y_ld1, c_ld1 = _run_jpeg([76] * 16, [85, 255] * 8, 16, 1, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=1000)
+    inv_after_1 = _lut_inv_cnt[0]
+    y_ld2, c_ld2 = _run_jpeg(list(y_ld1), list(c_ld1), 16, 1, 1, 0x100B971A + 5, r4_ctx=cap_ctx_a, dt_ms=100)
+    inv_after_2 = _lut_inv_cnt[0]
+    check('photo-lut+grain dedup skips duplicate within 500ms (guard [sp,#112] not clobbered)',
+          inv_after_1 > 0 and inv_after_2 == inv_after_1 and y_ld2 == y_ld1 and c_ld2 == c_ld1,
+          f'inv={inv_after_1}->{inv_after_2}')
+    # STAMP=2 dedup regression (15B 'YY MM DD HH:MM at [sp,#48..62] must NOT clobber guard [sp,#112]!):
+    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
+    sim2.uc.mem_write(st2, struct.pack('<I', 2))
+    _st2_ctx, _st2_info, _st2_date = 0xC6220000, 0xC6220100, 0xC6221000
+    sim2.uc.mem_write(_st2_ctx + 0x3AC, struct.pack('<I', _st2_info))
+    sim2.uc.mem_write(_st2_info + 0x2538, struct.pack('<HBBBB', 2026, 12, 31, 7, 45))
+    _lut_inv_cnt[0] = 0
+    y_st1, c_st1 = _run_jpeg([128] * (320 * 16), [128] * (320 * 16), 320, 16, 1, 0x100B95C8 + 5, r4_ctx=_st2_ctx, dt_ms=1000)
+    st_inv_1 = _lut_inv_cnt[0]
+    y_st2, c_st2 = _run_jpeg(list(y_st1), list(c_st1), 320, 16, 1, 0x100B971A + 5, r4_ctx=_st2_ctx, dt_ms=100)
+    st_inv_2 = _lut_inv_cnt[0]
+    check('STAMP=2 (15B text) dedup skips duplicate within 500ms (guard [sp,#112] not clobbered)',
+          st_inv_1 > 0 and st_inv_2 == st_inv_1 and y_st2 == y_st1 and c_st2 == c_st1,
+          f'inv={st_inv_1}->{st_inv_2}')
     sim2.stubs[0x101DB04C], sim2.stubs[0x101DB010] = _old_inv, _old_cln
 
     # --- Test 19: iso-double-click real Thumb-2 execution ---
