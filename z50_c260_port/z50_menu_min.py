@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 """Minimal v1 Nikon Z50 (C 2.60) 8th-tab in-camera menu (English ASCII).
 
-Exposes 3 camera-verified toggles inside a new 8th tab ("WL") on the stock
-Z50 menu tab bar, with live RAM updates and A:\\Z50\\WL.CFG persistence:
-  - Row 0: Date Stamp  (Off / Date / Date+Time -> stamp_mode_addr)
-  - Row 1: Red Night   (Off / 1 / 2 / 3        -> rn_mode_addr)
+Exposes 5 toggles inside a new 8th tab ("WL") on the stock Z50 menu tab bar,
+with live RAM updates and A:\\Z50\\WL.CFG (WLC2, 12 B) persistence:
+  - Row 0: Date Stamp  (Off / Date / Date+Time   -> stamp_mode_addr)
+  - Row 1: Red Night   (Off / 1 / 2 / 3          -> rn_mode_addr)
   - Row 2: Starlight   (Off / 1/15s / 1/8s / 1/4s -> star_mode_addr)
+  - Row 3: Film Grain  (Off / 1 / 2 / 3          -> grain_mode_addr)
+  - Row 4: Soft Focus  (Off / 1 / 2 / 3          -> soft_mode_addr)
 
 Design & safety:
   - Runs purely inside SD-card Z50/WL.PATCH (NO reflash of EG163026.BIN).
@@ -46,7 +48,7 @@ SETUP_PAGE = 0x190                 # Stock Setup menu page index
 SETUP_PAGE_OBJ = 0xC183BBA0        # Stock page 0x190 RAM object
 SETUP_TAB_TERMINATOR = 0x307       # Index 98 in 0x1111A34C (99 entries x 16 B)
 ROOT_CONTROL_ID = 0x12CD           # Verified 0 occurrences in stock eg1630_026000.bi
-ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0)  # Used only inside our private ROOT_PAGE meta
+ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0, 0x12D1, 0x12D2)  # Private to ROOT_PAGE meta
 SPARE_ICON_SET = 8                 # 0xEA1 x 6 (already in stock ICON_SETS @ 0x10655BA0)
 TAB_ICON = 0x254                   # Fallback icon ID stored at control +0 (matches Setup tab)
 
@@ -93,17 +95,20 @@ Z50_FD_CLOSE = 0x1029247E
 Z50_FD_WRITE = 0x102924FA
 
 CFG_PATH = b'A:\\Z50\\WL.CFG\0'
-CFG_MAGIC = 0x31434C57  # b'WLC1' little-endian
-CFG_SIZE = 8            # magic(4) + stamp(1) + rn(1) + star(1) + reserved(1)
+CFG_MAGIC = 0x32434C57  # b'WLC2' little-endian
+CFG_SIZE = 12           # magic(4) + stamp(1) + rn(1) + star(1) + grain(1) + soft(1) + reserved(3)
 
 MENU_OUT_DIR = ROOT / 'output' / 'z50_card_menu_test'
 
-# ASCII UI strings (English, minimal v1)
+# ASCII UI strings (English, minimal v1, 5 rows)
 ROW_SPECS = (
     ('Date Stamp', ('Off', 'Date', 'Date+Time'), 2),
     ('Red Night', ('Off', '1', '2', '3'), 3),
     ('Starlight', ('Off', '1/15s', '1/8s', '1/4s'), 3),
+    ('Film Grain', ('Off', '1', '2', '3'), 3),
+    ('Soft Focus', ('Off', '1', '2', '3'), 3),
 )
+ROW_COUNT = len(ROW_SPECS)
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -143,6 +148,8 @@ def add_menu_min(plan, info: dict) -> dict:
     stamp_addr = int(info['date_stamp']['mode_word'], 16)
     rn_addr = int(info['red_night']['mode_word'], 16)
     star_addr = int(info['starlight']['mode_word'], 16)
+    grain_addr = int(info['film_grain']['mode_word'], 16)
+    soft_addr = int(info['soft_focus']['mode_word'], 16)
 
     # --- 1. Persistent state cells & string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
@@ -157,31 +164,33 @@ def add_menu_min(plan, info: dict) -> dict:
     for vlist in row_values:
         padded = list(vlist) + [vlist[0]] * (4 - len(vlist))
         val_ptrs.append(plan.alloc(struct.pack('<4I', *padded)))
-    label_ptrs_tbl = plan.alloc(struct.pack('<3I', *row_labels))
-    val_tbl_ptrs = plan.alloc(struct.pack('<3I', *val_ptrs))
-    mode_addrs_tbl = plan.alloc(struct.pack('<3I', stamp_addr, rn_addr, star_addr))
-    mode_max_tbl = plan.alloc(struct.pack('<4B', 2, 3, 3, 0))  # inclusive max per row
+    label_ptrs_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}I', *row_labels))
+    val_tbl_ptrs = plan.alloc(struct.pack(f'<{ROW_COUNT}I', *val_ptrs))
+    mode_addrs_tbl = plan.alloc(struct.pack(
+        f'<{ROW_COUNT}I', stamp_addr, rn_addr, star_addr, grain_addr, soft_addr
+    ))
+    mode_max_tbl = plan.alloc(struct.pack('<8B', 2, 3, 3, 3, 3, 0, 0, 0))  # inclusive max per row
 
     # Optional RAM snapshot of last rendered row text pointers (for easy debugging & Unicorn inspection)
     render_state = plan.alloc(bytes(16))  # [last_row, last_label_ptr, last_val_ptr, last_val_idx]
 
-    # --- 2. Build custom ROOT_PAGE (0x3A5) object, callbacks, geometry, controls, meta ---
+    # --- 2. Build custom ROOT_PAGE (0x3B0) object, callbacks, geometry, controls, meta ---
     setup_p_rom = 0x11D0D614 + (SETUP_PAGE_OBJ - 0xC1800000)
     setup_cb_rom = im.words(setup_p_rom + 16, 1)[0]
     root_cb = plan.alloc(im.read(setup_cb_rom, 20))
-    root_boxes = plan.alloc(struct.pack('<12h',
-                                        72, 62, 702, 110,
-                                        72, 114, 702, 162,
-                                        72, 166, 702, 214))
-    root_labels_g = plan.alloc(struct.pack('<12h',
-                                           78, 66, 460, 106,
-                                           78, 118, 460, 158,
-                                           78, 170, 460, 210))
-    root_values_g = plan.alloc(struct.pack('<12h',
-                                           470, 62, 702, 110,
-                                           470, 114, 702, 162,
-                                           470, 166, 702, 214))
-    root_geom = plan.alloc(struct.pack('<4I', 3, root_boxes, root_labels_g, root_values_g))
+    root_boxes = plan.alloc(struct.pack(
+        f'<{ROW_COUNT * 4}h',
+        *[v for i in range(ROW_COUNT) for v in (72, 62 + i * 52, 702, 110 + i * 52)],
+    ))
+    root_labels_g = plan.alloc(struct.pack(
+        f'<{ROW_COUNT * 4}h',
+        *[v for i in range(ROW_COUNT) for v in (78, 66 + i * 52, 460, 106 + i * 52)],
+    ))
+    root_values_g = plan.alloc(struct.pack(
+        f'<{ROW_COUNT * 4}h',
+        *[v for i in range(ROW_COUNT) for v in (470, 62 + i * 52, 702, 110 + i * 52)],
+    ))
+    root_geom = plan.alloc(struct.pack('<4I', ROW_COUNT, root_boxes, root_labels_g, root_values_g))
     root_ctrls = bytearray()
     for i, cid in enumerate(ROW_CONTROL_IDS):
         root_ctrls.extend(struct.pack('<7I', 0, 0xFFFF, 0xFFFF, 0, 2, i, cid))
@@ -202,15 +211,17 @@ def add_menu_min(plan, info: dict) -> dict:
     )
     root_ev_tbl = plan.alloc(struct.pack(f'<{len(row_ev_entries) * 4}I',
                                          *[w for entry in row_ev_entries for w in entry]))
-    root_dispatch = plan.alloc(struct.pack('<3I', root_ev_tbl, root_ev_tbl, root_ev_tbl))
-    root_meta = plan.alloc(struct.pack('<7I', 0x1002, root_geom, 0, root_ctrls_addr, root_dispatch, (3 << 16) | 3, 0))
+    root_dispatch = plan.alloc(struct.pack(f'<{ROW_COUNT}I', *([root_ev_tbl] * ROW_COUNT)))
+    root_meta = plan.alloc(struct.pack(
+        '<7I', 0x1002, root_geom, 0, root_ctrls_addr, root_dispatch, (ROW_COUNT << 16) | ROW_COUNT, 0
+    ))
     root_page_obj = plan.alloc(struct.pack(
         '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
     ))
 
     # Reserve code stubs
-    load_cfg = plan.alloc(bytes(224))
-    save_cfg = plan.alloc(bytes(208))
+    load_cfg = plan.alloc(bytes(288))
+    save_cfg = plan.alloc(bytes(256))
     cycle_row = plan.alloc(bytes(144))
     format_row = plan.alloc(bytes(112))
     open_root = plan.alloc(bytes(32))
@@ -221,15 +232,15 @@ def add_menu_min(plan, info: dict) -> dict:
     restore_after = plan.alloc(bytes(96))
     restore_wrap = plan.alloc(bytes(48))
 
-    # --- 4. Assemble WL.CFG load/save ---
+    # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
     # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
     plan.put(load_cfg, assemble(f'''
-        push {{r4-r6, lr}}; sub sp, #64;
+        push {{r4-r6, lr}}; sub sp, #68;
         mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
         mov r0, sp; movs r1, #0; movs r2, #0; {_n(Z50_OPEN)}
         {constant("r1", Z50_FS_OK)} cmp r0, r1; bne lc_done;
-        movs r0, #0; str r0, [sp, #48]; str r0, [sp, #52]; str r0, [sp, #56];
+        movs r0, #0; str r0, [sp, #48]; str r0, [sp, #52]; str r0, [sp, #56]; str r0, [sp, #60];
         mov r0, sp; add r1, sp, #52; movs r2, #{CFG_SIZE}; add r3, sp, #48; {_n(Z50_READ)}
         mov r4, r0; mov r0, sp; {_n(Z50_CLOSE)}
         {constant("r1", Z50_FS_OK)} cmp r4, r1; bne lc_done;
@@ -237,18 +248,22 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr r0, [sp, #52]; {constant("r1", CFG_MAGIC)} cmp r0, r1; bne lc_done;
         ldrb r0, [sp, #56]; cmp r0, #2; bhi lc_r1; {constant("r4", stamp_addr)} str r0, [r4];
         lc_r1: ldrb r0, [sp, #57]; cmp r0, #3; bhi lc_r2; {constant("r4", rn_addr)} str r0, [r4];
-        lc_r2: ldrb r0, [sp, #58]; cmp r0, #3; bhi lc_done; {constant("r4", star_addr)} str r0, [r4];
-        lc_done: movs r0, #1; add sp, #64; pop {{r4-r6, pc}};
-    ''', load_cfg, 224))
+        lc_r2: ldrb r0, [sp, #58]; cmp r0, #3; bhi lc_r3; {constant("r4", star_addr)} str r0, [r4];
+        lc_r3: ldrb r0, [sp, #59]; cmp r0, #3; bhi lc_r4; {constant("r4", grain_addr)} str r0, [r4];
+        lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_done; {constant("r4", soft_addr)} str r0, [r4];
+        lc_done: movs r0, #1; add sp, #68; pop {{r4-r6, pc}};
+    ''', load_cfg, 288))
 
     # save_cfg() -> r0 = 1 on success, 0 on failure
     plan.put(save_cfg, assemble(f'''
-        push {{r4-r6, lr}}; sub sp, #64;
+        push {{r4-r6, lr}}; sub sp, #68;
         {constant("r0", CFG_MAGIC)} str r0, [sp, #52];
         {constant("r4", stamp_addr)} ldr r0, [r4]; strb r0, [sp, #56];
         {constant("r4", rn_addr)} ldr r0, [r4]; strb r0, [sp, #57];
         {constant("r4", star_addr)} ldr r0, [r4]; strb r0, [sp, #58];
-        movs r0, #0; strb r0, [sp, #59];
+        {constant("r4", grain_addr)} ldr r0, [r4]; strb r0, [sp, #59];
+        {constant("r4", soft_addr)} ldr r0, [r4]; strb r0, [sp, #60];
+        movs r0, #0; strb r0, [sp, #61]; strh r0, [sp, #62];
         mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
         mov r0, sp; {constant("r1", Z50_FS_CREATE)} movs r2, #0; {_n(Z50_OPEN)}
@@ -260,14 +275,14 @@ def add_menu_min(plan, info: dict) -> dict:
         movs r0, #1; b sc_ret;
         sc_fail: ldr r0, [sp, #8]; cmp r0, #0; blt sc_zero; {_n(Z50_FD_CLOSE)}
         sc_zero: movs r0, #0;
-        sc_ret: add sp, #64; pop {{r4-r6, pc}};
-    ''', save_cfg, 208))
+        sc_ret: add sp, #68; pop {{r4-r6, pc}};
+    ''', save_cfg, 256))
 
     # --- 5. Row helpers: cycle_row(r0=row, r1=delta) & format_row(r0=row) ---
     # cycle_row updates live mode word mod (max+1), persists WL.CFG, returns new value.
     plan.put(cycle_row, assemble(f'''
         push {{r4-r6, lr}};
-        cmp r0, #3; bhs cr_bad;
+        cmp r0, #{ROW_COUNT}; bhs cr_bad;
         mov r4, r0; mov r5, r1;
         {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
         {constant("r2", mode_max_tbl)} ldrb r3, [r2, r4]; adds r3, r3, #1;
@@ -284,7 +299,7 @@ def add_menu_min(plan, info: dict) -> dict:
     # format_row(r0=row) -> r0=label_cstr, r1=value_cstr, r2=cur_val (0 if out of range)
     plan.put(format_row, assemble(f'''
         push {{r4-r5, lr}};
-        cmp r0, #3; bhs fr_bad;
+        cmp r0, #{ROW_COUNT}; bhs fr_bad;
         mov r4, r0;
         {constant("r2", mode_addrs_tbl)} ldr r2, [r2, r4, lsl #2]; ldr r2, [r2];
         {constant("r3", mode_max_tbl)} ldrb r3, [r3, r4];
@@ -355,7 +370,7 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r12", cycle_row | 1)} blx r12;
         ldrh r1, [r4, #2]; movs r0, #2;
         {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
-        cmp r5, #3; bhs rt_ret;
+        cmp r5, #{ROW_COUNT}; bhs rt_ret;
         ldr r0, [r4, #40]; ldr r0, [r0, #12];
         movs r1, #28; mla r0, r5, r1, r0; ldr r1, [r0, #24];
         mov r0, r4;
@@ -478,7 +493,7 @@ def add_menu_min(plan, info: dict) -> dict:
         last_tab_cell=hex(last_tab_cell),
         render_state=hex(render_state),
         cfg_path='A:\\Z50\\WL.CFG',
-        cfg_magic='WLC1',
+        cfg_magic='WLC2',
         cfg_size=CFG_SIZE,
         functions=dict(
             load_cfg=hex(load_cfg),
@@ -500,7 +515,7 @@ def add_menu_min(plan, info: dict) -> dict:
             ui_post_draw=hex(UI_POST_DRAW),
         ),
         rows=[lbl for lbl, _, _ in ROW_SPECS],
-        mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr)],
+        mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr), hex(grain_addr), hex(soft_addr)],
         new_geometry=hex(new_geometry),
         new_controls=hex(new_controls),
         new_dispatch=hex(new_dispatch),

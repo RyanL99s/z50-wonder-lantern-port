@@ -190,6 +190,8 @@ def main() -> int:
         (0, 'Date Stamp', 'Off'),
         (1, 'Red Night', 'Off'),
         (2, 'Starlight', 'Off'),
+        (3, 'Film Grain', 'Off'),
+        (4, 'Soft Focus', 'Off'),
     ]
     for row_i, elbl, eval_s in expected_init:
         rendered.clear()
@@ -212,12 +214,12 @@ def main() -> int:
     check('ROW_RENDER passes non-root page transparently to stock resume',
           rr_hit[0] and rc_stk == 0x99)
 
-    # --- 10. cycle_row(+1/-1) live updates, wrap-around & WL.CFG save ---
+    # --- 10. cycle_row(+1/-1) live updates, wrap-around & WL.CFG (WLC2, 12 B) save ---
     cycle_fn = reloc(minfo['functions']['cycle_row'])
-    stamp_a, rn_a, star_a = (reloc(x) for x in minfo['mode_addrs'])
+    mode_addrs_rel = tuple(reloc(x) for x in minfo['mode_addrs'])
 
     def _modes():
-        return tuple(struct.unpack('<I', sim.uc.mem_read(a, 4))[0] for a in (stamp_a, rn_a, star_a))
+        return tuple(struct.unpack('<I', sim.uc.mem_read(a, 4))[0] for a in mode_addrs_rel)
 
     # Row 0: 0 -> 1 -> 2 -> 0 -> 2 (wrap both ways)
     r0a = sim.call_thumb(cycle_fn, r0=0, r1=1)
@@ -225,14 +227,18 @@ def main() -> int:
     r0c = sim.call_thumb(cycle_fn, r0=0, r1=1)
     r0d = sim.call_thumb(cycle_fn, r0=0, r1=-1)
     check('cycle_row(Date Stamp) wraps 0->1->2->0->2', (r0a, r0b, r0c, r0d) == (1, 2, 0, 2))
-    # Row 1: 0 -> 1 -> 2 -> 3
+    # Row 1: 0 -> 3; Row 2: 0 -> 1; Row 3 (Film Grain): 0 -> 3; Row 4 (Soft Focus): 0 -> 2
     for _ in range(3):
         sim.call_thumb(cycle_fn, r0=1, r1=1)
-    # Row 2: 0 -> 1
     sim.call_thumb(cycle_fn, r0=2, r1=1)
+    for _ in range(3):
+        sim.call_thumb(cycle_fn, r0=3, r1=1)
+    sim.call_thumb(cycle_fn, r0=4, r1=1)
+    sim.call_thumb(cycle_fn, r0=4, r1=1)
     cfg_bytes = bytes(sim.vfs.get('A:\\Z50\\WL.CFG', b''))
-    check('cycle_row updates live mode words & saves 8B WLC1 WL.CFG',
-          _modes() == (2, 3, 1) and cfg_bytes == struct.pack('<IBBBB', mm.CFG_MAGIC, 2, 3, 1, 0),
+    check('cycle_row updates live mode words & saves 12B WLC2 WL.CFG',
+          _modes() == (2, 3, 1, 3, 2)
+          and cfg_bytes == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 2, 3, 1, 3, 2, 0, 0, 0),
           f'modes={_modes()} cfg={cfg_bytes.hex()}')
 
     # Confirm ROW_RENDER reflects new live values
@@ -242,10 +248,18 @@ def main() -> int:
     rendered.clear()
     sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=2, r2=0)
     rendered_r2 = list(rendered)
-    check('ROW_RENDER reflects updated live values (Date+Time, 1/8s? -> 1/15s)',
+    rendered.clear()
+    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=3, r2=0)
+    rendered_r3 = list(rendered)
+    rendered.clear()
+    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=4, r2=0)
+    rendered_r4 = list(rendered)
+    check('ROW_RENDER reflects updated live values (Date+Time, 1/15s, Grain=3, Soft=2)',
           rendered_r0 == [(0, 'Date Stamp'), (1, 'Date+Time')]
-          and rendered_r2 == [(0, 'Starlight'), (1, '1/15s')],
-          f'r0={rendered_r0} r2={rendered_r2}')
+          and rendered_r2 == [(0, 'Starlight'), (1, '1/15s')]
+          and rendered_r3 == [(0, 'Film Grain'), (1, '3')]
+          and rendered_r4 == [(0, 'Soft Focus'), (1, '2')],
+          f'r0={rendered_r0} r2={rendered_r2} r3={rendered_r3} r4={rendered_r4}')
 
     # --- 11. Cold-boot reload: WL.CFG overrides .ON defaults ---
     sim_re = tbase.Z50Sim(eg, report, {
@@ -253,6 +267,8 @@ def main() -> int:
         'A:\\Z50\\STAMP.ON': b'1',
         'A:\\Z50\\REDNIGHT.ON': b'1',
         'A:\\Z50\\STAR.ON': b'3',
+        'A:\\Z50\\GRAIN.ON': b'1',
+        'A:\\Z50\\SOFT.ON': b'1',
         'A:\\Z50\\WL.CFG': cfg_bytes,
     })
     cell_re, log_re = sim_re.run_loader_ticks(12)
@@ -261,8 +277,8 @@ def main() -> int:
         struct.unpack('<I', sim_re.uc.mem_read(int(x, 16) + d_re, 4))[0]
         for x in minfo['mode_addrs']
     )
-    check('Boot reload applies WL.CFG (2,3,1) over .ON defaults (1,1,3)',
-          'S=01' in log_re and modes_re == (2, 3, 1), f'modes={modes_re}')
+    check('Boot reload applies WL.CFG (2,3,1,3,2) over .ON defaults (1,1,3,1,1)',
+          'S=01' in log_re and modes_re == (2, 3, 1, 3, 2), f'modes={modes_re}')
 
     # --- 12. Corrupt WL.CFG leaves .ON defaults untouched ---
     sim_bad = tbase.Z50Sim(eg, report, {
@@ -270,7 +286,9 @@ def main() -> int:
         'A:\\Z50\\STAMP.ON': b'1',
         'A:\\Z50\\REDNIGHT.ON': b'2',
         'A:\\Z50\\STAR.ON': b'2',
-        'A:\\Z50\\WL.CFG': b'BAD!\x02\x03\x01\x00',
+        'A:\\Z50\\GRAIN.ON': b'2',
+        'A:\\Z50\\SOFT.ON': b'1',
+        'A:\\Z50\\WL.CFG': b'BAD!\x02\x03\x01\x03\x02\x00\x00\x00',
     })
     cell_b, log_b = sim_bad.run_loader_ticks(12)
     d_b = ((cell_b >> 16) << 16) - link_base
@@ -278,8 +296,8 @@ def main() -> int:
         struct.unpack('<I', sim_bad.uc.mem_read(int(x, 16) + d_b, 4))[0]
         for x in minfo['mode_addrs']
     )
-    check('Corrupt WL.CFG (BAD!) ignored; .ON defaults (1,2,2) preserved',
-          'S=01' in log_b and modes_b == (1, 2, 2), f'modes={modes_b}')
+    check('Corrupt WL.CFG (BAD!) ignored; .ON defaults (1,2,2,2,1) preserved',
+          'S=01' in log_b and modes_b == (1, 2, 2, 2, 1), f'modes={modes_b}')
 
     # --- 13. ROUTE_FN hook: interactive key events & stock passthrough ---
     # Fresh instance at (0,0,0) to verify Left/Right/OK/Sub-OK/Touch-UP via real ROUTE_FN entry
@@ -294,11 +312,11 @@ def main() -> int:
     def _rt_modes():
         return tuple(struct.unpack('<I', sim_rt.uc.mem_read(a, 4))[0] for a in rt_modes_a)
 
-    # Verify root_meta.dispatch points to valid 3-row event table ending at 0x307
-    dp3 = struct.unpack('<3I', sim_rt.uc.mem_read(rt_disp, 12))
+    # Verify root_meta.dispatch points to valid 5-row event table ending at 0x307
+    dp5 = struct.unpack('<5I', sim_rt.uc.mem_read(rt_disp, 20))
     ev_last = struct.unpack('<I', sim_rt.uc.mem_read(rt_ev + 10 * 16, 4))[0]
-    check('root_meta.dispatch populated (3 rows, terminator 0x307)',
-          dp3 == (rt_ev, rt_ev, rt_ev) and ev_last == mm.SETUP_TAB_TERMINATOR, hex(ev_last))
+    check('root_meta.dispatch populated (5 rows, terminator 0x307)',
+          dp5 == (rt_ev,) * 5 and ev_last == mm.SETUP_TAB_TERMINATOR, hex(ev_last))
 
     # Mock stock redraw helpers to prove instant LCD refresh is invoked with exact ABI
     redraw_calls = []
@@ -333,17 +351,18 @@ def main() -> int:
           and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[0])] * 5,
           f'redraw={len(redraw_calls)} focus={focus_calls[-1] if focus_calls else None}')
 
-    # Row 2 (cursor = screen 1 + scroll 1 = 2, Starlight): Right -> 1, Left -> 0, Left -> 3
+    # Row 4 (cursor = screen 3 + scroll 1 = 4, Soft Focus): Right -> 1, Left -> 0, Left -> 3
     redraw_calls.clear(); focus_calls.clear()
-    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 1, 1))
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 3, 1))
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     rt_cfg = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    check('ROUTE_FN uses screen+scroll cursor (row 2), redraws CID 0x12D0 & persists WL.CFG',
-          _rt_modes() == (0, 0, 3) and rt_cfg == struct.pack('<IBBBB', mm.CFG_MAGIC, 0, 0, 3, 0)
+    check('ROUTE_FN uses screen+scroll cursor (row 4, Soft Focus), redraws CID 0x12D2 & persists WLC2 WL.CFG',
+          _rt_modes() == (0, 0, 0, 0, 3)
+          and rt_cfg == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 3, 0, 0, 0)
           and redraw_calls == [(2, mm.ROOT_PAGE)] * 3
-          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[2])] * 3,
+          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[4])] * 3,
           f'modes={_rt_modes()} cfg={rt_cfg.hex()}')
 
     # Stock passthrough on ROUTE_FN (non-root page AND Up event on root page)
