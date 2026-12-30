@@ -603,7 +603,10 @@ def main() -> int:
         sim2.uc.reg_write(UC_ARM_REG_PC, regs[5])
     sim2.stubs[0x100A9EC4] = _mock_jpeg_resume
 
-    def _run_jpeg(yb_init, cb_init, w, h, fmt, caller_lr, r4_ctx=0):
+    _jp_ms = [1000]
+    def _run_jpeg(yb_init, cb_init, w, h, fmt, caller_lr, r4_ctx=0, dt_ms=1000):
+        _jp_ms[0] += dt_ms
+        sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', _jp_ms[0]))
         args_a, desc_a, yb_a, cb_a = 0xC61FFF00, 0xC6200000, 0xC6201000, 0xC6208000
         sim2.uc.mem_write(yb_a, bytes(yb_init))
         sim2.uc.mem_write(cb_a, bytes(cb_init))
@@ -757,7 +760,9 @@ def main() -> int:
     # Odd-width (15x5, stride 16) LUT NV16 & NV12: last column x=14 converts, stride pad x=15 untouched
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
-    def _run_jpeg_strided(yb_init, cb_init, w, h, st_y, st_c, fmt):
+    def _run_jpeg_strided(yb_init, cb_init, w, h, st_y, st_c, fmt, dt_ms=1000):
+        _jp_ms[0] += dt_ms
+        sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', _jp_ms[0]))
         args_a, desc_a, yb_a, cb_a = 0xC61FFF00, 0xC6200000, 0xC6201000, 0xC6208000
         sim2.uc.mem_write(yb_a, bytes(yb_init))
         sim2.uc.mem_write(cb_a, bytes(cb_init))
@@ -868,6 +873,15 @@ def main() -> int:
     check('tetrahedral 17^3 LUT matches Python ref (0 LSB, all 6 tetrahedra)',
           max_err == 0 and len(orders_seen) == 6,
           f'max_err={max_err} orders={sorted(orders_seen)}')
+    # Dedup check: identical (y_buf, w, h) within 500 ms is skipped (prevents 2x grading & saves ~50% time!)
+    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(gr2, struct.pack('<I', 3))
+    sim2.uc.mem_write(st2, struct.pack('<I', 0))
+    y_dd1, _ = _run_jpeg([128] * (96 * 4), [128] * (96 * 4), 96, 4, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=1000)
+    y_dd2, _ = _run_jpeg(list(y_dd1), [128] * (96 * 4), 96, 4, 1, 0x100B971A + 5, r4_ctx=cap_ctx_a, dt_ms=100)
+    y_dd3, _ = _run_jpeg(list(y_dd1), [128] * (96 * 4), 96, 4, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=600)
+    check('jpeg_encode dedup skips duplicate (y_buf,w,h) within 500ms, runs fresh after 600ms',
+          y_dd2 == y_dd1 and y_dd3 != y_dd1)
     sim2.stubs[0x101DB04C], sim2.stubs[0x101DB010] = _old_inv, _old_cln
 
     # --- Test 19: iso-double-click real Thumb-2 execution ---

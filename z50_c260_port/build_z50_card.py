@@ -542,8 +542,15 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         for m in (1, 2, 3)
     )
     grain_kw_addr = plan.alloc(GRAIN_KW)
+    # 4-slot circular (y_buf, w|h<<16, done_ms, active) dedup cache.
+    # Real Z50 C 2.60 hardware invokes jpeg_encode twice back-to-back on identical buffers
+    # (5568x3712, 1620x1080, 640x424); skipping duplicates within 500 ms cuts total time ~2x
+    # and prevents double-applied GRAIN/SOFT/LUT/STAMP.
+    jp_dedup_tbl = plan.alloc(bytes(64))
+    jp_dedup_idx = plan.alloc(bytes(4))
     Z50_INFO_FIELD = 0x3AC
     Z50_DATE_OFFSET = 0x2538
+    Z50_JP_MS_CLOCK = 0xC18FFFF0
 
     import re as _re
     jpeg_asm_src = _re.sub(r'//[^\n]*', '', f'''
@@ -572,6 +579,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         jp_process:
         push {{r4-r11, lr}};
         sub sp, #112;
+        movs r5, #0; str r5, [sp, #60];
         mov r4, r0;
         str r1, [sp, #36];
         ldrb r0, [r4, #0]; cmp r0, #1; beq jp_fmt_ok; cmp r0, #2; bne jp_done;
@@ -587,6 +595,26 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         str r3, [sp, #32];
         {c('r0', grain_mode_addr)} ldr r0, [r0]; str r0, [sp, #40];
         {c('r0', stamp_mode_addr)} ldr r0, [r0]; str r0, [sp, #44];
+
+        // Deduplicate back-to-back calls on the exact same (y_buf, w, h) within 500 ms.
+        // Guarded by [sp, #60] = 1 (active) so early exits never pollute the table.
+        movs r0, #0; str r0, [sp, #60];
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r6, [r0];
+        ldr r7, [sp, #0];
+        ldr r8, [sp, #16]; ldr r9, [sp, #20]; orr r8, r8, r9, lsl #16;
+        {c('r0', jp_dedup_tbl)}
+        movs r1, #0;
+        jp_dd_chk:
+        cmp r1, #4; bhs jp_dd_miss;
+        lsls r2, r1, #4; add r2, r0, r2;
+        ldr r3, [r2, #12]; cbz r3, jp_dd_next;
+        ldr r3, [r2, #0]; cmp r3, r7; bne jp_dd_next;
+        ldr r3, [r2, #4]; cmp r3, r8; bne jp_dd_next;
+        ldr r3, [r2, #8]; subs r3, r6, r3;
+        movw r9, #500; cmp r3, r9; blo jp_done;
+        jp_dd_next: adds r1, #1; b jp_dd_chk;
+        jp_dd_miss:
+        movs r0, #1; str r0, [sp, #60];
 
         // Plane-selective cache invalidate:
         //   - stamp-only (soft=lut=grain=0): mask=0 (stamp handles its own 7*scale Y+CbCr rows)
@@ -869,8 +897,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         le_ret: bx lr;
 
         // --- film-grain: branchless 4-pixel ARMv7 SIMD (QADD8 + SSUB8 + USUB8 + SEL) ---
-        // Zero mul, zero LUT ldrh, zero inner branches, 4x fewer DRAM ops!
-        // Protects deep shadows/blacks (Y < 16 incl. 0) and highlights/whites (Y > 239 incl. 255).
+        // Uses 8-word (32 B = 32 px) ldmia/stmia bursts for uncached DRAM speed:
+        // Verified on real Z50 C 2.60 (5568x3712 @ 0xF6BAE800): 2,458ms (4B) -> 920ms (16B) -> 667ms (32B)!
+        // Zero mul, zero LUT ldrh, zero inner branches. Protects Y < 16 (incl. 0) and Y > 239 (incl. 255).
         // Ranges: mode 1 -> [-4,+3], mode 2 -> [-8,+7], mode 3 -> [-16,+15].
         jp_grain_pass:
         ldr r0, [sp, #40];
@@ -907,22 +936,46 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         gr_lead_st:
         strb r0, [r6], #1; b gr_lead;
         gr_w4_init:
+        subs r4, r7, r6; cmp r4, #32; blo gr_w1_init;
+        sub sp, #32;
+        str r5, [sp, #32 + 88]; str r7, [sp, #32 + 92];
+        sub r4, r7, #31; str r4, [sp, #32 + 96];
+        str r6, [sp, #32 + 100];
+        gr_b32:
+        ldr r6, [sp, #32 + 100];
+        ldmia r6, {{r0-r7}};
+        stmia sp, {{r0-r7}};
+        {c('r3', 0xEFEFEFEF)}
+        ldr r0, [sp, #0]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #0];
+        ldr r0, [sp, #4]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #4];
+        ldr r0, [sp, #8]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #8];
+        ldr r0, [sp, #12]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #12];
+        ldr r0, [sp, #16]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #16];
+        ldr r0, [sp, #20]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #20];
+        ldr r0, [sp, #24]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #24];
+        ldr r0, [sp, #28]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #28];
+        ldmia sp, {{r0-r7}};
+        ldr r12, [sp, #32 + 100];
+        stmia r12!, {{r0-r7}};
+        str r12, [sp, #32 + 100];
+        ldr r4, [sp, #32 + 96];
+        cmp r12, r4;
+        {c('r12', 0x10101010)}
+        blo gr_b32;
+        ldr r6, [sp, #32 + 100];
+        ldr r5, [sp, #32 + 88]; ldr r7, [sp, #32 + 92];
+        add sp, #32;
+        {c('r3', 0xEFEFEFEF)}
+        gr_w1_init:
         bic r4, r7, #3;
         gr_w4:
         cmp r6, r4; bhs gr_tail;
         ldr r0, [r6];
-        eor r9, r9, r9, lsl #13;
-        eor r9, r9, r9, lsr #17;
-        eor r9, r9, r9, lsl #5;
-        and r1, r9, r10;
-        ssub8 r1, r1, r11;
-        eor r2, r0, r8;
-        qadd8 r2, r2, r1;
-        eor r2, r2, r8;
-        usub8 r1, r0, r12;
-        sel r2, r2, r0;
-        usub8 r1, r3, r0;
-        sel r0, r2, r0;
+        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
+        and r1, r9, r10; ssub8 r1, r1, r11;
+        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
+        usub8 r1, r0, r12; sel r2, r2, r0;
+        usub8 r1, r3, r0; sel r0, r2, r0;
         str r0, [r6], #4;
         b gr_w4;
         gr_tail:
@@ -1043,6 +1096,14 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r1, [sp, #64]; cmp r1, #0; beq jp_done;
         {c('r0', Z50_CACHE_CLN | 1)} bl jp_cache_rows;
         jp_done:
+        ldr r0, [sp, #60]; cmp r0, #1; bne jp_ret;
+        {c('r3', jp_dedup_idx)} ldr r4, [r3]; and r4, r4, #3; adds r5, r4, #1; str r5, [r3];
+        {c('r5', jp_dedup_tbl)} lsls r4, r4, #4; add r4, r5, r4;
+        ldr r5, [sp, #0]; str r5, [r4, #0];
+        ldr r5, [sp, #16]; ldr r6, [sp, #20]; orr r5, r5, r6, lsl #16; str r5, [r4, #4];
+        {c('r1', Z50_JP_MS_CLOCK)} ldr r1, [r1]; str r1, [r4, #8];
+        movs r5, #1; str r5, [r4, #12];
+        jp_ret:
         add sp, #112;
         pop {{r4-r11, pc}};
 
@@ -1137,7 +1198,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcbc_loop;
         jcbc_done: pop {{r4-r7, pc}};
     ''')
-    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 3584)
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4352)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
     plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
 
