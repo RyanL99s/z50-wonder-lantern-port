@@ -84,8 +84,10 @@ def main() -> int:
     def reloc(h: str) -> int:
         return int(h, 16) + delta
 
-    check('Menu-min patch loads cleanly (S=01, E=37)',
-          'S=01' in log and 'E=00000025' in log, log)
+    check('Menu-min patch loads cleanly (S=01, E=36)',
+          'S=01' in log and 'E=00000024' in log, log)
+    check('ROW_RENDER (0x1041B72C) is NOT hooked (stock bytes preserved)',
+          bytes(sim.uc.mem_read(ma.ROW_RENDER, 8)) == bytes.fromhex('2de9ff4f8046806a'))
 
     # --- 3. Verify 8-tab RAM metadata & event table ---
     flags, geom_p, layout_p, ctrls_p, disp_p, rows, extra = struct.unpack(
@@ -172,13 +174,7 @@ def main() -> int:
           (bar_row, bar_scr) == (7, 0) and (rt_row, rt_scr) == (0, 0),
           f'bar=({bar_row},{bar_scr}) root=({rt_row},{rt_scr})')
 
-    # --- 8. open_root clears cursor ---
-    sim.uc.mem_write(root_obj + 0x16, struct.pack('<HH', 2, 1))
-    rc_or = sim.call_thumb(open_root_addr)
-    check('open_root zeroes cursor & returns 0',
-          rc_or == 0 and struct.unpack('<HH', sim.uc.mem_read(root_obj + 0x16, 4)) == (0, 0))
-
-    # --- 9. ROW_RENDER hook (ASCII labels & values + stock passthrough) ---
+    # --- 8. Verify native 0x1209 row controls & open_root populates text slots 280..290 ---
     rendered = []
     def _mock_text_ascii():
         s_ptr = sim.uc.reg_read(UC_ARM_REG_R0)
@@ -186,33 +182,40 @@ def main() -> int:
         rendered.append((slot, sim._cstr(s_ptr)))
         sim._ret(0)
     sim.stubs[ma.TEXT_ASCII_FN] = _mock_text_ascii
-    expected_init = [
-        (0, 'Date Stamp', 'Off'),
-        (1, 'Red Night', 'Off'),
-        (2, 'Starlight', 'Off'),
-        (3, 'Film Grain', 'Off'),
-        (4, 'Soft Focus', 'Off'),
-    ]
-    for row_i, elbl, eval_s in expected_init:
-        rendered.clear()
-        rc_rr = sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=row_i, r2=0)
-        check(f'ROW_RENDER row {row_i} renders "{elbl}: {eval_s}"',
-              rc_rr == 1 and rendered == [(0, elbl), (1, eval_s)], str(rendered))
+    or_redraw = []
+    or_focus = []
+    sim.stubs[mm.PAGE_SHOW_REDRAW] = lambda: (
+        or_redraw.append((sim.uc.reg_read(UC_ARM_REG_R0), sim.uc.reg_read(UC_ARM_REG_R1))),
+        sim._ret(0),
+    )
+    sim.stubs[mm.CTRL_FOCUS_DRAW] = lambda: (
+        or_focus.append((sim.uc.reg_read(UC_ARM_REG_R0), sim.uc.reg_read(UC_ARM_REG_R1))),
+        sim._ret(0),
+    )
+    rm_ptr = struct.unpack('<I', sim.uc.mem_read(root_obj + 40, 4))[0]
+    rc_ptr = struct.unpack('<I', sim.uc.mem_read(rm_ptr + 12, 4))[0]
+    c_row0 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr, 28))
+    c_row4 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr + 4 * 28, 28))
+    check('Root row controls use native ASCII flags 0x1209 & slots 281..290',
+          c_row0[0] == 281 and c_row0[4] == 0x1209 and c_row0[5] == 286 and c_row0[6] == 0x12CE
+          and c_row4[0] == 285 and c_row4[4] == 0x1209 and c_row4[5] == 290 and c_row4[6] == 0x12D2,
+          f'r0={c_row0} r4={c_row4}')
 
-    # Stock passthrough test on ROW_RENDER for non-root page
-    rr_hit = [False]
-    def _mock_rr_resume():
-        rr_hit[0] = True
-        sp = sim.uc.reg_read(UC_ARM_REG_SP)
-        # Replayed push.w {r0-r11, lr} pushed 13 words
-        regs = struct.unpack('<13I', sim.uc.mem_read(sp, 52))
-        sim.uc.reg_write(UC_ARM_REG_SP, sp + 52)
-        sim.uc.reg_write(UC_ARM_REG_R0, 0x99)
-        sim.uc.reg_write(UC_ARM_REG_PC, regs[12])
-    sim.stubs[mm.ROW_RENDER_RESUME] = _mock_rr_resume
-    rc_stk = sim.call_thumb(ma.ROW_RENDER, r0=ma.TAB_BAR_RAM, r1=0, r2=0)
-    check('ROW_RENDER passes non-root page transparently to stock resume',
-          rr_hit[0] and rc_stk == 0x99)
+    sim.uc.mem_write(root_obj + 0x16, struct.pack('<HH', 2, 1))
+    rendered.clear()
+    rc_or = sim.call_thumb(open_root_addr)
+    check('open_root zeroes cursor, redraws & focuses CID 0x12CE, returns 0',
+          rc_or == 0 and struct.unpack('<HH', sim.uc.mem_read(root_obj + 0x16, 4)) == (0, 0)
+          and or_redraw == [(2, mm.ROOT_PAGE)] and or_focus == [(root_obj, mm.ROW_CONTROL_IDS[0])])
+    check('open_root writes title (280) + 5 labels (281..285) + 5 values (286..290)',
+          rendered == [
+              (280, 'Wonder Lantern'),
+              (281, 'Date Stamp'), (286, 'Off'),
+              (282, 'Red Night'), (287, 'Off'),
+              (283, 'Starlight'), (288, 'Off'),
+              (284, 'Film Grain'), (289, 'Off'),
+              (285, 'Soft Focus'), (290, 'Off'),
+          ], str(rendered))
 
     # --- 10. cycle_row(+1/-1) live updates, wrap-around & WL.CFG (WLC2, 12 B) save ---
     cycle_fn = reloc(minfo['functions']['cycle_row'])
@@ -241,25 +244,14 @@ def main() -> int:
           and cfg_bytes == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 2, 3, 1, 3, 2, 0, 0, 0),
           f'modes={_modes()} cfg={cfg_bytes.hex()}')
 
-    # Confirm ROW_RENDER reflects new live values
+    # Confirm refresh_all reflects new live values in native text slots
     rendered.clear()
-    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=0, r2=0)
-    rendered_r0 = list(rendered)
-    rendered.clear()
-    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=2, r2=0)
-    rendered_r2 = list(rendered)
-    rendered.clear()
-    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=3, r2=0)
-    rendered_r3 = list(rendered)
-    rendered.clear()
-    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=4, r2=0)
-    rendered_r4 = list(rendered)
-    check('ROW_RENDER reflects updated live values (Date+Time, 1/15s, Grain=3, Soft=2)',
-          rendered_r0 == [(0, 'Date Stamp'), (1, 'Date+Time')]
-          and rendered_r2 == [(0, 'Starlight'), (1, '1/15s')]
-          and rendered_r3 == [(0, 'Film Grain'), (1, '3')]
-          and rendered_r4 == [(0, 'Soft Focus'), (1, '2')],
-          f'r0={rendered_r0} r2={rendered_r2} r3={rendered_r3} r4={rendered_r4}')
+    sim.call_thumb(reloc(minfo['functions']['refresh_all']))
+    check('refresh_all writes updated values to native text slots (Date+Time, 1/15s, Grain=3, Soft=2)',
+          (286, 'Date+Time') in rendered and (287, '3') in rendered
+          and (288, '1/15s') in rendered and (289, '3') in rendered
+          and (290, '2') in rendered,
+          str(rendered))
 
     # --- 11. Cold-boot reload: WL.CFG overrides .ON defaults ---
     sim_re = tbase.Z50Sim(eg, report, {
@@ -321,6 +313,7 @@ def main() -> int:
     # Mock stock redraw helpers to prove instant LCD refresh is invoked with exact ABI
     redraw_calls = []
     focus_calls = []
+    sim_rt.stubs[ma.TEXT_ASCII_FN] = lambda: sim_rt._ret(0)
     sim_rt.stubs[mm.PAGE_SHOW_REDRAW] = lambda: (
         redraw_calls.append((sim_rt.uc.reg_read(UC_ARM_REG_R0), sim_rt.uc.reg_read(UC_ARM_REG_R1))),
         sim_rt._ret(0),

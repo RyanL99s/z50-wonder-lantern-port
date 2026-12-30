@@ -14,6 +14,8 @@ Design & safety:
   - Outputs to a separate directory `output/z50_card_menu_test/` so the
     default `output/z50_card/` build and verified Desktop kit stay untouched.
   - Reuses stock spare icon set 8 (0xEA1 x 6) so IMAGE_LOOKUP is not hooked.
+  - Uses native Z50 text slots (0xC201D9C8, 300 x 12 B, high slots 280..290)
+    with flags 0x1209 (ASCII label + ASCII value) — NO ROW_RENDER hook!
   - All Z50 anchors come from verified `z50_menu_anchors.py` + stock EG checks
     (using explicit ValueError, never assert, so checks survive python -O).
 """
@@ -56,10 +58,15 @@ TAB_ICON = 0x254                   # Fallback icon ID stored at control +0 (matc
 PAGE_GET_STOCK = bytes.fromhex('072802464ff0000008d2')  # 10 B @ 0x1041468A
 PAGE_GET_RESUME = 0x10414694
 PAGE_GET_BHS = 0x104146A6
-ROW_RENDER_STOCK = bytes.fromhex('2de9ff4f8046806a')    # 8 B @ 0x1041B72C
-ROW_RENDER_RESUME = 0x1041B734
 ROUTE_STOCK = bytes.fromhex('2de9f04705000e4640f2a439')  # 12 B @ 0x10384326
 ROUTE_RESUME = 0x10384332
+
+# Native Z50 text slot IDs in 0xC201D9C8 (300 x 12 B table; high slots 280..290)
+TITLE_SLOT = 280
+LABEL_SLOTS = (281, 282, 283, 284, 285)
+VALUE_SLOTS = (286, 287, 288, 289, 290)
+TITLE_TEXT = b'Wonder Lantern\0'
+ROW_CTRL_FLAGS = 0x1209            # ASCII label + ASCII value (matches Z30 framework.py)
 
 # Verified Z50 menu event IDs (from ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
 EV_MENU_BACK = 0x242
@@ -126,8 +133,6 @@ def _verify_stock_menu_sites(im: bzc.Z50StockImage) -> None:
              'Unexpected stock RESTORE_SITE bytes')
     _require(im.read(ma.PAGE_GET, len(PAGE_GET_STOCK)) == PAGE_GET_STOCK,
              'Unexpected stock PAGE_GET bytes')
-    _require(im.read(ma.ROW_RENDER, len(ROW_RENDER_STOCK)) == ROW_RENDER_STOCK,
-             'Unexpected stock ROW_RENDER bytes')
     _require(im.read(ma.ROUTE_FN, len(ROUTE_STOCK)) == ROUTE_STOCK,
              'Unexpected stock ROUTE_FN bytes')
     _require(im.words(ma.PAGE_TABLE_LITERAL, 1)[0] == ma.PAGE_TABLE_ROM,
@@ -154,6 +159,7 @@ def add_menu_min(plan, info: dict) -> dict:
     # --- 1. Persistent state cells & string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
     cfg_path_ptr = plan.alloc(CFG_PATH)
+    title_str_ptr = plan.alloc(TITLE_TEXT)
     row_labels = [plan.alloc(lbl.encode('ascii') + b'\0') for lbl, _, _ in ROW_SPECS]
     row_values = [
         [plan.alloc(v.encode('ascii') + b'\0') for v in vals]
@@ -170,14 +176,21 @@ def add_menu_min(plan, info: dict) -> dict:
         f'<{ROW_COUNT}I', stamp_addr, rn_addr, star_addr, grain_addr, soft_addr
     ))
     mode_max_tbl = plan.alloc(struct.pack('<8B', 2, 3, 3, 3, 3, 0, 0, 0))  # inclusive max per row
+    label_slot_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}H2x', *LABEL_SLOTS))
+    value_slot_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}H2x', *VALUE_SLOTS))
 
-    # Optional RAM snapshot of last rendered row text pointers (for easy debugging & Unicorn inspection)
+    # Optional RAM snapshot of last refreshed row text pointers (for debugging & Unicorn inspection)
     render_state = plan.alloc(bytes(16))  # [last_row, last_label_ptr, last_val_ptr, last_val_idx]
 
-    # --- 2. Build custom ROOT_PAGE (0x3B0) object, callbacks, geometry, controls, meta ---
+    # --- 2. Build custom ROOT_PAGE (0x3B0) object, callbacks, geometry, layout, native 0x1209 controls, meta ---
     setup_p_rom = 0x11D0D614 + (SETUP_PAGE_OBJ - 0xC1800000)
     setup_cb_rom = im.words(setup_p_rom + 16, 1)[0]
+    setup_meta_rom = 0x11D0D614 + (im.words(setup_p_rom + 40, 1)[0] - 0xC1800000)
+    setup_layout_rom = im.words(setup_meta_rom + 8, 1)[0]
     root_cb = plan.alloc(im.read(setup_cb_rom, 20))
+    root_layout_bytes = bytearray(im.read(setup_layout_rom, 32))
+    struct.pack_into('<I', root_layout_bytes, 0, TITLE_SLOT)
+    root_layout = plan.alloc(bytes(root_layout_bytes))
     root_boxes = plan.alloc(struct.pack(
         f'<{ROW_COUNT * 4}h',
         *[v for i in range(ROW_COUNT) for v in (72, 62 + i * 52, 702, 110 + i * 52)],
@@ -193,7 +206,7 @@ def add_menu_min(plan, info: dict) -> dict:
     root_geom = plan.alloc(struct.pack('<4I', ROW_COUNT, root_boxes, root_labels_g, root_values_g))
     root_ctrls = bytearray()
     for i, cid in enumerate(ROW_CONTROL_IDS):
-        root_ctrls.extend(struct.pack('<7I', 0, 0xFFFF, 0xFFFF, 0, 2, i, cid))
+        root_ctrls.extend(struct.pack('<7I', LABEL_SLOTS[i], 0xFFFF, 0xFFFF, 0, ROW_CTRL_FLAGS, VALUE_SLOTS[i], cid))
     root_ctrls_addr = plan.alloc(bytes(root_ctrls))
     # Minimal row event table (terminated by 0x307) so stock ROUTE_FN can move cursor & MENU-back safely
     row_ev_entries = (
@@ -213,20 +226,21 @@ def add_menu_min(plan, info: dict) -> dict:
                                          *[w for entry in row_ev_entries for w in entry]))
     root_dispatch = plan.alloc(struct.pack(f'<{ROW_COUNT}I', *([root_ev_tbl] * ROW_COUNT)))
     root_meta = plan.alloc(struct.pack(
-        '<7I', 0x1002, root_geom, 0, root_ctrls_addr, root_dispatch, (ROW_COUNT << 16) | ROW_COUNT, 0
+        '<7I', 0x1002, root_geom, root_layout, root_ctrls_addr, root_dispatch, (ROW_COUNT << 16) | ROW_COUNT, 0
     ))
     root_page_obj = plan.alloc(struct.pack(
         '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
     ))
 
-    # Reserve code stubs
+    # Reserve code stubs (NO ROW_RENDER hook — stock ROW_RENDER draws native text slots!)
     load_cfg = plan.alloc(bytes(288))
     save_cfg = plan.alloc(bytes(256))
-    cycle_row = plan.alloc(bytes(144))
+    refresh_row = plan.alloc(bytes(128))
+    refresh_all = plan.alloc(bytes(96))
+    cycle_row = plan.alloc(bytes(160))
     format_row = plan.alloc(bytes(112))
-    open_root = plan.alloc(bytes(32))
+    open_root = plan.alloc(bytes(128))
     page_get_stub = plan.alloc(bytes(64))
-    row_render_stub = plan.alloc(bytes(160))
     route_stub = plan.alloc(bytes(224))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(96))
@@ -278,24 +292,7 @@ def add_menu_min(plan, info: dict) -> dict:
         sc_ret: add sp, #68; pop {{r4-r6, pc}};
     ''', save_cfg, 256))
 
-    # --- 5. Row helpers: cycle_row(r0=row, r1=delta) & format_row(r0=row) ---
-    # cycle_row updates live mode word mod (max+1), persists WL.CFG, returns new value.
-    plan.put(cycle_row, assemble(f'''
-        push {{r4-r6, lr}};
-        cmp r0, #{ROW_COUNT}; bhs cr_bad;
-        mov r4, r0; mov r5, r1;
-        {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
-        {constant("r2", mode_max_tbl)} ldrb r3, [r2, r4]; adds r3, r3, #1;
-        ldr r0, [r6];
-        adds r0, r0, r5;
-        cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
-        cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
-        cr_store: str r0, [r6]; mov r4, r0;
-        {constant("r12", save_cfg | 1)} blx r12;
-        mov r0, r4; pop {{r4-r6, pc}};
-        cr_bad: movs r0, #0; pop {{r4-r6, pc}};
-    ''', cycle_row, 144))
-
+    # --- 5. Row helpers: cycle_row, format_row, refresh_row, refresh_all ---
     # format_row(r0=row) -> r0=label_cstr, r1=value_cstr, r2=cur_val (0 if out of range)
     plan.put(format_row, assemble(f'''
         push {{r4-r5, lr}};
@@ -312,11 +309,63 @@ def add_menu_min(plan, info: dict) -> dict:
         fr_bad: movs r0, #0; movs r1, #0; movs r2, #0; pop {{r4-r5, pc}};
     ''', format_row, 112))
 
-    # --- 6. Root open handler & hooks on PAGE_GET, ROW_RENDER, STORE_SITE, RESTORE_SITE ---
+    # refresh_row(r0=row) -> writes row's ASCII label & current value into native text slots (281..290)
+    plan.put(refresh_row, assemble(f'''
+        push {{r4-r6, lr}};
+        mov r4, r0;
+        {constant("r12", format_row | 1)} blx r12;
+        cmp r0, #0; beq rf_done;
+        {constant("r5", render_state)}
+        str r4, [r5, #0]; str r0, [r5, #4]; str r1, [r5, #8]; str r2, [r5, #12];
+        mov r6, r1;
+        {constant("r1", label_slot_tbl)} ldrh r1, [r1, r4, lsl #1]; movs r2, #0;
+        {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        mov r0, r6;
+        {constant("r1", value_slot_tbl)} ldrh r1, [r1, r4, lsl #1]; movs r2, #0;
+        {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        rf_done: pop {{r4-r6, pc}};
+    ''', refresh_row, 128))
+
+    # refresh_all() -> writes title slot 280 + all 5 rows' label/value slots
+    plan.put(refresh_all, assemble(f'''
+        push {{r4, lr}};
+        {constant("r0", title_str_ptr)} {constant("r1", TITLE_SLOT)} movs r2, #0;
+        {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        movs r4, #0;
+        ra_loop:
+        cmp r4, #{ROW_COUNT}; bhs ra_end;
+        mov r0, r4; {constant("r12", refresh_row | 1)} blx r12;
+        adds r4, r4, #1; b ra_loop;
+        ra_end: pop {{r4, pc}};
+    ''', refresh_all, 96))
+
+    # cycle_row(r0=row, r1=delta) updates live mode word mod (max+1), refreshes text slot, persists WL.CFG.
+    plan.put(cycle_row, assemble(f'''
+        push {{r4-r7, lr}};
+        cmp r0, #{ROW_COUNT}; bhs cr_bad;
+        mov r4, r0; mov r5, r1; mov r7, r0;
+        {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
+        {constant("r2", mode_max_tbl)} ldrb r3, [r2, r4]; adds r3, r3, #1;
+        ldr r0, [r6];
+        adds r0, r0, r5;
+        cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
+        cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
+        cr_store: str r0, [r6]; mov r4, r0;
+        mov r0, r7; {constant("r12", refresh_row | 1)} blx r12;
+        {constant("r12", save_cfg | 1)} blx r12;
+        mov r0, r4; pop {{r4-r7, pc}};
+        cr_bad: movs r0, #0; pop {{r4-r7, pc}};
+    ''', cycle_row, 160))
+
+    # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
-        {constant("r1", root_page_obj)} movs r2, #0; strh r2, [r1, #0x16]; strh r2, [r1, #0x18];
-        movs r0, #0; bx lr;
-    ''', open_root, 32))
+        push {{r4, lr}};
+        {constant("r12", refresh_all | 1)} blx r12;
+        {constant("r4", root_page_obj)} movs r2, #0; strh r2, [r4, #0x16]; strh r2, [r4, #0x18];
+        movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        mov r0, r4; {constant("r1", ROW_CONTROL_IDS[0])} {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
+        movs r0, #0; pop {{r4, pc}};
+    ''', open_root, 128))
 
     plan.put(page_get_stub, assemble(f'''
         cmp r0, #2; bne pg_stock;
@@ -328,24 +377,6 @@ def add_menu_min(plan, info: dict) -> dict:
         pg_bhs:
         ldr.w pc, ={PAGE_GET_BHS | 1};
     ''', page_get_stub, 64))
-
-    plan.put(row_render_stub, assemble(f'''
-        {constant("r3", root_page_obj)} cmp r0, r3; bne rr_stock;
-        push {{r4-r6, lr}};
-        mov r4, r1;
-        mov r0, r4; {constant("r12", format_row | 1)} blx r12;
-        cmp r0, #0; beq rr_done;
-        {constant("r5", render_state)}
-        str r4, [r5, #0]; str r0, [r5, #4]; str r1, [r5, #8]; str r2, [r5, #12];
-        mov r6, r1;
-        movs r1, #0; movs r2, #0; {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
-        mov r0, r6; movs r1, #1; movs r2, #0; {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
-        movs r0, #1;
-        rr_done: pop {{r4-r6, pc}};
-        rr_stock:
-        push.w {{r0-r11, lr}}; mov r8, r0; ldr r0, [r0, #0x28];
-        ldr.w pc, ={ROW_RENDER_RESUME | 1};
-    ''', row_render_stub, 160))
 
     # ROUTE_FN hook (0x10384326): intercepts Left (-1) and Right/OK/Sub-OK/Touch-UP (+1)
     # on ROOT_PAGE, calls cycle_row(cur, delta), triggers instant stock page+control redraw
@@ -466,8 +497,6 @@ def add_menu_min(plan, info: dict) -> dict:
               'menu-min: reopen on 8th tab', expected=ma.RESTORE_STOCK)
     plan.edit(ma.PAGE_GET, jump(ma.PAGE_GET, page_get_stub, len(PAGE_GET_STOCK)),
               'menu-min: serve custom root page', expected=PAGE_GET_STOCK)
-    plan.edit(ma.ROW_RENDER, jump(ma.ROW_RENDER, row_render_stub, len(ROW_RENDER_STOCK)),
-              'menu-min: ASCII row render hook', expected=ROW_RENDER_STOCK)
     plan.edit(ma.ROUTE_FN, jump(ma.ROUTE_FN, route_stub, len(ROUTE_STOCK)),
               'menu-min: root page key route hook', expected=ROUTE_STOCK)
 
@@ -498,15 +527,22 @@ def add_menu_min(plan, info: dict) -> dict:
         functions=dict(
             load_cfg=hex(load_cfg),
             save_cfg=hex(save_cfg),
+            refresh_row=hex(refresh_row),
+            refresh_all=hex(refresh_all),
             cycle_row=hex(cycle_row),
             format_row=hex(format_row),
             open_root=hex(open_root),
             page_get_stub=hex(page_get_stub),
-            row_render_stub=hex(row_render_stub),
             route_stub=hex(route_stub),
             store_clamp=hex(store_clamp),
             restore_after=hex(restore_after),
             restore_wrap=hex(restore_wrap),
+        ),
+        text_slots=dict(
+            title=TITLE_SLOT,
+            labels=list(LABEL_SLOTS),
+            values=list(VALUE_SLOTS),
+            flags=hex(ROW_CTRL_FLAGS),
         ),
         redraw_helpers=dict(
             page_show_redraw=hex(PAGE_SHOW_REDRAW),
