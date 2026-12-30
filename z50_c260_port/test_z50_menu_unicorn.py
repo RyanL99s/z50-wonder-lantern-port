@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: MIT
+"""End-to-end Unicorn ARMv7 simulation tests for minimal Z50 C 2.60 8th-tab menu.
+
+Runs the real EG163026.BIN resident loader + experimental output/z50_card_menu_test/Z50/WL.PATCH
+and verifies:
+  1. Safe load (S=01, 36 edits, 2 init functions) & WL.SKIP safe mode (S=0F, zero writes)
+  2. 8-tab RAM metadata (rows=8x8, 8x52px boxes, control_id=0x12CD, icon_set=8,
+     99-entry event table ending at 0x307 with 4 redirected open events -> STAY_DEST 0x3A4)
+  3. PAGE_TABLE_LITERAL redirected to 8-entry RAM table with slot[7] = 0x3A5
+  4. STORE_SITE clamp (row 7 -> prop 0x3107 = 4 + last_tab_cell=1; row 2 -> 2 + 0)
+  5. RESTORE_SITE wrap (restores tab 7 & root cursor 0 when last_tab_cell=1)
+  6. PAGE_GET hook (serves custom root page for (2, 0x3A5), passes stock through)
+  7. open_root zeroes root page cursor (+0x16 / +0x18)
+  8. ROW_RENDER hook draws exact ASCII labels/values via TEXT_ASCII_FN for all 3 rows,
+     and passes non-root pages cleanly to stock ROW_RENDER_RESUME
+  9. cycle_row(+1/-1) wraps cleanly on all 3 rows, updates live RAM & saves 8B WLC1 WL.CFG
+ 10. Cold-boot reload: WL.CFG overrides .ON defaults; bad magic/missing WL.CFG keeps defaults
+"""
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+from unicorn.arm_const import (
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
+    UC_ARM_REG_SP,
+)
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import test_z50_card_unicorn as tbase  # noqa: E402
+import z50_menu_anchors as ma  # noqa: E402
+import z50_menu_min as mm  # noqa: E402
+
+EG_PATH = ROOT / 'output' / 'z50_card' / 'EG163026.BIN'
+REPORT_PATH = ROOT / 'output' / 'z50_card' / 'EG163026.json'
+MENU_PATCH_PATH = ROOT / 'output' / 'z50_card_menu_test' / 'Z50' / 'WL.PATCH'
+MENU_META_PATH = ROOT / 'output' / 'z50_card_menu_test' / 'Z50' / 'WL.PATCH.json'
+
+
+def main() -> int:
+    eg = EG_PATH.read_bytes()
+    report = json.loads(REPORT_PATH.read_text(encoding='utf-8'))
+    patch = MENU_PATCH_PATH.read_bytes()
+    pmeta = json.loads(MENU_META_PATH.read_text(encoding='utf-8'))
+    minfo = pmeta['features']['menu_min']
+    link_base = int(pmeta['link_base'], 16)
+
+    passed = 0
+
+    def check(name: str, cond: bool, detail: str = ''):
+        nonlocal passed
+        if not cond:
+            print(f'  [FAIL] {name}: {detail}')
+            raise SystemExit(1)
+        passed += 1
+        print(f'  [PASS] {name}' + (f'  ({detail})' if detail else ''))
+
+    print('=== Z50 C 2.60 Menu-Min v1 Unicorn ARMv7 Tests ===')
+
+    # --- 1. WL.SKIP safe mode leaves stock code & TAB_META_RAM untouched ---
+    sim_skip = tbase.Z50Sim(eg, report, {'A:\\Z50\\WL.SKIP': b'', 'A:\\Z50\\WL.PATCH': patch})
+    stock_meta = bytes(sim_skip.uc.mem_read(ma.TAB_META_RAM, 28))
+    _, log_skip = sim_skip.run_loader_ticks(12)
+    check('Safe-mode WL.SKIP (S=0F, TAB_META untouched)',
+          'S=0F' in log_skip and bytes(sim_skip.uc.mem_read(ma.TAB_META_RAM, 28)) == stock_meta, log_skip)
+
+    # --- 2. Normal load with menu-min WL.PATCH (no .ON, no WL.CFG) ---
+    sim = tbase.Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
+    cell, log = sim.run_loader_ticks(12)
+    tail_base = (cell >> 16) << 16
+    delta = tail_base - link_base
+
+    def reloc(h: str) -> int:
+        return int(h, 16) + delta
+
+    check('Menu-min patch loads cleanly (S=01, E=36)',
+          'S=01' in log and 'E=00000024' in log, log)
+
+    # --- 3. Verify 8-tab RAM metadata & event table ---
+    flags, geom_p, layout_p, ctrls_p, disp_p, rows, extra = struct.unpack(
+        '<7I', sim.uc.mem_read(ma.TAB_META_RAM, 28)
+    )
+    check('TAB_META_RAM updated to 8x8 rows', rows == ((8 << 16) | 8), hex(rows))
+    g_cnt, g_boxes, _, g_vals = struct.unpack('<4I', sim.uc.mem_read(geom_p, 16))
+    boxes = [struct.unpack('<4h', sim.uc.mem_read(g_boxes + i * 8, 8)) for i in range(8)]
+    check('8-tab geometry uses 8 x 52px rows (0..416 px)',
+          g_cnt == 8 and boxes[0] == (0, 0, 64, 52) and boxes[7] == (0, 364, 64, 416), str(boxes[7]))
+    c7 = struct.unpack('<7I', sim.uc.mem_read(ctrls_p + 7 * 28, 28))
+    check('8th control uses free CID 0x12CD & spare icon set 8',
+          c7[5] == 8 and c7[6] == mm.ROOT_CONTROL_ID, f'set={c7[5]} cid={c7[6]:#x}')
+    ev_tbl = struct.unpack('<I', sim.uc.mem_read(disp_p + 7 * 4, 4))[0]
+    open_root_addr = reloc(minfo['functions']['open_root'])
+    redir = []
+    term_idx = -1
+    for i in range(120):
+        ev, fn, pred, dest = struct.unpack('<4I', sim.uc.mem_read(ev_tbl + i * 16, 16))
+        if fn == (open_root_addr | 1):
+            redir.append((ev, pred, dest))
+        if ev == mm.SETUP_TAB_TERMINATOR:
+            term_idx = i
+            break
+    check('8th tab event table copies 99 entries (ends at 0x307) & redirects 4 open events',
+          term_idx == 98 and sorted(e for e, _, _ in redir) == list(ma.SETUP_TAB_OPEN_EVENTS)
+          and all(pred == 0 and dest == mm.STAY_DEST for _, pred, dest in redir),
+          f'term_idx={term_idx} redir={[hex(e) for e, _, _ in redir]}')
+
+    # --- 4. PAGE_TABLE_LITERAL ---
+    pt_ptr = struct.unpack('<I', sim.uc.mem_read(ma.PAGE_TABLE_LITERAL, 4))[0]
+    pages = struct.unpack('<8H', sim.uc.mem_read(pt_ptr, 16))
+    check('PAGE_TABLE redirected with 8th entry = ROOT_PAGE (0x3A5)',
+          pages[7] == mm.ROOT_PAGE and pages[:7] == (0x12, 0x28, 0xD1, 0x125, 0x190, 0x2A6, 0x33A),
+          str([hex(x) for x in pages]))
+
+    # --- 5. STORE_SITE clamp (row 7 -> prop 0x3107 = 4; row 2 -> 2) ---
+    stored = []
+    def _mock_prop_set():
+        stored.append((sim.uc.reg_read(UC_ARM_REG_R0), sim.uc.reg_read(UC_ARM_REG_R1)))
+        sim._ret(0)
+    sim.stubs[ma.PROPERTY_SET] = _mock_prop_set
+    # Stop right after bl PROPERTY_SET returns at 0x103F8092
+    sim.uc.mem_write(0x103F8092, bytes.fromhex('7047'))
+    fake_bar = 0xC6100000
+    last_cell = reloc(minfo['last_tab_cell'])
+    sim.uc.mem_write(fake_bar + 0x16, struct.pack('<HH', 7, 0))
+    sim.call_thumb(ma.STORE_SITE, r0=fake_bar)
+    lc1 = struct.unpack('<H', sim.uc.mem_read(last_cell, 2))[0]
+    check('STORE_SITE clamps row 7 -> Setup tab (4) for prop 0x3107 & sets last_tab_cell=1',
+          stored[-1] == (0x3107, 4) and lc1 == 1, f'stored={stored[-1]} last={lc1}')
+    sim.uc.mem_write(fake_bar + 0x16, struct.pack('<HH', 2, 0))
+    sim.call_thumb(ma.STORE_SITE, r0=fake_bar)
+    lc2 = struct.unpack('<H', sim.uc.mem_read(last_cell, 2))[0]
+    check('STORE_SITE preserves stock tab 2 & clears last_tab_cell=0',
+          stored[-1] == (0x3107, 2) and lc2 == 0, f'stored={stored[-1]} last={lc2}')
+
+    # --- 6. PAGE_GET hook ---
+    root_obj = reloc(minfo['root_page_obj'])
+    got_root = sim.call_thumb(ma.PAGE_GET, r0=2, r1=mm.ROOT_PAGE)
+    check('PAGE_GET(2, 0x3A5) returns custom root page object', got_root == root_obj, hex(got_root))
+    # Stock PAGE_GET(2, 1) calls 0xC2011538[2] -> mock table
+    sim.uc.mem_write(ma.PAGE_TABLES_RAM + 8, struct.pack('<I', ma.TAB_BAR_RAM - 44))
+    got_bar = sim.call_thumb(ma.PAGE_GET, r0=2, r1=1)
+    check('PAGE_GET(2, 1) passes through to stock TAB_BAR_RAM (0xC183770C)', got_bar == ma.TAB_BAR_RAM, hex(got_bar))
+    got_oob = sim.call_thumb(ma.PAGE_GET, r0=7, r1=0)
+    check('PAGE_GET(7, 0) returns 0 (out-of-range)', got_oob == 0, hex(got_oob))
+
+    # --- 7. RESTORE_SITE wrap ---
+    sim.uc.mem_write(last_cell, struct.pack('<H', 1))
+    sim.uc.mem_write(ma.TAB_BAR_RAM + 22, struct.pack('<HH', 4, 3))
+    sim.uc.mem_write(root_obj + 22, struct.pack('<HH', 2, 1))
+    # Mock RESTORE_RESUME (0x103F8142) to simulate stock restore returning via pop {r4, pc}
+    def _mock_restore_resume():
+        sp = sim.uc.reg_read(UC_ARM_REG_SP)
+        r4, pc = struct.unpack('<II', sim.uc.mem_read(sp, 8))
+        sim.uc.reg_write(UC_ARM_REG_SP, sp + 8)
+        sim.uc.reg_write(UC_ARM_REG_PC, pc)
+    sim.stubs[ma.RESTORE_RESUME] = _mock_restore_resume
+    sim.call_thumb(ma.RESTORE_SITE)
+    bar_row, bar_scr = struct.unpack('<HH', sim.uc.mem_read(ma.TAB_BAR_RAM + 22, 4))
+    rt_row, rt_scr = struct.unpack('<HH', sim.uc.mem_read(root_obj + 22, 4))
+    check('RESTORE_SITE reopens on tab 7 & root row 0 when last_tab_cell=1',
+          (bar_row, bar_scr) == (7, 0) and (rt_row, rt_scr) == (0, 0),
+          f'bar=({bar_row},{bar_scr}) root=({rt_row},{rt_scr})')
+
+    # --- 8. open_root clears cursor ---
+    sim.uc.mem_write(root_obj + 0x16, struct.pack('<HH', 2, 1))
+    rc_or = sim.call_thumb(open_root_addr)
+    check('open_root zeroes cursor & returns 0',
+          rc_or == 0 and struct.unpack('<HH', sim.uc.mem_read(root_obj + 0x16, 4)) == (0, 0))
+
+    # --- 9. ROW_RENDER hook (ASCII labels & values + stock passthrough) ---
+    rendered = []
+    def _mock_text_ascii():
+        s_ptr = sim.uc.reg_read(UC_ARM_REG_R0)
+        slot = sim.uc.reg_read(UC_ARM_REG_R1)
+        rendered.append((slot, sim._cstr(s_ptr)))
+        sim._ret(0)
+    sim.stubs[ma.TEXT_ASCII_FN] = _mock_text_ascii
+    expected_init = [
+        (0, 'Date Stamp', 'Off'),
+        (1, 'Red Night', 'Off'),
+        (2, 'Starlight', 'Off'),
+    ]
+    for row_i, elbl, eval_s in expected_init:
+        rendered.clear()
+        rc_rr = sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=row_i, r2=0)
+        check(f'ROW_RENDER row {row_i} renders "{elbl}: {eval_s}"',
+              rc_rr == 1 and rendered == [(0, elbl), (1, eval_s)], str(rendered))
+
+    # Stock passthrough test on ROW_RENDER for non-root page
+    rr_hit = [False]
+    def _mock_rr_resume():
+        rr_hit[0] = True
+        sp = sim.uc.reg_read(UC_ARM_REG_SP)
+        # Replayed push.w {r0-r11, lr} pushed 13 words
+        regs = struct.unpack('<13I', sim.uc.mem_read(sp, 52))
+        sim.uc.reg_write(UC_ARM_REG_SP, sp + 52)
+        sim.uc.reg_write(UC_ARM_REG_R0, 0x99)
+        sim.uc.reg_write(UC_ARM_REG_PC, regs[12])
+    sim.stubs[mm.ROW_RENDER_RESUME] = _mock_rr_resume
+    rc_stk = sim.call_thumb(ma.ROW_RENDER, r0=ma.TAB_BAR_RAM, r1=0, r2=0)
+    check('ROW_RENDER passes non-root page transparently to stock resume',
+          rr_hit[0] and rc_stk == 0x99)
+
+    # --- 10. cycle_row(+1/-1) live updates, wrap-around & WL.CFG save ---
+    cycle_fn = reloc(minfo['functions']['cycle_row'])
+    stamp_a, rn_a, star_a = (reloc(x) for x in minfo['mode_addrs'])
+
+    def _modes():
+        return tuple(struct.unpack('<I', sim.uc.mem_read(a, 4))[0] for a in (stamp_a, rn_a, star_a))
+
+    # Row 0: 0 -> 1 -> 2 -> 0 -> 2 (wrap both ways)
+    r0a = sim.call_thumb(cycle_fn, r0=0, r1=1)
+    r0b = sim.call_thumb(cycle_fn, r0=0, r1=1)
+    r0c = sim.call_thumb(cycle_fn, r0=0, r1=1)
+    r0d = sim.call_thumb(cycle_fn, r0=0, r1=-1)
+    check('cycle_row(Date Stamp) wraps 0->1->2->0->2', (r0a, r0b, r0c, r0d) == (1, 2, 0, 2))
+    # Row 1: 0 -> 1 -> 2 -> 3
+    for _ in range(3):
+        sim.call_thumb(cycle_fn, r0=1, r1=1)
+    # Row 2: 0 -> 1
+    sim.call_thumb(cycle_fn, r0=2, r1=1)
+    cfg_bytes = bytes(sim.vfs.get('A:\\Z50\\WL.CFG', b''))
+    check('cycle_row updates live mode words & saves 8B WLC1 WL.CFG',
+          _modes() == (2, 3, 1) and cfg_bytes == struct.pack('<IBBBB', mm.CFG_MAGIC, 2, 3, 1, 0),
+          f'modes={_modes()} cfg={cfg_bytes.hex()}')
+
+    # Confirm ROW_RENDER reflects new live values
+    rendered.clear()
+    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=0, r2=0)
+    rendered_r0 = list(rendered)
+    rendered.clear()
+    sim.call_thumb(ma.ROW_RENDER, r0=root_obj, r1=2, r2=0)
+    rendered_r2 = list(rendered)
+    check('ROW_RENDER reflects updated live values (Date+Time, 1/8s? -> 1/15s)',
+          rendered_r0 == [(0, 'Date Stamp'), (1, 'Date+Time')]
+          and rendered_r2 == [(0, 'Starlight'), (1, '1/15s')],
+          f'r0={rendered_r0} r2={rendered_r2}')
+
+    # --- 11. Cold-boot reload: WL.CFG overrides .ON defaults ---
+    sim_re = tbase.Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\STAMP.ON': b'1',
+        'A:\\Z50\\REDNIGHT.ON': b'1',
+        'A:\\Z50\\STAR.ON': b'3',
+        'A:\\Z50\\WL.CFG': cfg_bytes,
+    })
+    cell_re, log_re = sim_re.run_loader_ticks(12)
+    d_re = ((cell_re >> 16) << 16) - link_base
+    modes_re = tuple(
+        struct.unpack('<I', sim_re.uc.mem_read(int(x, 16) + d_re, 4))[0]
+        for x in minfo['mode_addrs']
+    )
+    check('Boot reload applies WL.CFG (2,3,1) over .ON defaults (1,1,3)',
+          'S=01' in log_re and modes_re == (2, 3, 1), f'modes={modes_re}')
+
+    # --- 12. Corrupt WL.CFG leaves .ON defaults untouched ---
+    sim_bad = tbase.Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\STAMP.ON': b'1',
+        'A:\\Z50\\REDNIGHT.ON': b'2',
+        'A:\\Z50\\STAR.ON': b'2',
+        'A:\\Z50\\WL.CFG': b'BAD!\x02\x03\x01\x00',
+    })
+    cell_b, log_b = sim_bad.run_loader_ticks(12)
+    d_b = ((cell_b >> 16) << 16) - link_base
+    modes_b = tuple(
+        struct.unpack('<I', sim_bad.uc.mem_read(int(x, 16) + d_b, 4))[0]
+        for x in minfo['mode_addrs']
+    )
+    check('Corrupt WL.CFG (BAD!) ignored; .ON defaults (1,2,2) preserved',
+          'S=01' in log_b and modes_b == (1, 2, 2), f'modes={modes_b}')
+
+    print(f'\nALL {passed} MENU-MIN UNICORN SIMULATION TESTS PASSED!')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

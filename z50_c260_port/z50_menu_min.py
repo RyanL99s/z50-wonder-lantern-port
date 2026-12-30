@@ -1,0 +1,540 @@
+# SPDX-License-Identifier: MIT
+"""Minimal v1 Nikon Z50 (C 2.60) 8th-tab in-camera menu (English ASCII).
+
+Exposes 3 camera-verified toggles inside a new 8th tab ("WL") on the stock
+Z50 menu tab bar, with live RAM updates and A:\\Z50\\WL.CFG persistence:
+  - Row 0: Date Stamp  (Off / Date / Date+Time -> stamp_mode_addr)
+  - Row 1: Red Night   (Off / 1 / 2 / 3        -> rn_mode_addr)
+  - Row 2: Starlight   (Off / 1/15s / 1/8s / 1/4s -> star_mode_addr)
+
+Design & safety:
+  - Runs purely inside SD-card Z50/WL.PATCH (NO reflash of EG163026.BIN).
+  - Outputs to a separate directory `output/z50_card_menu_test/` so the
+    default `output/z50_card/` build and verified Desktop kit stay untouched.
+  - Reuses stock spare icon set 8 (0xEA1 x 6) so IMAGE_LOOKUP is not hooked.
+  - All Z50 anchors come from verified `z50_menu_anchors.py` + stock EG checks
+    (using explicit ValueError, never assert, so checks survive python -O).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+WL_SRC = ROOT / 'wonder-lantern-z30-main' / 'src'
+if str(WL_SRC) not in sys.path:
+    sys.path.insert(0, str(WL_SRC))
+
+from z30_extensions.assembly import assemble, constant, jump  # noqa: E402
+import build_z50_card as bzc  # noqa: E402
+wl_card = bzc.wl_card
+import z50_260  # noqa: E402
+import z50_menu_anchors as ma  # noqa: E402
+
+# --- Verified Z50 C 2.60 constants beyond z50_menu_anchors.py ---
+STAY_DEST = 0x3A4                  # Verified in ROUTE_FN (0x1038432E: movw sb, #0x3a4)
+ROOT_PAGE = 0x3A5                  # First free index strictly above stock group-2 max (0x3A3) & STAY_DEST
+SETUP_PAGE = 0x190                 # Stock Setup menu page index
+SETUP_PAGE_OBJ = 0xC183BBA0        # Stock page 0x190 RAM object
+SETUP_TAB_TERMINATOR = 0x307       # Index 98 in 0x1111A34C (99 entries x 16 B)
+ROOT_CONTROL_ID = 0x12CD           # Verified 0 occurrences in stock eg1630_026000.bi
+ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0)  # Used only inside our private ROOT_PAGE meta
+SPARE_ICON_SET = 8                 # 0xEA1 x 6 (already in stock ICON_SETS @ 0x10655BA0)
+TAB_ICON = 0x254                   # Fallback icon ID stored at control +0 (matches Setup tab)
+
+# Stock hook bytes verified directly against eg1630_026000.bi
+PAGE_GET_STOCK = bytes.fromhex('072802464ff0000008d2')  # 10 B @ 0x1041468A
+PAGE_GET_RESUME = 0x10414694
+PAGE_GET_BHS = 0x104146A6
+ROW_RENDER_STOCK = bytes.fromhex('2de9ff4f8046806a')    # 8 B @ 0x1041B72C
+ROW_RENDER_RESUME = 0x1041B734
+
+# Z50 filesystem natives (from z50_260.py / build_z50_card.py)
+Z50_FS_OK = 0x04390080
+Z50_FS_CREATE = 0x301
+Z50_MEMSET = 0x10173018
+Z50_SET_PATH = 0x102E3642
+Z50_OPEN = 0x102E3646
+Z50_READ = 0x102E37B8
+Z50_CLOSE = 0x102E36D2
+Z50_FD_CLOSE = 0x1029247E
+Z50_FD_WRITE = 0x102924FA
+
+CFG_PATH = b'A:\\Z50\\WL.CFG\0'
+CFG_MAGIC = 0x31434C57  # b'WLC1' little-endian
+CFG_SIZE = 8            # magic(4) + stamp(1) + rn(1) + star(1) + reserved(1)
+
+MENU_OUT_DIR = ROOT / 'output' / 'z50_card_menu_test'
+
+# ASCII UI strings (English, minimal v1)
+ROW_SPECS = (
+    ('Date Stamp', ('Off', 'Date', 'Date+Time'), 2),
+    ('Red Night', ('Off', '1', '2', '3'), 3),
+    ('Starlight', ('Off', '1/15s', '1/8s', '1/4s'), 3),
+)
+
+
+def _require(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
+
+
+def _verify_stock_menu_sites(im: bzc.Z50StockImage) -> None:
+    """Validate all hooked stock bytes & ROM metadata explicitly (safe under python -O)."""
+    _require(im.words(ma.TAB_META_ROM + 20, 1)[0] == (ma.TABS << 16) | ma.TABS,
+             'Unexpected stock TAB_META row count')
+    _require(im.read(ma.STORE_SITE, len(ma.STORE_STOCK)) == ma.STORE_STOCK,
+             'Unexpected stock STORE_SITE bytes')
+    _require(im.read(ma.RESTORE_SITE, len(ma.RESTORE_STOCK)) == ma.RESTORE_STOCK,
+             'Unexpected stock RESTORE_SITE bytes')
+    _require(im.read(ma.PAGE_GET, len(PAGE_GET_STOCK)) == PAGE_GET_STOCK,
+             'Unexpected stock PAGE_GET bytes')
+    _require(im.read(ma.ROW_RENDER, len(ROW_RENDER_STOCK)) == ROW_RENDER_STOCK,
+             'Unexpected stock ROW_RENDER bytes')
+    _require(im.words(ma.PAGE_TABLE_LITERAL, 1)[0] == ma.PAGE_TABLE_ROM,
+             'Unexpected stock PAGE_TABLE_LITERAL')
+    stock_pages = struct.unpack('<8H', im.read(ma.PAGE_TABLE_ROM, 16))
+    _require(stock_pages[ma.TABS] == 0, f'Expected empty 8th slot in PAGE_TABLE_ROM, got {stock_pages}')
+
+
+def _n(addr: int) -> str:
+    return f'{constant("r12", addr | 1)}blx r12;'
+
+
+def add_menu_min(plan, info: dict) -> dict:
+    """Attach the minimal v1 8th-tab English ASCII menu to an assembled Z50 card plan."""
+    im = plan.image
+    _verify_stock_menu_sites(im)
+
+    stamp_addr = int(info['date_stamp']['mode_word'], 16)
+    rn_addr = int(info['red_night']['mode_word'], 16)
+    star_addr = int(info['starlight']['mode_word'], 16)
+
+    # --- 1. Persistent state cells & string table ---
+    last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
+    cfg_path_ptr = plan.alloc(CFG_PATH)
+    row_labels = [plan.alloc(lbl.encode('ascii') + b'\0') for lbl, _, _ in ROW_SPECS]
+    row_values = [
+        [plan.alloc(v.encode('ascii') + b'\0') for v in vals]
+        for _, vals, _ in ROW_SPECS
+    ]
+    # Pack value pointer tables (padded to 4 entries each for simple indexing)
+    val_ptrs = []
+    for vlist in row_values:
+        padded = list(vlist) + [vlist[0]] * (4 - len(vlist))
+        val_ptrs.append(plan.alloc(struct.pack('<4I', *padded)))
+    label_ptrs_tbl = plan.alloc(struct.pack('<3I', *row_labels))
+    val_tbl_ptrs = plan.alloc(struct.pack('<3I', *val_ptrs))
+    mode_addrs_tbl = plan.alloc(struct.pack('<3I', stamp_addr, rn_addr, star_addr))
+    mode_max_tbl = plan.alloc(struct.pack('<4B', 2, 3, 3, 0))  # inclusive max per row
+
+    # Optional RAM snapshot of last rendered row text pointers (for easy debugging & Unicorn inspection)
+    render_state = plan.alloc(bytes(16))  # [last_row, last_label_ptr, last_val_ptr, last_val_idx]
+
+    # --- 2. Build custom ROOT_PAGE (0x3A5) object, callbacks, geometry, controls, meta ---
+    setup_p_rom = 0x11D0D614 + (SETUP_PAGE_OBJ - 0xC1800000)
+    setup_cb_rom = im.words(setup_p_rom + 16, 1)[0]
+    root_cb = plan.alloc(im.read(setup_cb_rom, 20))
+    root_boxes = plan.alloc(struct.pack('<12h',
+                                        72, 62, 702, 110,
+                                        72, 114, 702, 162,
+                                        72, 166, 702, 214))
+    root_labels_g = plan.alloc(struct.pack('<12h',
+                                           78, 66, 460, 106,
+                                           78, 118, 460, 158,
+                                           78, 170, 460, 210))
+    root_values_g = plan.alloc(struct.pack('<12h',
+                                           470, 62, 702, 110,
+                                           470, 114, 702, 162,
+                                           470, 166, 702, 214))
+    root_geom = plan.alloc(struct.pack('<4I', 3, root_boxes, root_labels_g, root_values_g))
+    root_ctrls = bytearray()
+    for i, cid in enumerate(ROW_CONTROL_IDS):
+        root_ctrls.extend(struct.pack('<7I', 0, 0xFFFF, 0xFFFF, 0, 2, i, cid))
+    root_ctrls_addr = plan.alloc(bytes(root_ctrls))
+    root_meta = plan.alloc(struct.pack('<7I', 0x1002, root_geom, 0, root_ctrls_addr, 0, (3 << 16) | 3, 0))
+    root_page_obj = plan.alloc(struct.pack(
+        '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
+    ))
+
+    # --- 3. Reserve code stubs ---
+    load_cfg = plan.alloc(bytes(224))
+    save_cfg = plan.alloc(bytes(208))
+    cycle_row = plan.alloc(bytes(144))
+    format_row = plan.alloc(bytes(112))
+    open_root = plan.alloc(bytes(32))
+    page_get_stub = plan.alloc(bytes(64))
+    row_render_stub = plan.alloc(bytes(160))
+    store_clamp = plan.alloc(bytes(64))
+    restore_after = plan.alloc(bytes(96))
+    restore_wrap = plan.alloc(bytes(48))
+
+    # --- 4. Assemble WL.CFG load/save ---
+    # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
+    plan.put(load_cfg, assemble(f'''
+        push {{r4-r6, lr}}; sub sp, #64;
+        mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
+        mov r0, sp; movs r1, #0; movs r2, #0; {_n(Z50_OPEN)}
+        {constant("r1", Z50_FS_OK)} cmp r0, r1; bne lc_done;
+        movs r0, #0; str r0, [sp, #48]; str r0, [sp, #52]; str r0, [sp, #56];
+        mov r0, sp; add r1, sp, #52; movs r2, #{CFG_SIZE}; add r3, sp, #48; {_n(Z50_READ)}
+        mov r4, r0; mov r0, sp; {_n(Z50_CLOSE)}
+        {constant("r1", Z50_FS_OK)} cmp r4, r1; bne lc_done;
+        ldr r0, [sp, #48]; cmp r0, #{CFG_SIZE}; bne lc_done;
+        ldr r0, [sp, #52]; {constant("r1", CFG_MAGIC)} cmp r0, r1; bne lc_done;
+        ldrb r0, [sp, #56]; cmp r0, #2; bhi lc_r1; {constant("r4", stamp_addr)} str r0, [r4];
+        lc_r1: ldrb r0, [sp, #57]; cmp r0, #3; bhi lc_r2; {constant("r4", rn_addr)} str r0, [r4];
+        lc_r2: ldrb r0, [sp, #58]; cmp r0, #3; bhi lc_done; {constant("r4", star_addr)} str r0, [r4];
+        lc_done: movs r0, #1; add sp, #64; pop {{r4-r6, pc}};
+    ''', load_cfg, 224))
+
+    # save_cfg() -> r0 = 1 on success, 0 on failure
+    plan.put(save_cfg, assemble(f'''
+        push {{r4-r6, lr}}; sub sp, #64;
+        {constant("r0", CFG_MAGIC)} str r0, [sp, #52];
+        {constant("r4", stamp_addr)} ldr r0, [r4]; strb r0, [sp, #56];
+        {constant("r4", rn_addr)} ldr r0, [r4]; strb r0, [sp, #57];
+        {constant("r4", star_addr)} ldr r0, [r4]; strb r0, [sp, #58];
+        movs r0, #0; strb r0, [sp, #59];
+        mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
+        mov r0, sp; {constant("r1", Z50_FS_CREATE)} movs r2, #0; {_n(Z50_OPEN)}
+        {constant("r1", Z50_FS_OK)} cmp r0, r1; bne sc_fail;
+        movs r0, #0; str r0, [sp, #48];
+        ldr r0, [sp, #8]; add r1, sp, #52; movs r2, #{CFG_SIZE}; add r3, sp, #48; {_n(Z50_FD_WRITE)}
+        mov r0, sp; {_n(Z50_CLOSE)}
+        ldr r0, [sp, #48]; cmp r0, #{CFG_SIZE}; bne sc_zero;
+        movs r0, #1; b sc_ret;
+        sc_fail: ldr r0, [sp, #8]; cmp r0, #0; blt sc_zero; {_n(Z50_FD_CLOSE)}
+        sc_zero: movs r0, #0;
+        sc_ret: add sp, #64; pop {{r4-r6, pc}};
+    ''', save_cfg, 208))
+
+    # --- 5. Row helpers: cycle_row(r0=row, r1=delta) & format_row(r0=row) ---
+    # cycle_row updates live mode word mod (max+1), persists WL.CFG, returns new value.
+    plan.put(cycle_row, assemble(f'''
+        push {{r4-r6, lr}};
+        cmp r0, #3; bhs cr_bad;
+        mov r4, r0; mov r5, r1;
+        {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
+        {constant("r2", mode_max_tbl)} ldrb r3, [r2, r4]; adds r3, r3, #1;
+        ldr r0, [r6];
+        adds r0, r0, r5;
+        cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
+        cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
+        cr_store: str r0, [r6]; mov r4, r0;
+        {constant("r12", save_cfg | 1)} blx r12;
+        mov r0, r4; pop {{r4-r6, pc}};
+        cr_bad: movs r0, #0; pop {{r4-r6, pc}};
+    ''', cycle_row, 144))
+
+    # format_row(r0=row) -> r0=label_cstr, r1=value_cstr, r2=cur_val (0 if out of range)
+    plan.put(format_row, assemble(f'''
+        push {{r4-r5, lr}};
+        cmp r0, #3; bhs fr_bad;
+        mov r4, r0;
+        {constant("r2", mode_addrs_tbl)} ldr r2, [r2, r4, lsl #2]; ldr r2, [r2];
+        {constant("r3", mode_max_tbl)} ldrb r3, [r3, r4];
+        cmp r2, r3; bls fr_ok; movs r2, #0;
+        fr_ok:
+        {constant("r3", label_ptrs_tbl)} ldr r0, [r3, r4, lsl #2];
+        {constant("r3", val_tbl_ptrs)} ldr r3, [r3, r4, lsl #2];
+        ldr r1, [r3, r2, lsl #2];
+        pop {{r4-r5, pc}};
+        fr_bad: movs r0, #0; movs r1, #0; movs r2, #0; pop {{r4-r5, pc}};
+    ''', format_row, 112))
+
+    # --- 6. Root open handler & hooks on PAGE_GET, ROW_RENDER, STORE_SITE, RESTORE_SITE ---
+    plan.put(open_root, assemble(f'''
+        {constant("r1", root_page_obj)} movs r2, #0; strh r2, [r1, #0x16]; strh r2, [r1, #0x18];
+        movs r0, #0; bx lr;
+    ''', open_root, 32))
+
+    plan.put(page_get_stub, assemble(f'''
+        cmp r0, #2; bne pg_stock;
+        {constant("r2", ROOT_PAGE)} cmp r1, r2; bne pg_stock;
+        {constant("r0", root_page_obj)} bx lr;
+        pg_stock:
+        cmp r0, #7; mov r2, r0; mov.w r0, #0; bhs pg_bhs;
+        ldr.w pc, ={PAGE_GET_RESUME | 1};
+        pg_bhs:
+        ldr.w pc, ={PAGE_GET_BHS | 1};
+    ''', page_get_stub, 64))
+
+    plan.put(row_render_stub, assemble(f'''
+        {constant("r3", root_page_obj)} cmp r0, r3; bne rr_stock;
+        push {{r4-r6, lr}};
+        mov r4, r1;
+        mov r0, r4; {constant("r12", format_row | 1)} blx r12;
+        cmp r0, #0; beq rr_done;
+        {constant("r5", render_state)}
+        str r4, [r5, #0]; str r0, [r5, #4]; str r1, [r5, #8]; str r2, [r5, #12];
+        mov r6, r1;
+        movs r1, #0; movs r2, #0; {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        mov r0, r6; movs r1, #1; movs r2, #0; {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        movs r0, #1;
+        rr_done: pop {{r4-r6, pc}};
+        rr_stock:
+        push.w {{r0-r11, lr}}; mov r8, r0; ldr r0, [r0, #0x28];
+        ldr.w pc, ={ROW_RENDER_RESUME | 1};
+    ''', row_render_stub, 160))
+
+    plan.put(store_clamp, assemble(f'''
+        ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
+        {constant("r2", last_tab_cell)} movs r3, #0; cmp r1, #{ma.TABS}; it hs; movhs r3, #1; strh r3, [r2];
+        cmp r1, #{ma.TABS}; blo sc_go; movs r1, #{ma.SETUP_TAB};
+        sc_go: movw r0, #{ma.LAST_TAB_PROPERTY};
+        ldr.w pc, ={ma.STORE_RESUME | 1};
+    ''', store_clamp, 64))
+
+    plan.put(restore_after, assemble(f'''
+        {constant("r4", last_tab_cell)} ldrh r0, [r4]; cmp r0, #0; beq ra_done;
+        movs r0, #2; movs r1, #{ma.TAB_BAR_PAGE_INDEX}; {constant("r12", ma.PAGE_GET | 1)} blx r12;
+        cmp r0, #0; beq ra_done;
+        movs r1, #0; strh r1, [r0, #24]; movs r1, #{ma.TABS}; strh r1, [r0, #22];
+        movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", ma.PAGE_GET | 1)} blx r12;
+        cmp r0, #0; beq ra_done;
+        movs r1, #0; strh r1, [r0, #24]; strh r1, [r0, #22];
+        ra_done: pop {{r4, pc}};
+    ''', restore_after, 96))
+
+    plan.put(restore_wrap, assemble(f'''
+        push {{r4, lr}}; {constant("r3", restore_after | 1)} mov lr, r3;
+        movs r1, #1; movs r0, #2; push {{r4, lr}}; {constant("r12", ma.PAGE_GET | 1)} blx r12;
+        {constant("r12", ma.RESTORE_RESUME | 1)} bx r12;
+    ''', restore_wrap, 48))
+
+    # --- 7. Build 8-tab RAM metadata (tables first, row count last) ---
+    stock_controls = im.read(ma.TAB_META_CONTROLS_ROM, ma.TABS * 28)
+    ours = bytearray(stock_controls[ma.SETUP_TAB * 28:(ma.SETUP_TAB + 1) * 28])
+    struct.pack_into('<3I', ours, 0, TAB_ICON, 0xFFFF, 0xFFFF)
+    struct.pack_into('<I', ours, 20, SPARE_ICON_SET)
+    struct.pack_into('<I', ours, 24, ROOT_CONTROL_ID)
+    new_controls = plan.alloc(stock_controls + bytes(ours))
+
+    rects = [
+        plan.alloc(struct.pack('<32h', *[
+            v for i in range(8) for v in (0, i * ma.TAB_ROW, 64, (i + 1) * ma.TAB_ROW)
+        ]))
+        for _ in ('boxes', 'values')
+    ]
+    label_rects = plan.alloc(struct.pack('<32h', *([-1] * 32)))
+    new_geometry = plan.alloc(struct.pack('<4I', 8, rects[0], label_rects, rects[1]))
+
+    # Copy Setup tab's 99-entry event table (ending at ev == 0x307) and redirect its 4 open events
+    ev_words = []
+    redirected = []
+    for n in range(200):
+        ev, fn, pred, dest = im.words(ma.SETUP_TAB_EVENTS_ROM + n * 16, 4)
+        if dest == SETUP_PAGE:
+            redirected.append(ev)
+            fn, pred, dest = open_root | 1, 0, STAY_DEST
+        ev_words.extend((ev, fn, pred, dest))
+        if ev == SETUP_TAB_TERMINATOR:
+            break
+    else:
+        raise ValueError('Missing Z50 SETUP_TAB event-map terminator (0x307)')
+    _require(sorted(redirected) == list(ma.SETUP_TAB_OPEN_EVENTS),
+             f'Unexpected SETUP_TAB redirected events: {[hex(x) for x in sorted(redirected)]}')
+    events_addr = plan.alloc(struct.pack(f'<{len(ev_words)}I', *ev_words))
+    new_dispatch = plan.alloc(
+        struct.pack(f'<{ma.TABS}I', *im.words(ma.TAB_META_DISPATCH_ROM, ma.TABS))
+        + struct.pack('<I', events_addr)
+    )
+
+    stock_pages = struct.unpack('<8H', im.read(ma.PAGE_TABLE_ROM, 16))
+    new_pages = plan.alloc(struct.pack('<8H', *stock_pages[:ma.TABS], ROOT_PAGE))
+
+    # --- 8. Register all edits ---
+    plan.edit(ma.PAGE_TABLE_LITERAL, struct.pack('<I', new_pages),
+              'menu-min: page table with 8th tab', expected=struct.pack('<I', ma.PAGE_TABLE_ROM))
+    for addr, val, desc in (
+        (ma.TAB_META_RAM + 4, new_geometry, 'menu-min: 8-tab geometry'),
+        (ma.TAB_META_RAM + 12, new_controls, 'menu-min: 8-tab controls'),
+        (ma.TAB_META_RAM + 16, new_dispatch, 'menu-min: 8-tab dispatch'),
+        (ma.TAB_META_RAM + 20, (8 << 16) | 8, 'menu-min: 8-tab row count'),
+    ):
+        plan.edit(addr, struct.pack('<I', val), desc)
+    plan.edit(ma.STORE_SITE, jump(ma.STORE_SITE, store_clamp, len(ma.STORE_STOCK)),
+              'menu-min: last-tab store clamp', expected=ma.STORE_STOCK)
+    plan.edit(ma.RESTORE_SITE, jump(ma.RESTORE_SITE, restore_wrap, len(ma.RESTORE_STOCK)),
+              'menu-min: reopen on 8th tab', expected=ma.RESTORE_STOCK)
+    plan.edit(ma.PAGE_GET, jump(ma.PAGE_GET, page_get_stub, len(PAGE_GET_STOCK)),
+              'menu-min: serve custom root page', expected=PAGE_GET_STOCK)
+    plan.edit(ma.ROW_RENDER, jump(ma.ROW_RENDER, row_render_stub, len(ROW_RENDER_STOCK)),
+              'menu-min: ASCII row render hook', expected=ROW_RENDER_STOCK)
+
+    # Run load_cfg AFTER the base INIT (so WL.CFG overrides .ON defaults when present)
+    plan.init_offsets = list(getattr(plan, 'init_offsets', ())) + [load_cfg - plan.tail_base]
+
+    menu_info = dict(
+        version='min-v1-ascii',
+        tab_index=ma.TABS,
+        tab_bar_ram=hex(ma.TAB_BAR_RAM),
+        tab_meta_ram=hex(ma.TAB_META_RAM),
+        control_id=hex(ROOT_CONTROL_ID),
+        icon_set=SPARE_ICON_SET,
+        row_height=ma.TAB_ROW,
+        root_page=ROOT_PAGE,
+        root_page_obj=hex(root_page_obj),
+        stay_dest=hex(STAY_DEST),
+        redirected_events=[hex(e) for e in sorted(redirected)],
+        last_tab_property=hex(ma.LAST_TAB_PROPERTY),
+        last_tab_cell=hex(last_tab_cell),
+        render_state=hex(render_state),
+        cfg_path='A:\\Z50\\WL.CFG',
+        cfg_magic='WLC1',
+        cfg_size=CFG_SIZE,
+        functions=dict(
+            load_cfg=hex(load_cfg),
+            save_cfg=hex(save_cfg),
+            cycle_row=hex(cycle_row),
+            format_row=hex(format_row),
+            open_root=hex(open_root),
+            page_get_stub=hex(page_get_stub),
+            row_render_stub=hex(row_render_stub),
+            store_clamp=hex(store_clamp),
+            restore_after=hex(restore_after),
+            restore_wrap=hex(restore_wrap),
+        ),
+        rows=[lbl for lbl, _, _ in ROW_SPECS],
+        mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr)],
+        new_geometry=hex(new_geometry),
+        new_controls=hex(new_controls),
+        new_dispatch=hex(new_dispatch),
+        events=hex(events_addr),
+        new_pages=hex(new_pages),
+    )
+    info['menu_min'] = menu_info
+    return menu_info
+
+
+def _assemble_with_menu(image: bzc.Z50StockImage, profile, base: int):
+    plan, info = bzc._assemble_z50_features(image, profile, base)
+    add_menu_min(plan, info)
+    return plan, info
+
+
+def build_menu_test_patch(out_dir: Path = MENU_OUT_DIR) -> tuple[bytes, dict]:
+    """Build standalone experimental menu-enabled WL.PATCH (never touches output/z50_card/)."""
+    eg_raw = bzc.Z50_EG_PATH.read_bytes()
+    image = bzc.Z50StockImage(eg_raw)
+    profile = bzc._z50_complete_loader_profile()
+    bzc.validate_loader_cell(image, eg_raw, profile.data['loader_cell'])
+
+    resident_id = zlib.crc32(
+        b'WL-Z50-C260-v' + bzc.wl_loader.VERSION.encode('ascii') + struct.pack('<I', bzc.Z50_LOADER_CELL)
+    ) & 0xFFFFFFFF
+
+    p0, info = _assemble_with_menu(image, profile, wl_card.LINK_BASE)
+    p1, _ = _assemble_with_menu(image, profile, wl_card.CHECK_BASES[0])
+    p2, _ = _assemble_with_menu(image, profile, wl_card.CHECK_BASES[1])
+
+    tail0, tail1, tail2 = bytes(p0.tail), bytes(p1.tail), bytes(p2.tail)
+    _require(len(tail0) % 4 == 0, f'Tail size {len(tail0)} is not 4-byte aligned')
+    tail_relocs = bzc.find_relocs(tail0, [tail1, tail2])
+
+    def _apply_relocs(buf: bytes, rels: list[tuple[int, int]], delta: int) -> bytes:
+        out = bytearray(buf)
+        for off, kind in rels:
+            if kind == wl_card.ABS32:
+                struct.pack_into('<I', out, off, (struct.unpack_from('<I', out, off)[0] + delta) & 0xFFFFFFFF)
+            else:
+                h1, h2 = struct.unpack_from('<HH', out, off)
+                val = ((h1 & 0xF) << 12) | (((h1 >> 10) & 1) << 11) | (((h2 >> 12) & 7) << 8) | (h2 & 0xFF)
+                val = (val + (delta >> 16)) & 0xFFFF
+                h1 = (h1 & ~0x040F) | (((val >> 11) & 1) << 10) | ((val >> 12) & 0xF)
+                h2 = (h2 & ~0x70FF) | (((val >> 8) & 7) << 12) | (val & 0xFF)
+                struct.pack_into('<HH', out, off, h1, h2)
+        return bytes(out)
+
+    _require(_apply_relocs(tail0, tail_relocs, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == tail2,
+             '3-base TAIL relocation check FAILED for menu-min patch!')
+
+    card_edits = []
+    for (a0, exp0, r0, nm), (_, _, r1, _), (_, _, r2, _) in zip(p0.edits, p1.edits, p2.edits):
+        erels = []
+        if r0 != r1:
+            for off in range(0, len(r0) - 3, 2):
+                if off + 4 <= len(r0):
+                    w0 = struct.unpack_from('<I', r0, off)[0]
+                    w1 = struct.unpack_from('<I', r1, off)[0]
+                    w2 = struct.unpack_from('<I', r2, off)[0]
+                    if ((w1 - w0) & 0xFFFFFFFF) == (wl_card.CHECK_BASES[0] - wl_card.LINK_BASE) and \
+                       ((w2 - w0) & 0xFFFFFFFF) == (wl_card.CHECK_BASES[1] - wl_card.LINK_BASE):
+                        erels.append((off, wl_card.ABS32))
+            _require(_apply_relocs(r0, erels, wl_card.CHECK_BASES[1] - wl_card.LINK_BASE) == r2,
+                     f'3-base EDIT relocation check FAILED for {nm}')
+        card_edits.append(wl_card.CardEdit(address=a0, expected=exp0, replacement=r0, relocs=erels, name=nm))
+
+    def _sec(kind: int, flags: int, payload: bytes) -> bytes:
+        _require(len(payload) % 4 == 0, 'Section payload not 4-byte aligned')
+        return wl_card.SECTION.pack(kind, flags, len(payload)) + payload
+
+    rel_payload = struct.pack(f'<{len(tail_relocs)}I', *((k << 28) | off for off, k in tail_relocs))
+    edits_buf = bytearray(struct.pack('<I', len(card_edits)))
+    for ce in card_edits:
+        edits_buf.extend(struct.pack('<IHH', ce.address, len(ce.replacement), len(ce.relocs)))
+        edits_buf.extend(ce.expected)
+        edits_buf.extend(ce.replacement)
+        edits_buf.extend(bytes((-2 * len(ce.replacement)) % 4))
+        edits_buf.extend(struct.pack(f'<{len(ce.relocs)}I', *((k << 28) | off for off, k in ce.relocs)))
+    if len(edits_buf) % 4:
+        edits_buf.extend(bytes(4 - (len(edits_buf) % 4)))
+
+    init_offs = list(p0.init_offsets)
+    body = (
+        _sec(wl_card.TAIL, wl_card.REQUIRED, tail0)
+        + _sec(wl_card.RELOCS, wl_card.REQUIRED, rel_payload)
+        + _sec(wl_card.EDITS, wl_card.REQUIRED, bytes(edits_buf))
+        + _sec(wl_card.INIT, wl_card.REQUIRED, struct.pack(f'<{len(init_offs)}I', *init_offs))
+    )
+    crc32 = zlib.crc32(body) & 0xFFFFFFFF
+    header = wl_card.HEADER.pack(wl_card.MAGIC, wl_card.FORMAT, resident_id, wl_card.LINK_BASE, len(body), crc32)
+    blob = header + body
+
+    meta = dict(
+        file='Z50/WL.PATCH',
+        variant='menu-min-v1-experimental',
+        size=len(blob),
+        sha256=hashlib.sha256(blob).hexdigest(),
+        resident_id=hex(resident_id),
+        link_base=hex(wl_card.LINK_BASE),
+        tail_size=len(tail0),
+        tail_relocs=len(tail_relocs),
+        edits_count=len(card_edits),
+        init_count=len(init_offs),
+        body_crc32=hex(crc32),
+        relocation_3base_verified=True,
+        features=info,
+        edits=[dict(address=hex(ce.address), size=len(ce.replacement), relocs=len(ce.relocs), name=ce.name) for ce in card_edits],
+    )
+
+    z50_dir = out_dir / 'Z50'
+    z50_dir.mkdir(parents=True, exist_ok=True)
+    (z50_dir / 'WL.PATCH').write_bytes(blob)
+    (z50_dir / 'WL.PATCH.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
+    return blob, meta
+
+
+def main() -> int:
+    print('=== Building EXPERIMENTAL Nikon Z50 C 2.60 Menu-Min v1 WL.PATCH ===')
+    blob, meta = build_menu_test_patch()
+    print(f'  Z50/WL.PATCH : {len(blob):,} B, tail={meta["tail_size"]} B, relocs={meta["tail_relocs"]}, '
+          f'edits={meta["edits_count"]}, init={meta["init_count"]}, crc32={meta["body_crc32"]}')
+    print(f'  SHA-256      : {meta["sha256"]}')
+    print(f'  Output dir   : {MENU_OUT_DIR / "Z50"}')
+    print('  (Default output/z50_card/ and Desktop curated kit were NOT modified.)')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
