@@ -1,6 +1,6 @@
 # AGENTS.md — z50-wonder-lantern-port 工作规矩
 
-本文件是本仓库所有 AI 协作者（Gemini、Muse、Codex 等）与真人贡献者的共同规矩。
+本文件是本仓库所有 AI 协作者与真人贡献者的共同规矩。
 开工前先读完。规矩与任务冲突时，先停下问维护者，不要自行绕过。
 
 项目背景：尼康 Z50（C 2.60）Wonder Lantern 非官方移植，source-only。
@@ -10,9 +10,7 @@
 ## 1. 分支与发布流程（硬规则）
 
 - 实验与修复一律提交到 `review` 分支，**不要直接推 `main`**。
-- `main` 只留已验证版本：独立复核通过 + 真机分步测过，才允许合入。
-- 刷机、合 main、发 release 之前必须先经独立复核（当前由 Muse 执行），
-  结论只有「能刷 / 先别刷」两种；复核说先别刷，就停，不要换说法绕过。
+- `main` 只留已验证版本：真机分步测过、维护者确认后，才允许合入。
 - 审阅修复单用 GitHub Issue 交接（如 Issue #2），修完在提交说明里逐项对应。
 
 ## 2. 固件安全四原则（源自上游 WonderLantern/wonder-lantern-z30 CONTRIBUTING）
