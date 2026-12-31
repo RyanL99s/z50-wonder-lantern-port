@@ -14,7 +14,9 @@
 
 ---
 
-## Status Summary (16 / 37 Features + Experimental 8th-Tab Menu, 106 / 106 Card + 34 / 34 Menu Unicorn Tests)
+## Status Summary (16 / 37 Packaged + Experimental zh-Hans 8th-Tab Menu, 106 / 106 Card + 39 / 39 Menu Unicorn Tests)
+
+“Packaged” does not mean hardware-verified. Seven features passed on one camera (`bitrate-slowmo-uncap`, `video-rot`, `grid3x3`, `red-night`, `film-grain` Pass 5, `date-stamp` mode 1, `starlight` mode 2); others are partial, did not trigger, or are not yet tested on hardware.
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
