@@ -1,6 +1,6 @@
 # GitHub Review Requests (Archived Drafts)
 
-> **Archived 2026-12-30 — do not repost as-is.** These drafts were written on 2026-12-27, before any hardware testing (14 features, 49/49 Unicorn, old `loader_cell=0xC19019F0`), and have already been posted (see [wonder-lantern-z30#154](https://github.com/WonderLantern/wonder-lantern-z30/issues/154)). Current `review` status: 16/37 features + experimental 8th-tab menu, `106/106` card + `34/34` menu Unicorn PASS, single-unit HW verified (`EG163026.BIN` + Pass 5 `GRAIN+STAMP=1` 739 ms + menu `0ab13223`); latest `review` fixes await HW retest — see [README.md](README.md). Kept for the record only.
+> **Archived 2026-12-30 — do not repost as-is.** These drafts were written on 2026-12-27, before any hardware testing (14 features, 49/49 Unicorn, old `loader_cell=0xC19019F0`), and have already been posted (see [wonder-lantern-z30#154](https://github.com/WonderLantern/wonder-lantern-z30/issues/154)). Current `review` status: 16/37 features + experimental zh-Hans 8th-tab menu (Route 1), `106/106` card + `39/39` menu Unicorn PASS, single-unit HW verified (`EG163026.BIN` + Pass 5 `GRAIN+STAMP=1` 739 ms + English menu `0ab13223`); latest `review` fixes await HW retest — see [README.md](README.md). Kept for the record only.
 > Do **not** attach `EG163026.BIN`, `WL.PATCH`, or any Nikon firmware binaries to any issue/discussion.
 
 ---

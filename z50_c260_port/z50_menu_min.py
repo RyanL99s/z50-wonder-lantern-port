@@ -1,23 +1,28 @@
 # SPDX-License-Identifier: MIT
-"""Minimal v1 Nikon Z50 (C 2.60) 8th-tab in-camera menu (English ASCII).
+"""Minimal v1 Nikon Z50 (C 2.60) 8th-tab in-camera menu (Simplified Chinese, Route 1).
 
 Exposes 5 toggles inside a new 8th tab ("WL") on the stock Z50 menu tab bar,
 with live RAM updates and A:\\Z50\\WL.CFG (WLC2, 12 B) persistence:
-  - Row 0: Date Stamp  (Off / Date / Date+Time   -> stamp_mode_addr)
-  - Row 1: Red Night   (Off / 1 / 2 / 3          -> rn_mode_addr)
-  - Row 2: Starlight   (Off / 1/15s / 1/8s / 1/4s -> star_mode_addr)
-  - Row 3: Film Grain  (Off / 1 / 2 / 3          -> grain_mode_addr)
-  - Row 4: Soft Focus  (Off / 1 / 2 / 3          -> soft_mode_addr)
+  - Row 0: 日期水印 (关闭 / 日期 / 日期+时间        -> stamp_mode_addr)
+  - Row 1: 暗红夜视 (关闭 / 1 / 2 / 3             -> rn_mode_addr)
+  - Row 2: 星光     (关闭 / 1/15秒 / 1/8秒 / 1/4秒 -> star_mode_addr)
+  - Row 3: 噪点     (关闭 / 1 / 2 / 3             -> grain_mode_addr)
+  - Row 4: 柔焦     (关闭 / 1 / 2 / 3             -> soft_mode_addr)
 
 Design & safety:
-  - Runs purely inside SD-card Z50/WL.PATCH (NO reflash of EG163026.BIN).
+  - Route 1: runs purely inside SD-card Z50/WL.PATCH (NO reflash of EG163026.BIN).
+  - Reuses stock Z50 zh-Hans font[2] @ 0x106F4123 (847 glyphs) by calling
+    TEXT_UTF16_FN (0x104136B4) with style 0x75 and overriding runtime style
+    byte 0 (0xC201EF28) to font index 2, matching Z30 text.py's pattern.
+  - Build-time _verify_font_glyphs() parses font[2] directly from stock EG
+    (using ValueError, never assert) and rejects any missing glyph or string >24 UTF-16 units.
+  - Keeps ROW_CTRL_FLAGS = 0x1209 and NO ROW_RENDER hook; wraps root_cb[0]
+    (dispatched by stock 0x1041C4B2/0x1041C480/0x1041C35C after page_build)
+    to refresh slots and bind ROOT_PAGE title/label/value widgets to UTF-16 kind 3
+    via stock WIDGET_BIND (0x10412E3E, clearing via kind 0 first).
   - Outputs to a separate directory `output/z50_card_menu_test/` so the
     default `output/z50_card/` build and verified Desktop kit stay untouched.
   - Reuses stock spare icon set 8 (0xEA1 x 6) so IMAGE_LOOKUP is not hooked.
-  - Uses native Z50 text slots (0xC201D9C8, 300 x 12 B, high slots 280..290)
-    with flags 0x1209 (ASCII label + ASCII value) — NO ROW_RENDER hook!
-  - All Z50 anchors come from verified `z50_menu_anchors.py` + stock EG checks
-    (using explicit ValueError, never assert, so checks survive python -O).
 """
 from __future__ import annotations
 
@@ -65,9 +70,13 @@ ROUTE_RESUME = 0x10384332
 TITLE_SLOT = 280
 LABEL_SLOTS = (281, 282, 283, 284, 285)
 VALUE_SLOTS = (286, 287, 288, 289, 290)
-TITLE_TEXT = b'Wonder Lantern\0'
-TEXT_SLOTS_RAM = 0xC201D9C8        # 300 x 12 B table; [entry+4] is 0x33 B buffer ptr (init @ 0x10411702)
-ROW_CTRL_FLAGS = 0x1209            # ASCII label + ASCII value (matches Z30 framework.py)
+TITLE_STR = '微光插件'
+TEXT_SLOTS_RAM = ma.TEXT_SLOTS_RAM  # 0xC201D9C8 (300 x 12 B table; [entry+4] is 0x33 B buffer ptr)
+UNICODE_STYLE = ma.UNICODE_STYLE    # 0x75 (117)
+HANS_FONT = ma.HANS_FONT            # 2 (0x106F4123, 847 glyphs, zh-Hans)
+RUNTIME_UNICODE_STYLE = TEXT_SLOTS_RAM + 0xE10 + UNICODE_STYLE * 16  # 0xC201EF28
+TITLE_WIDGET_ID = ma.TITLE_WIDGET_ID  # 0x944
+ROW_CTRL_FLAGS = 0x1209             # Keep 0x1209 so value widget is created; root_cb[0] binds kind 3
 
 # Verified Z50 menu event IDs (from ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
 EV_MENU_BACK = 0x242
@@ -108,15 +117,52 @@ CFG_SIZE = 12           # magic(4) + stamp(1) + rn(1) + star(1) + grain(1) + sof
 
 MENU_OUT_DIR = ROOT / 'output' / 'z50_card_menu_test'
 
-# ASCII UI strings (English, minimal v1, 5 rows)
+# Simplified Chinese UI strings (Route 1: every character verified in stock Z50 font[2] @ 0x106F4123)
 ROW_SPECS = (
-    ('Date Stamp', ('Off', 'Date', 'Date+Time'), 2),
-    ('Red Night', ('Off', '1', '2', '3'), 3),
-    ('Starlight', ('Off', '1/15s', '1/8s', '1/4s'), 3),
-    ('Film Grain', ('Off', '1', '2', '3'), 3),
-    ('Soft Focus', ('Off', '1', '2', '3'), 3),
+    ('日期水印', ('关闭', '日期', '日期+时间'), 2),
+    ('暗红夜视', ('关闭', '1', '2', '3'), 3),
+    ('星光', ('关闭', '1/15秒', '1/8秒', '1/4秒'), 3),
+    ('噪点', ('关闭', '1', '2', '3'), 3),
+    ('柔焦', ('关闭', '1', '2', '3'), 3),
 )
 ROW_COUNT = len(ROW_SPECS)
+
+
+def _utf16_z(text: str) -> bytes:
+    _require('\0' not in text, f'Embedded NUL in UI string: {text!r}')
+    raw = text.encode('utf-16-le')
+    _require(len(raw) <= 48, f'UTF-16 UI string exceeds 24 code units: {text!r} ({len(raw) // 2})')
+    return raw + b'\0\0'
+
+
+def _load_hif_cmap(im: bzc.Z50StockImage, font_idx: int) -> set[str]:
+    font_addr = im.words(ma.FONT_TABLE_ROM + font_idx * 4, 1)[0]
+    hdr = im.read(font_addr, 0x80)
+    _require(hdr[:4] == b'hif\x01' and hdr[6] == 6,
+             f'Font[{font_idx}] @ {font_addr:#x} is not a supported hif v6 font')
+    sections, desc_len = struct.unpack_from('<HI', hdr, 0x40)
+    descriptors = 5 * (sections - 1)
+    _require(2 <= sections <= 8 and desc_len == descriptors + 6,
+             f'Unexpected font[{font_idx}] section descriptors: sec={sections} len={desc_len}')
+    cursor = 0x40 + 6 + descriptors
+    run_count, = struct.unpack_from('<H', hdr, cursor)
+    cmap_raw = im.read(font_addr + cursor + 2, run_count * 6)
+    chars: set[str] = set()
+    for first, _glyph, run in struct.iter_unpack('<3H', cmap_raw):
+        for cp in range(first, first + run):
+            chars.add(chr(cp))
+    return chars
+
+
+def _verify_font_glyphs(im: bzc.Z50StockImage, strings: list[str], font_idx: int = HANS_FONT) -> int:
+    chars = _load_hif_cmap(im, font_idx)
+    missing: list[tuple[str, str]] = []
+    for s in strings:
+        bad = ''.join(dict.fromkeys(ch for ch in s if ch not in chars))
+        if bad:
+            missing.append((s, bad))
+    _require(not missing, f'Stock font[{font_idx}] missing glyphs: {missing}')
+    return len(chars)
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -140,6 +186,16 @@ def _verify_stock_menu_sites(im: bzc.Z50StockImage) -> None:
              'Unexpected stock PAGE_TABLE_LITERAL')
     stock_pages = struct.unpack('<8H', im.read(ma.PAGE_TABLE_ROM, 16))
     _require(stock_pages[ma.TABS] == 0, f'Expected empty 8th slot in PAGE_TABLE_ROM, got {stock_pages}')
+    style_rom = 0x11D0D614 + (ma.STYLE_BASE_RAM + UNICODE_STYLE * 16 - 0xC1800000)
+    _require(im.read(style_rom, 4) == bytes.fromhex('0f240264'),
+             f'Unexpected stock Unicode style[{UNICODE_STYLE}] bytes')
+    _require(im.words(0x10411888, 1)[0] == ma.FONT_TABLE_ROM,
+             'Unexpected stock FONT_TABLE_ROM reference @ 0x10411888')
+    setup_p_rom = 0x11D0D614 + (SETUP_PAGE_OBJ - 0xC1800000)
+    setup_meta_rom = 0x11D0D614 + (im.words(setup_p_rom + 40, 1)[0] - 0xC1800000)
+    setup_layout_rom = im.words(setup_meta_rom + 8, 1)[0]
+    _require((im.words(setup_layout_rom + 28, 1)[0] >> 16) == TITLE_WIDGET_ID,
+             'Unexpected stock SETUP_PAGE title widget ID')
 
 
 def _n(addr: int) -> str:
@@ -147,9 +203,13 @@ def _n(addr: int) -> str:
 
 
 def add_menu_min(plan, info: dict) -> dict:
-    """Attach the minimal v1 8th-tab English ASCII menu to an assembled Z50 card plan."""
+    """Attach the minimal v1 8th-tab Simplified Chinese (Route 1) menu to an assembled Z50 card plan."""
     im = plan.image
     _verify_stock_menu_sites(im)
+    all_ui_strings = [TITLE_STR] + [lbl for lbl, _, _ in ROW_SPECS] + [
+        v for _, vals, _ in ROW_SPECS for v in vals
+    ]
+    font2_glyph_count = _verify_font_glyphs(im, all_ui_strings, HANS_FONT)
 
     stamp_addr = int(info['date_stamp']['mode_word'], 16)
     rn_addr = int(info['red_night']['mode_word'], 16)
@@ -157,16 +217,16 @@ def add_menu_min(plan, info: dict) -> dict:
     grain_addr = int(info['film_grain']['mode_word'], 16)
     soft_addr = int(info['soft_focus']['mode_word'], 16)
 
-    # --- 1. Persistent state cells & string table ---
+    # --- 1. Persistent state cells & UTF-16LE string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
     cfg_loaded_cell = plan.alloc(bytes(4))         # u32: 0=untried/missing at boot, 1=loaded or edited, 2=retried once on MENU open (missing)
     save_ok_cell = plan.alloc(struct.pack('<I', 1))# u32: result of most recent save_cfg (1=ok, 0=fail)
     cfg_dirty_cell = plan.alloc(bytes(4))          # u32: 1 if last save_cfg failed and should retry on EV_MENU_BACK
     cfg_path_ptr = plan.alloc(CFG_PATH)
-    title_str_ptr = plan.alloc(TITLE_TEXT)
-    row_labels = [plan.alloc(lbl.encode('ascii') + b'\0') for lbl, _, _ in ROW_SPECS]
+    title_str_ptr = plan.alloc(_utf16_z(TITLE_STR))
+    row_labels = [plan.alloc(_utf16_z(lbl)) for lbl, _, _ in ROW_SPECS]
     row_values = [
-        [plan.alloc(v.encode('ascii') + b'\0') for v in vals]
+        [plan.alloc(_utf16_z(v)) for v in vals]
         for _, vals, _ in ROW_SPECS
     ]
     # Pack value pointer tables (padded to 4 entries each for simple indexing)
@@ -189,9 +249,11 @@ def add_menu_min(plan, info: dict) -> dict:
     # --- 2. Build custom ROOT_PAGE (0x3B0) object, callbacks, geometry, layout, native 0x1209 controls, meta ---
     setup_p_rom = 0x11D0D614 + (SETUP_PAGE_OBJ - 0xC1800000)
     setup_cb_rom = im.words(setup_p_rom + 16, 1)[0]
+    setup_cb0 = im.words(setup_cb_rom, 1)[0]
     setup_meta_rom = 0x11D0D614 + (im.words(setup_p_rom + 40, 1)[0] - 0xC1800000)
     setup_layout_rom = im.words(setup_meta_rom + 8, 1)[0]
-    root_cb = plan.alloc(im.read(setup_cb_rom, 20))
+    root_cb_bytes = bytearray(im.read(setup_cb_rom, 20))
+    root_cb = plan.alloc(bytes(root_cb_bytes))
     root_layout_bytes = bytearray(im.read(setup_layout_rom, 32))
     struct.pack_into('<I', root_layout_bytes, 0, TITLE_SLOT)
     root_layout = plan.alloc(bytes(root_layout_bytes))
@@ -236,9 +298,13 @@ def add_menu_min(plan, info: dict) -> dict:
         '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
     ))
 
-    # Reserve code stubs (NO ROW_RENDER hook — stock ROW_RENDER draws native text slots!)
+    # Reserve code stubs (NO ROW_RENDER hook — root_cb[0] binds ROOT_PAGE widgets to UTF-16 kind 3!)
     load_cfg = plan.alloc(bytes(352))
     save_cfg = plan.alloc(bytes(288))
+    put_u16 = plan.alloc(bytes(64))
+    bind_widget = plan.alloc(bytes(80))
+    bind_root_widgets = plan.alloc(bytes(192))
+    root_cb0_wrap = plan.alloc(bytes(64))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
     cycle_row = plan.alloc(bytes(224))
@@ -249,6 +315,9 @@ def add_menu_min(plan, info: dict) -> dict:
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(192))
     restore_wrap = plan.alloc(bytes(48))
+    # Patch ROOT_PAGE cb[0] to point to root_cb0_wrap | 1 (stock 0x1041C4B2/0x1041C480/0x1041C35C).
+    struct.pack_into('<I', root_cb_bytes, 0, root_cb0_wrap | 1)
+    plan.put(root_cb, bytes(root_cb_bytes))
 
     # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
     # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
@@ -319,7 +388,88 @@ def add_menu_min(plan, info: dict) -> dict:
         fr_bad: movs r0, #0; movs r1, #0; movs r2, #0; pop {{r4-r5, pc}};
     ''', format_row, 112))
 
-    # refresh_row(r0=row) -> writes row's ASCII label & current value into native text slots (281..290)
+    # put_u16(r0=utf16_ptr, r1=slot_id): guarded write via TEXT_UTF16_FN(style 0x75),
+    # then override runtime style byte 0 (0xC201EF28) to font[2] (zh-Hans, 847 glyphs).
+    # AAPCS: push {r4, lr} = 8 B aligned.
+    plan.put(put_u16, assemble(f'''
+        push {{r4, lr}};
+        {constant("r2", TEXT_SLOTS_RAM)}
+        add.w r3, r1, r1, lsl #1;
+        add.w r2, r2, r3, lsl #2;
+        ldr r2, [r2, #4];
+        cmp r2, #0; beq pu_done;
+        movs r2, #{UNICODE_STYLE};
+        {constant("r12", ma.TEXT_UTF16_FN | 1)} blx r12;
+        {constant("r2", RUNTIME_UNICODE_STYLE)} movs r3, #{HANS_FONT}; strb r3, [r2];
+        pu_done: pop {{r4, pc}};
+    ''', put_u16, 64))
+
+    # bind_widget(r0=widget, r1=slot_id): transition widget to UTF-16 kind 3 via kind 0 first
+    # (stock 0x10461C2A forbids direct 1/2 -> 3 transition). Safe no-op if NULL or already bound.
+    # AAPCS: push {r4-r6, lr} = 16 B aligned.
+    plan.put(bind_widget, assemble(f'''
+        push {{r4-r6, lr}};
+        movs r4, r0; beq bw_done;
+        mov r5, r1;
+        ldr r2, [r4, #12]; cmp r2, #3; bne bw_set;
+        ldr r2, [r4, #8]; cmp r2, r5; beq bw_done;
+        bw_set:
+        mov r0, r4; movs r1, #0; movs r2, #0;
+        {constant("r12", ma.WIDGET_BIND | 1)} blx r12;
+        mov r0, r4; mov r1, r5; movs r2, #3;
+        {constant("r12", ma.WIDGET_BIND | 1)} blx r12;
+        bw_done: pop {{r4-r6, pc}};
+    ''', bind_widget, 80))
+
+    # bind_root_widgets(r0=root_page_obj): bind title (0x944), labels (layer 1), values (0x10414924).
+    # Guards page->obj_c, page->widgets, and both widget array pointers against NULL.
+    # AAPCS: push {r4-r6, lr} = 16 B aligned.
+    plan.put(bind_root_widgets, assemble(f'''
+        push {{r4-r6, lr}};
+        movs r4, r0; beq br_done;
+        ldr r1, [r4, #12]; cmp r1, #0; beq br_rows;
+        {constant("r0", TITLE_WIDGET_ID)}
+        {constant("r12", ma.WIDGET_FIND | 1)} blx r12;
+        {constant("r1", TITLE_SLOT)}
+        {constant("r12", bind_widget | 1)} blx r12;
+        br_rows:
+        ldr r5, [r4, #36]; cmp r5, #0; beq br_done;
+        ldr r0, [r5, #8]; cmp r0, #0; beq br_vals;
+        movs r6, #0;
+        br_lloop:
+        cmp r6, #{ROW_COUNT}; bhs br_vals;
+        mov r0, r5; movs r1, #1; mov r2, r6;
+        {constant("r12", ma.WIDGET_LAYER_GET | 1)} blx r12;
+        {constant("r1", label_slot_tbl)} ldrh r1, [r1, r6, lsl #1];
+        {constant("r12", bind_widget | 1)} blx r12;
+        adds r6, r6, #1; b br_lloop;
+        br_vals:
+        ldr r0, [r5, #12]; cmp r0, #0; beq br_done;
+        movs r6, #0;
+        br_vloop:
+        cmp r6, #{ROW_COUNT}; bhs br_done;
+        mov r0, r5; mov r1, r6; movs r2, #0;
+        {constant("r12", ma.WIDGET_VALUE_GET | 1)} blx r12;
+        {constant("r1", value_slot_tbl)} ldrh r1, [r1, r6, lsl #1];
+        {constant("r12", bind_widget | 1)} blx r12;
+        adds r6, r6, #1; b br_vloop;
+        br_done: pop {{r4-r6, pc}};
+    ''', bind_root_widgets, 192))
+
+    # root_cb0_wrap(r0=page_obj): calls copied stock setup_cb[0], then refreshes UTF-16 slots
+    # (re-applying font[2] in case a stock screen reset style 0x75) and binds ROOT_PAGE widgets.
+    # AAPCS: push {r4, lr} = 8 B aligned.
+    plan.put(root_cb0_wrap, assemble(f'''
+        push {{r4, lr}};
+        mov r4, r0;
+        {constant("r12", setup_cb0 | 1)} blx r12;
+        {constant("r0", root_page_obj)} cmp r4, r0; bne rc_done;
+        {constant("r12", refresh_all | 1)} blx r12;
+        mov r0, r4; {constant("r12", bind_root_widgets | 1)} blx r12;
+        rc_done: pop {{r4, pc}};
+    ''', root_cb0_wrap, 64))
+
+    # refresh_row(r0=row) -> writes row's UTF-16 label & current value into native text slots (281..290)
     plan.put(refresh_row, assemble(f'''
         push {{r4-r6, lr}};
         mov r4, r0;
@@ -328,22 +478,22 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r5", render_state)}
         str r4, [r5, #0]; str r0, [r5, #4]; str r1, [r5, #8]; str r2, [r5, #12];
         mov r6, r1;
-        {constant("r1", label_slot_tbl)} ldrh r1, [r1, r4, lsl #1]; movs r2, #0;
-        {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        {constant("r1", label_slot_tbl)} ldrh r1, [r1, r4, lsl #1];
+        {constant("r12", put_u16 | 1)} blx r12;
         mov r0, r6;
-        {constant("r1", value_slot_tbl)} ldrh r1, [r1, r4, lsl #1]; movs r2, #0;
-        {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        {constant("r1", value_slot_tbl)} ldrh r1, [r1, r4, lsl #1];
+        {constant("r12", put_u16 | 1)} blx r12;
         rf_done: pop {{r4-r6, pc}};
     ''', refresh_row, 128))
 
-    # refresh_all() -> writes title slot 280 + all 5 rows' label/value slots
+    # refresh_all() -> writes title slot 280 + all 5 rows' UTF-16 label/value slots
     # Guarded by TEXT_SLOTS_RAM[TITLE_SLOT].ptr != 0 so early calls never deref NULL.
     plan.put(refresh_all, assemble(f'''
         push {{r4, lr}};
         {constant("r0", TEXT_SLOTS_RAM)} ldr.w r0, [r0, #{TITLE_SLOT * 12 + 4}];
         cmp r0, #0; beq ra_end;
-        {constant("r0", title_str_ptr)} {constant("r1", TITLE_SLOT)} movs r2, #0;
-        {constant("r12", ma.TEXT_ASCII_FN | 1)} blx r12;
+        {constant("r0", title_str_ptr)} {constant("r1", TITLE_SLOT)}
+        {constant("r12", put_u16 | 1)} blx r12;
         movs r4, #0;
         ra_loop:
         cmp r4, #{ROW_COUNT}; bhs ra_end;
@@ -547,7 +697,7 @@ def add_menu_min(plan, info: dict) -> dict:
     plan.init_offsets = list(getattr(plan, 'init_offsets', ())) + [load_cfg - plan.tail_base]
 
     menu_info = dict(
-        version='min-v1-ascii',
+        version='min-v1-zh-hans',
         tab_index=ma.TABS,
         tab_bar_ram=hex(ma.TAB_BAR_RAM),
         tab_meta_ram=hex(ma.TAB_META_RAM),
@@ -556,6 +706,7 @@ def add_menu_min(plan, info: dict) -> dict:
         row_height=ma.TAB_ROW,
         root_page=ROOT_PAGE,
         root_page_obj=hex(root_page_obj),
+        root_cb=hex(root_cb),
         root_dispatch=hex(root_dispatch),
         root_ev_tbl=hex(root_ev_tbl),
         stay_dest=hex(STAY_DEST),
@@ -570,9 +721,28 @@ def add_menu_min(plan, info: dict) -> dict:
         cfg_path='A:\\Z50\\WL.CFG',
         cfg_magic='WLC2',
         cfg_size=CFG_SIZE,
+        chinese_font=dict(
+            route='route-1-sd-only-stock-font',
+            font_index=HANS_FONT,
+            font_table_rom=hex(ma.FONT_TABLE_ROM),
+            font_glyph_count=font2_glyph_count,
+            unicode_style=UNICODE_STYLE,
+            runtime_unicode_style=hex(RUNTIME_UNICODE_STYLE),
+            title_widget_id=hex(TITLE_WIDGET_ID),
+            text_utf16_fn=hex(ma.TEXT_UTF16_FN),
+            widget_bind=hex(ma.WIDGET_BIND),
+            widget_find=hex(ma.WIDGET_FIND),
+            widget_layer_get=hex(ma.WIDGET_LAYER_GET),
+            widget_value_get=hex(ma.WIDGET_VALUE_GET),
+            setup_cb0=hex(setup_cb0),
+        ),
         functions=dict(
             load_cfg=hex(load_cfg),
             save_cfg=hex(save_cfg),
+            put_u16=hex(put_u16),
+            bind_widget=hex(bind_widget),
+            bind_root_widgets=hex(bind_root_widgets),
+            root_cb0_wrap=hex(root_cb0_wrap),
             refresh_row=hex(refresh_row),
             refresh_all=hex(refresh_all),
             cycle_row=hex(cycle_row),

@@ -11,10 +11,14 @@ and verifies:
   5. RESTORE_SITE wrap (restores tab 7 & root cursor 0, pre-populates slots 280..290, NULL guard)
   6. PAGE_GET hook (serves custom root page for (2, 0x3B0), passes stock through)
   7. open_root zeroes root page cursor (+0x16 / +0x18), calls refresh_all & focus draw
-  8. Native 0x1209 ASCII text slots (280..290) with stock ROW_RENDER preserved untouched
-  9. cycle_row(+1/-1) wraps cleanly on all 5 rows, updates live RAM & saves 12B WLC2 WL.CFG
- 10. Cold-boot reload, corrupt WL.CFG, deferred retry (0->1 / 0->2), dirty retry on EV_MENU_BACK
- 11. AAPCS 8-byte SP alignment across all native calls made by menu stubs
+  8. Native UTF-16LE text slots (280..290, style 0x75, runtime font[2] override @ 0xC201EF28)
+     with ROW_CTRL_FLAGS 0x1209 & stock ROW_RENDER preserved untouched
+  9. root_cb[0] wrapper invokes stock setup_cb[0], refreshes slots & binds title/label/value
+     widgets to kind 3 via WIDGET_BIND (0 -> 3), with NULL guards and idempotency
+ 10. cycle_row(+1/-1) wraps cleanly on all 5 rows, updates live RAM & saves 12B WLC2 WL.CFG
+ 11. Cold-boot reload, corrupt WL.CFG, deferred retry (0->1 / 0->2), dirty retry on EV_MENU_BACK
+ 12. Build-time font[2] glyph & UTF-16 length guards reject missing CJK chars / >24 code units
+ 13. AAPCS 8-byte SP alignment across all native calls made by menu stubs
 """
 from __future__ import annotations
 
@@ -38,9 +42,39 @@ ROOT = HERE.parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import build_z50_card as bzc  # noqa: E402
 import test_z50_card_unicorn as tbase  # noqa: E402
 import z50_menu_anchors as ma  # noqa: E402
 import z50_menu_min as mm  # noqa: E402
+
+EXPECTED_INITIAL = [
+    (280, '微光插件'),
+    (281, '日期水印'), (286, '关闭'),
+    (282, '暗红夜视'), (287, '关闭'),
+    (283, '星光'), (288, '关闭'),
+    (284, '噪点'), (289, '关闭'),
+    (285, '柔焦'), (290, '关闭'),
+]
+
+
+def _read_utf16z(sim, ptr: int, max_chars: int = 32) -> str:
+    units = []
+    for i in range(max_chars):
+        u, = struct.unpack('<H', sim.uc.mem_read(ptr + i * 2, 2))
+        if u == 0:
+            break
+        units.append(u)
+    return bytes(struct.pack(f'<{len(units)}H', *units)).decode('utf-16-le')
+
+
+def _init_text_slots(sim, buf_base: int = 0xC6200000) -> None:
+    for slot in range(280, 291):
+        sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', buf_base + (slot - 280) * 0x40))
+
+
+def _clear_text_slots(sim) -> None:
+    for slot in range(280, 291):
+        sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', 0))
 
 EG_PATH = ROOT / 'output' / 'z50_card' / 'EG163026.BIN'
 REPORT_PATH = ROOT / 'output' / 'z50_card' / 'EG163026.json'
@@ -175,12 +209,18 @@ def main() -> int:
             sim.stubs[_addr] = _wrap_aapcs(_nm, sim.stubs[_addr])
 
     rendered = []
-    def _mock_text_ascii():
+    bad_styles = []
+    def _mock_text_utf16():
         s_ptr = sim.uc.reg_read(UC_ARM_REG_R0)
         slot = sim.uc.reg_read(UC_ARM_REG_R1)
-        rendered.append((slot, sim._cstr(s_ptr)))
+        style = sim.uc.reg_read(UC_ARM_REG_R2)
+        if style != mm.UNICODE_STYLE:
+            bad_styles.append((slot, style))
+        # Simulate stock TEXT_UTF16_FN overwriting runtime style byte 0 back to ROM font 0x0F.
+        sim.uc.mem_write(mm.RUNTIME_UNICODE_STYLE, b'\x0f\x24\x64\x02')
+        rendered.append((slot, _read_utf16z(sim, s_ptr)))
         sim._ret(0)
-    sim.stubs[ma.TEXT_ASCII_FN] = _wrap_aapcs('TEXT_ASCII_FN', _mock_text_ascii)
+    sim.stubs[ma.TEXT_UTF16_FN] = _wrap_aapcs('TEXT_UTF16_FN', _mock_text_utf16)
 
     sim.uc.mem_write(last_cell, struct.pack('<H', 1))
     sim.uc.mem_write(ma.TAB_BAR_RAM + 22, struct.pack('<HH', 4, 3))
@@ -193,7 +233,7 @@ def main() -> int:
         sim.uc.reg_write(UC_ARM_REG_PC, pc)
     sim.stubs[ma.RESTORE_RESUME] = _mock_restore_resume
     # 7a. When TEXT_SLOTS_RAM[280].ptr == 0 (early boot), refresh_all must safely NO-OP.
-    sim.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0))
+    _clear_text_slots(sim)
     rendered.clear()
     sim.call_thumb(ma.RESTORE_SITE)
     bar_row, bar_scr = struct.unpack('<HH', sim.uc.mem_read(ma.TAB_BAR_RAM + 22, 4))
@@ -202,23 +242,18 @@ def main() -> int:
           (bar_row, bar_scr) == (7, 0) and (rt_row, rt_scr) == (0, 0) and rendered == [],
           f'bar=({bar_row},{bar_scr}) root=({rt_row},{rt_scr}) rendered={len(rendered)}')
 
-    # 7b. Initialize TEXT_SLOTS_RAM[280].ptr as 0x10411702 does; even with last_tab_cell=0,
-    #     opening MENU (RESTORE_SITE) must pre-populate slots 280..290 so tab 7 is never blank!
-    sim.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0xC6200000))
+    # 7b. Initialize TEXT_SLOTS_RAM[280..290].ptr as 0x10411702 does; even with last_tab_cell=0,
+    #     opening MENU (RESTORE_SITE) must pre-populate UTF-16LE slots 280..290 & set font[2]!
+    _init_text_slots(sim)
     sim.uc.mem_write(last_cell, struct.pack('<H', 0))
     rendered.clear()
     sim.call_thumb(ma.RESTORE_SITE)
-    check('RESTORE_SITE pre-populates slots 280..290 even when last_tab_cell=0 (no blank 8th tab)',
-          rendered == [
-              (280, 'Wonder Lantern'),
-              (281, 'Date Stamp'), (286, 'Off'),
-              (282, 'Red Night'), (287, 'Off'),
-              (283, 'Starlight'), (288, 'Off'),
-              (284, 'Film Grain'), (289, 'Off'),
-              (285, 'Soft Focus'), (290, 'Off'),
-          ], str(rendered))
+    rt_font = sim.uc.mem_read(mm.RUNTIME_UNICODE_STYLE, 1)[0]
+    check('RESTORE_SITE pre-populates UTF-16 slots 280..290 (style 0x75, font[2]=2)',
+          rendered == EXPECTED_INITIAL and not bad_styles and rt_font == mm.HANS_FONT,
+          f'font={rt_font} bad_styles={bad_styles} rendered={rendered}')
 
-    # --- 8. Verify native 0x1209 row controls & open_root populates text slots 280..290 ---
+    # --- 8. Verify native 0x1209 row controls & open_root populates UTF-16 text slots 280..290 ---
     or_redraw = []
     or_focus = []
     sim.stubs[mm.PAGE_SHOW_REDRAW] = _wrap_aapcs('PAGE_SHOW_REDRAW', lambda: (
@@ -233,7 +268,7 @@ def main() -> int:
     rc_ptr = struct.unpack('<I', sim.uc.mem_read(rm_ptr + 12, 4))[0]
     c_row0 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr, 28))
     c_row4 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr + 4 * 28, 28))
-    check('Root row controls use native ASCII flags 0x1209 & slots 281..290',
+    check('Root row controls keep flags 0x1209 (so value widgets are built) & slots 281..290',
           c_row0[0] == 281 and c_row0[4] == 0x1209 and c_row0[5] == 286 and c_row0[6] == 0x12CE
           and c_row4[0] == 285 and c_row4[4] == 0x1209 and c_row4[5] == 290 and c_row4[6] == 0x12D2,
           f'r0={c_row0} r4={c_row4}')
@@ -244,15 +279,91 @@ def main() -> int:
     check('open_root zeroes cursor, redraws & focuses CID 0x12CE, returns 0',
           rc_or == 0 and struct.unpack('<HH', sim.uc.mem_read(root_obj + 0x16, 4)) == (0, 0)
           and or_redraw == [(2, mm.ROOT_PAGE)] and or_focus == [(root_obj, mm.ROW_CONTROL_IDS[0])])
-    check('open_root writes title (280) + 5 labels (281..285) + 5 values (286..290)',
-          rendered == [
-              (280, 'Wonder Lantern'),
-              (281, 'Date Stamp'), (286, 'Off'),
-              (282, 'Red Night'), (287, 'Off'),
-              (283, 'Starlight'), (288, 'Off'),
-              (284, 'Film Grain'), (289, 'Off'),
-              (285, 'Soft Focus'), (290, 'Off'),
-          ], str(rendered))
+    check('open_root writes UTF-16 title (280) + 5 labels (281..285) + 5 values (286..290)',
+          rendered == EXPECTED_INITIAL and minfo['version'] == 'min-v1-zh-hans', str(rendered))
+
+    # --- 9. root_cb[0] wrapper: setup_cb0, NULL guards, kind 1/2/6 -> 0 -> 3 bind & idempotency ---
+    cf = minfo['chinese_font']
+    setup_cb0_addr = int(cf['setup_cb0'], 16) & ~1
+    rcb_tbl = reloc(minfo['root_cb'])
+    rcb0_ptr = struct.unpack('<I', sim.uc.mem_read(rcb_tbl, 4))[0]
+    rcb0_expected = reloc(minfo['functions']['root_cb0_wrap']) | 1
+    cb0_calls = []
+    bind_calls = []
+    find_calls = []
+    layer_calls = []
+    val_calls = []
+    fake_title_w = 0xC6300000
+    fake_lbl_ws = [0xC6300100 + i * 0x40 for i in range(5)]
+    fake_val_ws = [0xC6300300 + i * 0x40 for i in range(5)]
+    fake_objc = 0xC6300800
+    fake_wcont = 0xC6300900
+    sim.uc.mem_write(fake_wcont + 8, struct.pack('<II', 0xC6300A00, 0xC6300B00))
+    sim.uc.mem_write(fake_title_w + 8, struct.pack('<II', 0x254, 6))  # stock title kind=6
+    for i in range(5):
+        sim.uc.mem_write(fake_lbl_ws[i] + 8, struct.pack('<II', 281 + i, 2))
+        sim.uc.mem_write(fake_val_ws[i] + 8, struct.pack('<II', 286 + i, 2))
+    sim.stubs[setup_cb0_addr] = _wrap_aapcs('setup_cb0', lambda: (
+        cb0_calls.append(sim.uc.reg_read(UC_ARM_REG_R0)), sim._ret(0)
+    ))
+    def _mock_wfind():
+        wid = sim.uc.reg_read(UC_ARM_REG_R0)
+        find_calls.append((wid, sim.uc.reg_read(UC_ARM_REG_R1)))
+        sim._ret(fake_title_w if wid == mm.TITLE_WIDGET_ID else 0)
+    def _mock_wlayer():
+        r = sim.uc.reg_read(UC_ARM_REG_R2)
+        layer_calls.append(r)
+        sim._ret(fake_lbl_ws[r] if r < 5 else 0)
+    def _mock_wval():
+        r = sim.uc.reg_read(UC_ARM_REG_R1)
+        val_calls.append(r)
+        sim._ret(fake_val_ws[r] if r < 5 else 0)
+    def _mock_wbind():
+        w = sim.uc.reg_read(UC_ARM_REG_R0)
+        sl = sim.uc.reg_read(UC_ARM_REG_R1)
+        kd = sim.uc.reg_read(UC_ARM_REG_R2)
+        bind_calls.append((w, sl, kd))
+        sim.uc.mem_write(w + 8, struct.pack('<II', sl, kd))
+        sim._ret(1)
+    sim.stubs[ma.WIDGET_FIND] = _wrap_aapcs('WIDGET_FIND', _mock_wfind)
+    sim.stubs[ma.WIDGET_LAYER_GET] = _wrap_aapcs('WIDGET_LAYER_GET', _mock_wlayer)
+    sim.stubs[ma.WIDGET_VALUE_GET] = _wrap_aapcs('WIDGET_VALUE_GET', _mock_wval)
+    sim.stubs[ma.WIDGET_BIND] = _wrap_aapcs('WIDGET_BIND', _mock_wbind)
+
+    # 9a. NULL obj_c/widgets safe no-op, while re-applying font[2] after stock reset
+    sim.uc.mem_write(mm.RUNTIME_UNICODE_STYLE, b'\x0f\x24\x64\x02')
+    sim.uc.mem_write(root_obj + 12, struct.pack('<I', 0))
+    sim.uc.mem_write(root_obj + 36, struct.pack('<I', 0))
+    sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
+    check('root_cb[0] guards NULL widget containers & re-applies font[2]=2',
+          rcb0_ptr == rcb0_expected and cb0_calls == [root_obj]
+          and not find_calls and not layer_calls and not val_calls and not bind_calls
+          and sim.uc.mem_read(mm.RUNTIME_UNICODE_STYLE, 1)[0] == mm.HANS_FONT,
+          f'cb0={cb0_calls} bind={len(bind_calls)}')
+
+    # 9b. Populated widgets: all 11 transition (0, 0) -> (slot, 3)
+    sim.uc.mem_write(root_obj + 12, struct.pack('<I', fake_objc))
+    sim.uc.mem_write(root_obj + 36, struct.pack('<I', fake_wcont))
+    sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
+    expected_binds = []
+    for w, sl in [(fake_title_w, 280)] + list(zip(fake_lbl_ws, range(281, 286))) + list(zip(fake_val_ws, range(286, 291))):
+        expected_binds.append((w, 0, 0))
+        expected_binds.append((w, sl, 3))
+    check('root_cb[0] binds title + 5 labels + 5 values to UTF-16 kind 3 via 0->3',
+          bind_calls == expected_binds and find_calls == [(mm.TITLE_WIDGET_ID, fake_objc)],
+          f'binds={len(bind_calls)}')
+
+    # 9c. Idempotent re-entry: already kind=3 with matching slot -> 0 extra binds
+    bind_calls.clear()
+    sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
+    check('root_cb[0] skips redundant WIDGET_BIND once widgets match kind=3 & slot',
+          bind_calls == [], f'extra={len(bind_calls)}')
+
+    # 9d. Non-root page passed to root_cb[0]: only forwards setup_cb0
+    cb0_calls.clear(); rendered.clear()
+    sim.call_thumb(rcb0_ptr & ~1, r0=ma.TAB_BAR_RAM)
+    check('root_cb[0] ignores non-root page after setup_cb0',
+          cb0_calls == [ma.TAB_BAR_RAM] and rendered == [] and bind_calls == [])
 
     # --- 10. cycle_row(+1/-1) live updates, wrap-around & WL.CFG (WLC2, 12 B) save ---
     cycle_fn = reloc(minfo['functions']['cycle_row'])
@@ -284,9 +395,9 @@ def main() -> int:
     # Confirm refresh_all reflects new live values in native text slots
     rendered.clear()
     sim.call_thumb(reloc(minfo['functions']['refresh_all']))
-    check('refresh_all writes updated values to native text slots (Date+Time, 1/15s, Grain=3, Soft=2)',
-          (286, 'Date+Time') in rendered and (287, '3') in rendered
-          and (288, '1/15s') in rendered and (289, '3') in rendered
+    check('refresh_all writes updated UTF-16 values (日期+时间, 1/15秒, 噪点=3, 柔焦=2)',
+          (286, '日期+时间') in rendered and (287, '3') in rendered
+          and (288, '1/15秒') in rendered and (289, '3') in rendered
           and (290, '2') in rendered,
           str(rendered))
 
@@ -350,7 +461,7 @@ def main() -> int:
     # Mock stock redraw helpers to prove instant LCD refresh is invoked with exact ABI
     redraw_calls = []
     focus_calls = []
-    sim_rt.stubs[ma.TEXT_ASCII_FN] = lambda: sim_rt._ret(0)
+    sim_rt.stubs[ma.TEXT_UTF16_FN] = lambda: sim_rt._ret(0)
     sim_rt.stubs[mm.PAGE_SHOW_REDRAW] = lambda: (
         redraw_calls.append((sim_rt.uc.reg_read(UC_ARM_REG_R0), sim_rt.uc.reg_read(UC_ARM_REG_R1))),
         sim_rt._ret(0),
@@ -425,10 +536,10 @@ def main() -> int:
           f'flag={struct.unpack("<I", sim_def.uc.mem_read(cfg_flag_d, 4))[0]} modes={_d_modes()}')
     # Now SD mounts with WL.CFG (2,3,1,3,2); opening MENU (RESTORE_SITE) retries load_cfg()!
     sim_def.vfs['A:\\Z50\\WL.CFG'] = bytearray(struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 2, 3, 1, 3, 2, 0, 0, 0))
-    sim_def.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0xC6200000))
+    _init_text_slots(sim_def)
     def_rendered = []
-    sim_def.stubs[ma.TEXT_ASCII_FN] = lambda: (
-        def_rendered.append((sim_def.uc.reg_read(UC_ARM_REG_R1), sim_def._cstr(sim_def.uc.reg_read(UC_ARM_REG_R0)))),
+    sim_def.stubs[ma.TEXT_UTF16_FN] = lambda: (
+        def_rendered.append((sim_def.uc.reg_read(UC_ARM_REG_R1), _read_utf16z(sim_def, sim_def.uc.reg_read(UC_ARM_REG_R0)))),
         sim_def._ret(0),
     )
     def _mock_restore_resume_d():
@@ -438,10 +549,10 @@ def main() -> int:
         sim_def.uc.reg_write(UC_ARM_REG_PC, pc)
     sim_def.stubs[ma.RESTORE_RESUME] = _mock_restore_resume_d
     sim_def.call_thumb(ma.RESTORE_SITE)
-    check('RESTORE_SITE retries load_cfg() when cfg_loaded=0, sets cfg_loaded=1 & renders loaded values',
+    check('RESTORE_SITE retries load_cfg() when cfg_loaded=0, sets cfg_loaded=1 & renders loaded UTF-16 values',
           struct.unpack('<I', sim_def.uc.mem_read(cfg_flag_d, 4))[0] == 1
           and _d_modes() == (2, 3, 1, 3, 2)
-          and (286, 'Date+Time') in def_rendered and (289, '3') in def_rendered,
+          and (286, '日期+时间') in def_rendered and (289, '3') in def_rendered,
           f'modes={_d_modes()} rendered={def_rendered}')
     # Once cfg_loaded=1, changing WL.CFG on disk must NOT overwrite live in-session values on MENU reopen
     sim_def.vfs['A:\\Z50\\WL.CFG'] = bytearray(struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -460,8 +571,8 @@ def main() -> int:
         open_cnt[0] += 1
         return _orig_open_m()
     sim_miss.stubs[mm.Z50_OPEN] = _cnt_open_m
-    sim_miss.uc.mem_write(mm.TEXT_SLOTS_RAM + mm.TITLE_SLOT * 12 + 4, struct.pack('<I', 0xC6200000))
-    sim_miss.stubs[ma.TEXT_ASCII_FN] = lambda: sim_miss._ret(0)
+    _init_text_slots(sim_miss)
+    sim_miss.stubs[ma.TEXT_UTF16_FN] = lambda: sim_miss._ret(0)
     def _mock_rr_m():
         sp = sim_miss.uc.reg_read(UC_ARM_REG_SP)
         _, pc = struct.unpack('<II', sim_miss.uc.mem_read(sp, 8))
@@ -496,7 +607,22 @@ def main() -> int:
           and pass_hits == [(rt_root, mm.EV_MENU_BACK)],
           f'fail=({s_ok_fail},{d_fail}) rec=({s_ok_rec},{d_rec})')
 
-    # --- 17. AAPCS 8-byte stack alignment check across all native calls in menu stubs ---
+    # --- 17. Build-time font[2] glyph coverage & UTF-16 length guards ---
+    im_stock = bzc.Z50StockImage(bzc.Z50_EG_PATH.read_bytes())
+    glyph_ok = False
+    try:
+        mm._verify_font_glyphs(im_stock, ['胶颗粒'], mm.HANS_FONT)
+    except ValueError:
+        glyph_ok = True
+    len_ok = False
+    try:
+        mm._utf16_z('一' * 25)
+    except ValueError:
+        len_ok = True
+    check('Build-time guards reject missing font[2] glyphs & strings >24 UTF-16 units',
+          glyph_ok and len_ok, f'glyph_ok={glyph_ok} len_ok={len_ok}')
+
+    # --- 18. AAPCS 8-byte stack alignment check across all native calls in menu stubs ---
     check('All native calls inside menu stubs are AAPCS 8-byte SP aligned',
           len(sp_misaligned) == 0, f'misaligned={sp_misaligned}')
 
