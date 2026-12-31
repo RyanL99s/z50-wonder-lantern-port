@@ -14,7 +14,7 @@
 
 ---
 
-## Status Summary (16 / 37 Features + Experimental 8th-Tab Menu, 105 / 105 Card + 34 / 34 Menu Unicorn Tests)
+## Status Summary (16 / 37 Features + Experimental 8th-Tab Menu, 106 / 106 Card + 34 / 34 Menu Unicorn Tests)
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
@@ -27,7 +27,7 @@
 | 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | Unicorn PASS (retest on HW after `jpeg_encode` Pass 5 + review fixes) |
 | 8 | `photo-lut` | `Z50/LUT.BIN` (`WL3L` 17³ tetrahedral 3D LUT) | Unicorn PASS (fixed dedup guard `[sp,#112]`, `LUT.BIN` leak on error, odd NV12 chroma, `.cube` domain scaling; **retest on HW**) |
 | 9 | `film-grain` | `Z50/GRAIN.ON` (`1`/`2`/`3`) | **HW PASS (Pass 5)** (`GRAIN.ON=3 + STAMP.ON=1`: `5,352 ms → 739 ms`, **7.24×** via 4-slot dedup + 32 B `ldmia`/`stmia` bursts + SIMD; seed now mixes `0xC18FFFF0` ms clock — **retest on HW**) |
-| 10 | `date-stamp` | `Z50/STAMP.ON` (`1`/`2`) | **HW PASS** (`1`: orange date stamp, fast & stable; `STAMP=2` dedup guard `[sp,#112]` fixed — **retest `2` on HW**) |
+| 10 | `date-stamp` | `Z50/STAMP.ON` (`1`/`2`) | **HW PASS** (`1`: orange date stamp, fast & stable; `STAMP=2` dedup guard `[sp,#112]` & hour/min bounds fixed — **retest `2` on HW**) |
 | 11 | `iso-double-click` | `Z50/ISODBL.ON` (`1`) | **HW Did Not Trigger** (`(1, 0x20000000)` key mask unverified on Z50) |
 | 12 | `starlight` | `Z50/STAR.ON` (`1`/`2`/`3`) | **HW PASS** (`2` = 1/8s: noticeably brighter, smooth & stable) |
 | 13 | `net-priority` | `Z50/NETPR.ON` (`1`/`2`) | Unicorn PASS (not yet HW tested) |
@@ -39,7 +39,7 @@
 ### Recent Critical Fixes (2026-12-29 – 2026-12-31)
 - **`jp_process` dedup guard clobber (`review` #2)**: Expanded frame `sub sp, #112` → `sub sp, #120` (160 B total with 40 B push, 8-byte aligned) and moved the dedup-active guard from `[sp,#60]` (overwritten by LUT PRNG and 15 B `STAMP=2` text) to **`[sp,#112]`**; added LUT+grain and `STAMP=2` dedup regression tests.
 - **AAPCS 8-byte stack alignment (`review` #2)**: Fixed misaligned `push`/`sub sp` sites in `build_z50_card.py` (`jpeg_asm_src`, `jp_process`, `jp_cache_rows`, `jp_cache_band`, `jp_cache_band_c`, `pri_tick`, `pt_apply_tbl`, `ss_cfg`) and `z50_menu_min.py` (`load_cfg`, `save_cfg`, `cycle_row`, `route_stub`).
-- **Grain seed, `LUT.BIN` leak, odd NV12 & `-O` checks**: Mixed `Z50_JP_MS_CLOCK` (`0xC18FFFF0`) into grain PRNG seeds; freed `14,747 B` buffer on invalid/short `LUT.BIN`; fixed odd-dimension NV12 chroma averaging (`has_x1 + has_y1`); replaced all 8 remaining `assert`s in `build_z50_card.py` with explicit `_require()` (`ValueError`); added `.cube` `DOMAIN_MIN`/`DOMAIN_MAX` normalization in `cube_to_z50_lut.py`; closed leftover handles on `Z50_OPEN` failure; fixed `Z50Sim._fd_write` mock ABI (`*r3`).
+- **Grain seed, `LUT.BIN` leak, odd NV12, `STAMP=2` bounds & `-O` checks**: Mixed `Z50_JP_MS_CLOCK` (`0xC18FFFF0`) into grain PRNG seeds; freed `14,747 B` buffer on invalid/short `LUT.BIN` (`lut_rd` uses `cmp/bhs`); validated hour (`0..23`) and minute (`0..59`) in `STAMP=2` before indexing `FONT_5X7`; fixed odd-dimension NV12 chroma averaging (`has_x1 + has_y1`); replaced all 8 remaining `assert`s in `build_z50_card.py` with explicit `_require()` (`ValueError`); added `.cube` `DOMAIN_MIN`/`DOMAIN_MAX` normalization in `cube_to_z50_lut.py`; closed leftover handles on `Z50_OPEN` failure; fixed `Z50Sim._fd_write` mock ABI (`*r3`).
 - **Earlier baseline fixes (2026-12-29)**: `Z50_FS_OK = 0x04390080` (`130` hits vs Z30's `0x04370080`), `Z50_LOADER_CELL = 0xC19015F0` (`0xD8` B alignment gap between `th_brk` and `bodyvr`), `jpeg_encode @ 0x100A9EBA` `[r0]` dereference (`desc**`).
 - **`menu-framework` & experimental 8th-tab menu**: Mapped in [z50_menu_anchors.py](z50_c260_port/z50_menu_anchors.py) / [MENU_FRAMEWORK_Z50_ANCHORS.md](z50_c260_port/MENU_FRAMEWORK_Z50_ANCHORS.md); implemented in [z50_menu_min.py](z50_c260_port/z50_menu_min.py) (removed broken `ROW_RENDER` hook, switched to native `0x1209` ASCII text slots `280..290`, added `TEXT_SLOTS_RAM[280].ptr != 0` guard, deferred `cfg_loaded` `0→1/2` retry, and `EV_MENU_BACK` `save_cfg` dirty retry).
 
@@ -72,8 +72,8 @@
 | Artifact / Symbol | Verified Value | Verified By |
 | :--- | :--- | :--- |
 | `EG163026.BIN` (`31,409,130 B`, `loader_cell=0xC19015F0`, `Z50_FS_OK=0x04390080`, `resident_id=0x5e0aec7f`) | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Local `check_repro.py` + **1× physical Z50 C 2.60 (`S=0F` / `S=01`)** *(previous `0xC19019F0`/`0x04370080` build `e1d34164...` pinned in audit doc, reproduced on `Fenestra#22`)* |
-| `Z50/WL.PATCH` (`11,528 B`, `tail=10,572 B`, `relocs=57`, `edits=27`, `resident_id=0x5e0aec7f`) | `23586e99bea2eabcb7d90a08f4cbe71e205b540924beed5379702663a56d2c5b` | Local `check_repro.py` (**105/105** Unicorn under `python -O`; **HW retest pending**) |
-| Experimental menu `Z50/WL.PATCH` (`17,312 B`, `tail=15,708 B`, `relocs=161`, `edits=36`, `init=2`, `body_crc32=0xf7dc9b77`) | `531a1e3f225e29ab518153c06baa62dceb7d7d2cf64733f19120dbe15478a941` | Local `test_z50_menu_unicorn.py` (**34/34** Unicorn; **HW retest pending**) |
+| `Z50/WL.PATCH` (`11,552 B`, `tail=10,596 B`, `relocs=57`, `edits=27`, `resident_id=0x5e0aec7f`) | `15ec6b3b963f48b14928012b1867685c75b090f524b62b9f2a9087fa7c991c48` | Local `check_repro.py` (**106/106** Unicorn under `python -O`; **HW retest pending**) |
+| Experimental menu `Z50/WL.PATCH` (`17,336 B`, `tail=15,732 B`, `relocs=161`, `edits=36`, `init=2`, `body_crc32=0xfffe7b9`) | `66eada5b4594005adf6e28b7661696864e6a282f3e342b6b6c397a551384a762` | Local `test_z50_menu_unicorn.py` (**34/34** Unicorn; **HW retest pending**) |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
 | Physical SAPP read-only probe (`0` NOR writes) | Boot 128K `0x0FD0999D`, 256K `0x7EAD26AD`, MAIN `0x8921510D` (`12.47 s`) | Physical Z50 C 2.60 (64 GB exFAT SDXC works natively; trailing 2B CRC-16 left `0xFFFF` in NOR) |
@@ -82,7 +82,7 @@
 
 ## Local Build & Unicorn Simulation Reproduction
 
-> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`105/105` card + `34/34` menu) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below.
+> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`106/106` card + `34/34` menu) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below.
 
 Prerequisites: Python 3.11+ (`pip install -r requirements.txt`), plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
 - `Z_50_0260.bin` (SHA-256: `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`) → `firmware/z50_unpacked/eg1630_026000.bi`
@@ -98,7 +98,7 @@ python -O z50_c260_port/build_z50_card.py
 # 3. Verify exact reproducible hashes, hygiene, and safety invariants (<180 Mbps, native d8 grid)
 python z50_c260_port/check_repro.py
 
-# 4. Run all 105 card + 34 menu Unicorn ARMv7 end-to-end simulation tests
+# 4. Run all 106 card + 34 menu Unicorn ARMv7 end-to-end simulation tests
 python -O z50_c260_port/test_z50_card_unicorn.py
 python -O z50_c260_port/z50_menu_min.py
 python -O z50_c260_port/test_z50_menu_unicorn.py
@@ -112,6 +112,6 @@ python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.B
 
 ## 中文简要说明
 
-- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0`、`jpeg_encode [r0]` 解引用、去重守卫 `[sp,#60]→[sp,#112]`（解决 LUT 与 `STAMP=2` 双重叠加）、全量 AAPCS 8 字节栈对齐、`LUT.BIN` 错误路径释放、NV12 奇数边界色度与 `.cube` 域缩放；本地通过 **`105/105` 主补丁 + `34/34` 菜单 Unicorn 仿真（含 `python -O`）**。`GRAIN.ON=3 + STAMP.ON=1` Pass 5 真机实测 `5,352 ms → 739 ms`（**7.24x**），实验性第 8 标签菜单 `0ab13223` 已真机验证可进入并上下左右/OK 调整；最新 `review` 补丁待上机复测。**仍属早期 WIP，不能保证 0% 变砖风险。**
+- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0`、`jpeg_encode [r0]` 解引用、去重守卫 `[sp,#60]→[sp,#112]`（解决 LUT 与 `STAMP=2` 双重叠加）、`STAMP=2` 时/分越界校验、全量 AAPCS 8 字节栈对齐、`LUT.BIN` 错误路径释放、NV12 奇数边界色度与 `.cube` 域缩放；本地通过 **`106/106` 主补丁 + `34/34` 菜单 Unicorn 仿真（含 `python -O`）**。`GRAIN.ON=3 + STAMP.ON=1` Pass 5 真机实测 `5,352 ms → 739 ms`（**7.24x**），实验性第 8 标签菜单 `0ab13223` 已真机验证可进入并上下左右/OK 调整；最新 `review` 补丁待上机复测。**仍属早期 WIP，不能保证 0% 变砖风险。**
 - **版权说明**：本仓库**不包含任何尼康原厂固件或二进制补丁**，请使用从尼康官网自行获取的 `Z_50_0260.bin` 在本地构建。
 - **后续计划**：上机复测本轮 `review` 构建（菜单首次空白与重启 `WL.CFG` 刷新、LUT 与 `STAMP=2` 去重、动态 `grain` 种子），并继续排查 `ISODBL.ON` 键掩码。

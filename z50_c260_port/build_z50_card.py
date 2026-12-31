@@ -542,7 +542,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     # 256-byte branchless film-grain weight LUT: 0 for Y=0 and Y=255, else 128 - |Y - 128|.
     GRAIN_W = bytes([0] + [128 - abs(y - 128) for y in range(1, 255)] + [0])
     # Pre-multiplied u16 tables for modes 1..3: GRAIN_KW[m-1][y] = (m * 6 * GRAIN_W[y]) (1,536 B total).
-    # Eliminates 1 multiply per pixel in both jp_grain_pass and fused LUT+grain (100% bit-exact!).
+    # Eliminates 1 multiply per pixel in fused LUT+grain (le_grain); standalone jp_grain_pass uses branchless SIMD since Pass 3.
     GRAIN_KW = b''.join(
         struct.pack('<256H', *(m * 6 * w for w in GRAIN_W))
         for m in (1, 2, 3)
@@ -1025,6 +1025,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldrh r0, [r5, #0]; subw r0, r0, #2000; cmp r0, #99; bhi jp_clean;
         ldrb r1, [r5, #2]; subs r1, #1; cmp r1, #11; bhi jp_clean;
         ldrb r1, [r5, #3]; subs r1, #1; cmp r1, #30; bhi jp_clean;
+        cmp r8, #2; bne st_fmt_go;
+        ldrb r1, [r5, #4]; cmp r1, #23; bhi jp_clean;
+        ldrb r1, [r5, #5]; cmp r1, #59; bhi jp_clean;
+        st_fmt_go:
         add r7, sp, #48;
         movs r1, #10; strb r1, [r7], #1;
         bl st_two;
@@ -2050,7 +2054,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r0, #0; beq lut_close;
         mov r4, r0; movs r5, #0;
         lut_rd:
-        mov r0, sp; adds r1, r4, r5; {c('r2', WL3L_FILE_BYTES)} subs r2, r2, r5; beq lut_hdr;
+        mov r0, sp; adds r1, r4, r5; {c('r2', WL3L_FILE_BYTES)} cmp r5, r2; bhs lut_hdr; subs r2, r2, r5;
         add r3, sp, #48; movs r6, #0; str r6, [r3];
         {n(Z50_READ)} {c('r1', Z50_FS_OK)} cmp r0, r1; bne lut_free_close;
         ldr r0, [sp, #48]; cmp r0, #0; beq lut_free_close;

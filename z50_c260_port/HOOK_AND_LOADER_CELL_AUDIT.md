@@ -57,7 +57,7 @@ establishes the exact layout of the tail of `scatter[0]`:
 - **Explicit build validation (`validate_loader_cell`, never `assert`)**: `build_z50_card.py` now checks `Z50_LOADER_CELL` against `Z50_KNOWN_OCCUPIED_RANGES` (`RTOS globals`, `th_brk`, `bodyvr`, `scatter[11] ZI/BSS`), alignment, `scatter[0]` bounds, initial zero word, and exact references via explicit `ValueError` (so checks stay active under `python -O`), rejecting `0xC19019F0` and `0xC1901524` even though their initial word is `0` with `0` exact references. `check_repro.py` also enforces explicit `ValueError` checks plus `resident_id` pairing between `EG163026.json` and `WL.PATCH.json`.
 - **Also fixed `Z50_FS_OK`**: changed from Z30's `0x04370080` (`0` hits in Z50) to Z50 C 2.60's **`0x04390080`** (`130` hits; verified via `open=0x102E3646`, `read=0x102E37B8`, `close=0x102E36D2`, `[0x102E3830]-9`).
 - **Real-hardware note**: Physical Nikon Z50 (C 2.60) accepted `EG163026.BIN` (`31,409,130 B`, SHA-256 `22901258...`, `resident_id=0x5e0aec7f`) and booted cleanly to `S=0F` (`WL.SKIP`) and `S=01` (`WL.PATCH`, `B=C2BD0000`, `T=00001C70`, `E=0000001B`). One transient `S=07` (zero writes) occurred on the first Stage 2 boot and cleared on reboot without modifying `WL.PATCH`.
-- **Verification**: **`94 / 94` Unicorn ARMv7 tests PASS under `python -O`** (including `validate_loader_cell` negative tests and bidirectional `S=05` mismatch rejection between `0x5e0aec7f` and `0x5710151b`).
+- **Verification (at `19a8a19a` baseline)**: **`94 / 94` Unicorn ARMv7 tests PASS under `python -O`** (including `validate_loader_cell` negative tests and bidirectional `S=05` mismatch rejection between `0x5e0aec7f` and `0x5710151b`). Current `review` suite is **`106 / 106` card + `34 / 34` menu** (see §1.5).
 
 ### 1.5 Pinned Revision & Paired Artifact History (`resident_id` includes `loader_cell`)
 
@@ -68,7 +68,8 @@ Because `resident_id = crc32(b'WL-Z50-C260-v2.5' + u32le(loader_cell))`, `EG1630
 | `377dc424` | `0xC19019F0` | `0x04370080` | `0x5710151b` | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | `7,504 B` / `ec90b11949eeb8623737c167ec784eadbaa6129f378dc5ac265657623a850c77` | Reproduced on `Fenestra#22`; **do not flash** (`FS_OK` bug + `bodyvr+0x3F0`) |
 | `bf19d68d` | `0xC19019F0` | `0x04370080` | `0x5710151b` | `e1d34164c84c958812ea186de626e7d07df4de08b18aeca68f5454c00f0811b4` | `8,216 B` / `c19d94cfd6d8a2454bac4d7e03038914847582ab1db453bd2ada417ea61f192d` | Added `track-recover` (#16); **do not flash** (`FS_OK` bug + `bodyvr+0x3F0`) |
 | `0d131992`/`19a8a19a` (`main` baseline) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | `8,220 B` / `6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed` | Fixed `FS_OK`, migrated cell, fixed `jpeg_encode [r0]`; 1× Z50 C 2.60 `S=0F`/`S=01` (`94/94` Unicorn) |
-| `d8a67326` (`review` current) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `11,528 B` / `23586e99bea2eabcb7d90a08f4cbe71e205b540924beed5379702663a56d2c5b`; Menu `17,312 B` / `531a1e3f225e29ab518153c06baa62dceb7d7d2cf64733f19120dbe15478a941` | Pass 5 + `[sp,#112]` dedup guard + AAPCS 8B align + ms_clock grain seed + `LUT.BIN` free + odd NV12 + menu P1 (`105/105` + `34/34` Unicorn; **HW retest pending**) |
+| `d8a67326` (superseded `review`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `11,528 B` / `23586e99bea2eabcb7d90a08f4cbe71e205b540924beed5379702663a56d2c5b`; Menu `17,312 B` / `531a1e3f225e29ab518153c06baa62dceb7d7d2cf64733f19120dbe15478a941` | Pass 5 + `[sp,#112]` dedup guard + AAPCS 8B align + ms_clock grain seed + `LUT.BIN` free + odd NV12 + menu P1 (`105/105` + `34/34` Unicorn) |
+| latest `review` (after `8faa609b`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `11,552 B` / `15ec6b3b963f48b14928012b1867685c75b090f524b62b9f2a9087fa7c991c48`; Menu `17,336 B` / `66eada5b4594005adf6e28b7661696864e6a282f3e342b6b6c397a551384a762` | Adds `STAMP=2` hour/min bounds check + `lut_rd` `cmp/bhs` guard (`106/106` + `34/34` Unicorn; **HW retest pending**) |
 
 ---
 
@@ -84,7 +85,7 @@ Every entry below matches unmodified `eg1630_026000.bi` byte-for-byte (`build_z5
 
 *(Plus the old stock CRC-16 placeholder at `0x11E13038` is zeroed `93c5 -> 0000`, and a new CRC-16 is appended at EOF `0x11E143E8`.)*
 
-### 2.2 SD-card code hooks (`Z50/WL.PATCH`, 12 code hooks, `LINK_BASE = 0x20000000`)
+### 2.2 SD-card code hooks (default `Z50/WL.PATCH`, 12 code hooks, `LINK_BASE = 0x20000000`; experimental menu `WL.PATCH` adds 4 hooks: `STORE_SITE`, `RESTORE_SITE`, `PAGE_GET`, `ROUTE_FN` — 36 edits total)
 
 | Name | Address | Len | Expected original bytes | Displaced instructions | Resume / exit points |
 | :--- | :--- | :---: | :--- | :--- | :--- |
