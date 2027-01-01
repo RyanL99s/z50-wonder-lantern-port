@@ -134,8 +134,8 @@ def main() -> int:
     check('8-tab geometry uses 8 x 52px rows (0..416 px)',
           g_cnt == 8 and boxes[0] == (0, 0, 64, 52) and boxes[7] == (0, 364, 64, 416), str(boxes[7]))
     c7 = struct.unpack('<7I', sim.uc.mem_read(ctrls_p + 7 * 28, 28))
-    check('8th control uses free CID 0x12CD & spare icon set 8',
-          c7[5] == 8 and c7[6] == mm.ROOT_CONTROL_ID, f'set={c7[5]} cid={c7[6]:#x}')
+    check('8th control uses free CID 0x12CD & spare icon set 7',
+          c7[5] == 7 and c7[6] == mm.ROOT_CONTROL_ID, f'set={c7[5]} cid={c7[6]:#x}')
     ev_tbl = struct.unpack('<I', sim.uc.mem_read(disp_p + 7 * 4, 4))[0]
     open_root_addr = reloc(minfo['functions']['open_root'])
     redir = []

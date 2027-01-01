@@ -61,7 +61,7 @@ SETUP_TAB_TERMINATOR = 0x307       # Index 98 in 0x1111A34C (99 entries x 16 B)
 ROOT_CONTROL_ID = 0x12CD           # Verified 0 occurrences in stock eg1630_026000.bi
 ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0, 0x12D1, 0x12D2, 0x12D3)  # Private to ROOT_PAGE meta
 PICKER_CONTROL_IDS = tuple(0x12D4 + i for i in range(PICKER_MAX_CHOICES))  # Private to PICKER_PAGE meta
-SPARE_ICON_SET = 8                 # 0xEA1 x 6 (already in stock ICON_SETS @ 0x10655BA0)
+SPARE_ICON_SET = 7                 # Unused complete 6-state stock icon set (0xeac..0xeb0; matches stock dark bg)
 TAB_ICON = 0x254                   # Fallback icon ID stored at control +0 (matches Setup tab)
 
 # Stock hook bytes verified directly against eg1630_026000.bi
