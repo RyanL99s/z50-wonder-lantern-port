@@ -304,7 +304,7 @@ def main() -> int:
         sim.uc.mem_write(fake_lbl_ws[i] + 8, struct.pack('<II', 281 + i, 2))
         sim.uc.mem_write(fake_val_ws[i] + 8, struct.pack('<II', 286 + i, 2))
     sim.stubs[setup_cb0_addr] = _wrap_aapcs('setup_cb0', lambda: (
-        cb0_calls.append(sim.uc.reg_read(UC_ARM_REG_R0)), sim._ret(0)
+        cb0_calls.append(sim.uc.reg_read(UC_ARM_REG_R0)), sim._ret(0x42)
     ))
     def _mock_wfind():
         wid = sim.uc.reg_read(UC_ARM_REG_R0)
@@ -330,28 +330,28 @@ def main() -> int:
     sim.stubs[ma.WIDGET_VALUE_GET] = _wrap_aapcs('WIDGET_VALUE_GET', _mock_wval)
     sim.stubs[ma.WIDGET_BIND] = _wrap_aapcs('WIDGET_BIND', _mock_wbind)
 
-    # 9a. NULL obj_c/widgets safe no-op, while re-applying font[2] after stock reset
+    # 9a. NULL obj_c/widgets safe no-op, while re-applying font[2] after stock reset & preserving setup_cb0 r0
     sim.uc.mem_write(mm.RUNTIME_UNICODE_STYLE, b'\x0f\x24\x64\x02')
     sim.uc.mem_write(root_obj + 12, struct.pack('<I', 0))
     sim.uc.mem_write(root_obj + 36, struct.pack('<I', 0))
-    sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
-    check('root_cb[0] guards NULL widget containers & re-applies font[2]=2',
-          rcb0_ptr == rcb0_expected and cb0_calls == [root_obj]
+    rc_cb0a = sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
+    check('root_cb[0] guards NULL widget containers, preserves r0 & re-applies font[2]=2',
+          rcb0_ptr == rcb0_expected and cb0_calls == [root_obj] and rc_cb0a == 0x42
           and not find_calls and not layer_calls and not val_calls and not bind_calls
           and sim.uc.mem_read(mm.RUNTIME_UNICODE_STYLE, 1)[0] == mm.HANS_FONT,
-          f'cb0={cb0_calls} bind={len(bind_calls)}')
+          f'cb0={cb0_calls} rc={rc_cb0a:#x} bind={len(bind_calls)}')
 
-    # 9b. Populated widgets: all 11 transition (0, 0) -> (slot, 3)
+    # 9b. Populated widgets: all 11 transition (0, 0) -> (slot, 3) & still preserves setup_cb0 r0
     sim.uc.mem_write(root_obj + 12, struct.pack('<I', fake_objc))
     sim.uc.mem_write(root_obj + 36, struct.pack('<I', fake_wcont))
-    sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
+    rc_cb0b = sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
     expected_binds = []
     for w, sl in [(fake_title_w, 280)] + list(zip(fake_lbl_ws, range(281, 286))) + list(zip(fake_val_ws, range(286, 291))):
         expected_binds.append((w, 0, 0))
         expected_binds.append((w, sl, 3))
-    check('root_cb[0] binds title + 5 labels + 5 values to UTF-16 kind 3 via 0->3',
-          bind_calls == expected_binds and find_calls == [(mm.TITLE_WIDGET_ID, fake_objc)],
-          f'binds={len(bind_calls)}')
+    check('root_cb[0] binds title + 5 labels + 5 values to UTF-16 kind 3 via 0->3 (r0 preserved)',
+          bind_calls == expected_binds and find_calls == [(mm.TITLE_WIDGET_ID, fake_objc)] and rc_cb0b == 0x42,
+          f'binds={len(bind_calls)} rc={rc_cb0b:#x}')
 
     # 9c. Idempotent re-entry: already kind=3 with matching slot -> 0 extra binds
     bind_calls.clear()
@@ -471,25 +471,31 @@ def main() -> int:
         sim_rt._ret(0),
     )
 
-    # Row 0 (Date Stamp): Right (+1)->1, OK (+1)->2, Sub-OK (+1)->0, Touch-UP (+1)->1, Left (-1)->0
+    # Row 0 (Date Stamp): Right (+1)->1, OK (saves, stays 1!), Sub-OK (saves, stays 1!), Touch-UP (+1)->2, Left (-1)->1
     sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
     rc_r = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
     m_r = _rt_modes()
+    sim_rt.vfs.pop('A:\\Z50\\WL.CFG', None)
     rc_ok = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK)
     m_ok = _rt_modes()
+    cfg_after_ok = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
+    sim_rt.vfs.pop('A:\\Z50\\WL.CFG', None)
     rc_sub = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_SUB_OK)
     m_sub = _rt_modes()
+    cfg_after_sub = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
     rc_tch = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_TOUCH_UP)
     m_tch = _rt_modes()
     rc_l = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     m_l = _rt_modes()
-    check('ROUTE_FN cycles row 0 via Right/OK/Sub-OK/Touch-UP/Left & returns STAY (0x3A4)',
+    expected_cfg1 = struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 0, 0, 0, 0)
+    check('ROUTE_FN cycles via Right/Touch-UP/Left; OK/Sub-OK save WL.CFG without cycling & return STAY (0x3A4)',
           (rc_r, rc_ok, rc_sub, rc_tch, rc_l) == (mm.STAY_DEST,) * 5
-          and (m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]) == (1, 2, 0, 1, 0),
+          and (m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]) == (1, 1, 1, 2, 1)
+          and cfg_after_ok == expected_cfg1 and cfg_after_sub == expected_cfg1,
           f'vals={[m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]]}')
-    check('ROUTE_FN invokes PAGE_SHOW_REDRAW(2,0x3B0) & CTRL_FOCUS_DRAW(root,0x12CE) 5x',
-          redraw_calls == [(2, mm.ROOT_PAGE)] * 5
-          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[0])] * 5,
+    check('ROUTE_FN invokes PAGE_SHOW_REDRAW(2,0x3B0) & CTRL_FOCUS_DRAW(root,0x12CE) 3x (cycle events only)',
+          redraw_calls == [(2, mm.ROOT_PAGE)] * 3
+          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[0])] * 3,
           f'redraw={len(redraw_calls)} focus={focus_calls[-1] if focus_calls else None}')
 
     # Row 4 (cursor = screen 3 + scroll 1 = 4, Soft Focus): Right -> 1, Left -> 0, Left -> 3
@@ -500,8 +506,8 @@ def main() -> int:
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     rt_cfg = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
     check('ROUTE_FN uses screen+scroll cursor (row 4, Soft Focus), redraws CID 0x12D2 & persists WLC2 WL.CFG',
-          _rt_modes() == (0, 0, 0, 0, 3)
-          and rt_cfg == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 3, 0, 0, 0)
+          _rt_modes() == (1, 0, 0, 0, 3)
+          and rt_cfg == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 3, 0, 0, 0)
           and redraw_calls == [(2, mm.ROOT_PAGE)] * 3
           and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[4])] * 3,
           f'modes={_rt_modes()} cfg={rt_cfg.hex()}')

@@ -16,13 +16,13 @@
 
 沿用 Wonder Lantern Z30 的常驻加载器 v2.5 架构：
 - **常驻 `EG163026.BIN`**：仅在原厂固件末尾增加 **`+5,040 B`** 加载器底座（保留原厂字库，`31,409,130 B` / `0x1DF43EA`，CRC-16 OK），不含任何功能补丁。
-- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `11,552 B` / `tail=10,596 B` / `relocs=57` / `edits=27`，实验性中文菜单版 `17,800 B` / `tail=16,148 B` / `relocs=173` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
+- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `11,760 B` / `tail=10,804 B` / `relocs=57` / `edits=27`，实验性中文菜单版 `18,052 B` / `tail=16,388 B` / `relocs=176` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
 - **拔卡 / 安全模式还原**：拔掉 SD 卡，或放入空文件 `Z50/WL.SKIP`，重启即恢复原厂逻辑；内置 CRC (`S=07`)、`resident_id` (`S=05`)、原厂字节比对 (`S=09`) 三道保护，异常时零写入退出。
 - **说明**：尼康 Z30 / Z50 目前没有已知的“完全零刷机纯 SD 卡冷启动（autoboot）”入口，因此必须先刷一次 5 KB 常驻加载器底座；**全部变砖风险也集中在首次刷入 `EG163026.BIN` 这一步**。
 
 ---
 
-## 二、当前状态总览（16 / 37 已打包 + 实验性中文第 8 标签菜单，106 / 106 主补丁 + 39 / 39 菜单 Unicorn PASS）
+## 二、当前状态总览（16 / 37 已打包 + 实验性中文第 8 标签菜单，107 / 107 主补丁 + 39 / 39 菜单 Unicorn PASS）
 
 “已打包”不等于真机通过：7 项在单机上通过（高码率、视频自动方向、九宫格、星空红光、胶片颗粒 Pass 5、日期水印 `1` 档、星光 `2` 档），其余为部分成功、未触发或尚未实测。
 
@@ -34,7 +34,7 @@
 | 4 | MTP 加速 (`mtp-fast`) | 常开（`0x1053C0DC`） | Unicorn PASS（暂未真机测） |
 | 5 | 九宫格 3×3 (`grid3x3`) | 原生 `d8` 开关（6 字节 `0x106627C2..0x1066280E`） | **真机 PASS**（原生 `d8` 显示 3×3 九宫格） |
 | 6 | 星空红光 (`red-night`) | `Z50/REDNIGHT.ON`（`1`/`2`/`3`） | **真机 PASS**（`2` 档变红，流畅稳定） |
-| 7 | 柔焦 (`soft-focus`) | `Z50/SOFT.ON`（`1`/`2`/`3`） | Unicorn PASS（待 Pass 5 + 最新修复后上机复测） |
+| 7 | 柔焦 (`soft-focus`) | `Z50/SOFT.ON`（`1`/`2`/`3`） | Unicorn PASS（**优化前真机 `SOFT=3` 亮场景卡死黑屏**：`24.18 insns/px` + `bl/mul/strb` 停顿；已重写为对称 4px Thumb-2 SIMD `6.12 insns/px`，**待上机复测**） |
 | 8 | 真 3D LUT 直出 JPEG (`photo-lut`) | `Z50/LUT.BIN`（`WL3L` 17³ 四面体 3D LUT） | Unicorn PASS（已修复去重守卫 `[sp,#112]`、`LUT.BIN` 失败泄漏、奇数 NV12 色度与 `.cube` 域缩放，待上机复测） |
 | 9 | 胶片颗粒 (`film-grain`) | `Z50/GRAIN.ON`（`1`/`2`/`3`） | **真机 PASS (Pass 5)**（`GRAIN.ON=3 + STAMP.ON=1`：`5,352 ms → 739 ms`，**7.24x**，4 槽去重 + 32 B 突发 + SIMD；种子已混入 `0xC18FFFF0` 毫秒时钟，待复测） |
 | 10 | 日期水印 (`date-stamp`) | `Z50/STAMP.ON`（`1`/`2`） | **真机 PASS**（`1` 档橙色水印快且稳；已修复 `STAMP=2` 去重守卫 `[sp,#112]` 与时/分越界校验，待复测 `2` 档） |
@@ -44,7 +44,7 @@
 | 14 | AF 优先级 (`af-priority`) | `Z50/AFPRI.ON`（`1`） | Unicorn PASS（待真机测） |
 | 15 | 自定义快门声音 (`shutter-sound`) | `Z50/SHUTTER.ON`（`1`–`6`）+ `Z50/SHUTTER.WAV` | Unicorn PASS（待真机测；Z30 静音键 `0x188C` 在 Z50 不存在） |
 | 16 | 跟踪找回 / 遮挡防跳 (`track-recover`) | `Z50/TRKREC.ON`（`1`） | Unicorn PASS（待真机测） |
-| + | 第 8 标签机内菜单 (`menu-min`，实验版) | `z50_menu_min.py`（`output/z50_card_menu_test/`，5 行，路线 1 简体中文，`WLC2` 12 B `WL.CFG`） | **真机部分 (`0ab13223` 英文版)**：现已在 `review` 升级为路线 1 简体中文（纯 SD 卡 `WL.PATCH`，复用原厂 `font[2]` 847 字、`TEXT_UTF16_FN` 样式 `0x75` + 运行期字库覆写 `0xC201EF28` + `root_cb[0]` `WIDGET_BIND` `0→3`，无 `ROW_RENDER` hook、不重刷 `EG163026.BIN`）；同时修复首次空白、重启 `WL.CFG` 重试、AAPCS 对齐与 `save_cfg` 失败重试，待上机复测 |
+| + | 第 8 标签机内菜单 (`menu-min`，实验版) | `z50_menu_min.py`（`output/z50_card_menu_test/`，5 行，路线 1 简体中文，`WLC2` 12 B `WL.CFG`） | **真机部分 (`324f3f83` 中文已成功显示)**：现已把 `OK`/`Sub-OK` 改为保存不切换（`左/右` 调值）、`root_cb[0]` 保留 `setup_cb[0]` 返回 `r0`，待上机复测 |
 
 ### 暂未打包的功能（坚持零猜地址原则）
 - **已找到部分核心锚点，待补单位/数据或重编译 C 载荷**：`af-jump-confirm`（`SITE=0x10196BC0`、`DECISION=0xC1890318`、`TO_STEPS=0x101B14A5`、`LENS_FACTORS=0xC21A49C0` 已确认，待补 `AF_MODE` 与 `HALF_PRESS`）、`battery-percent`（4/4 绘制钩子含 `CLEAR 0x1045D3F2` + `BatteryCheckService` `0xC23582F0`/`0xC23582F4` 已定位，待真机确认电压单位）、`focus-lock`（命令 `0x48` 构建器 `0x1010244C`、`BUFFER 0x100CE68C` 与 `LensInfo_c` `0x101633CC..0x10163B1E` 已定位，待补 `DIST`/`POS`/`SERIAL` 并重编译 C 载荷）、`nef-compression`（仅 1/6 命中 `0x101D0210`）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
@@ -84,8 +84,8 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`11,552 B`，`tail=10,596 B`，`relocs=57`，`edits=27`，`resident_id=0x5e0aec7f`） | `15ec6b3b963f48b14928012b1867685c75b090f524b62b9f2a9087fa7c991c48` | 本机 `check_repro.py`（**106/106** Unicorn，`python -O`；待复测） |
-| 实验版菜单 `Z50/WL.PATCH`（`17,800 B`，`tail=16,148 B`，`relocs=173`，`edits=36`，`init=2`，`body_crc32=0x1607ea25`，简体中文路线 1） | `324f3f83de4113a9626ee98ffda98d13d8d572635a49a18d6cea489ca899ff5b` | 本机 `test_z50_menu_unicorn.py`（**39/39** Unicorn；待复测） |
+| `Z50/WL.PATCH`（`11,760 B`，`tail=10,804 B`，`relocs=57`，`edits=27`，`resident_id=0x5e0aec7f`） | `8ea45c5cc576d869a0e3c91d75365aa3bfdcbb21f35b13e62e5bb25fc4ac7d68` | 本机 `check_repro.py`（**107/107** Unicorn，`python -O`；待复测） |
+| 实验版菜单 `Z50/WL.PATCH`（`18,052 B`，`tail=16,388 B`，`relocs=176`，`edits=36`，`init=2`，`body_crc32=0x387cf824`，简体中文路线 1） | `1037c46a5a16c2217ac2fcb87ec51b2bbd2cb024deab067b3496c64c6fc0242f` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**39/39** Unicorn；待复测） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -94,7 +94,7 @@
 
 ## 四、本地构建与 Unicorn 仿真复现
 
-> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`106/106` 主补丁 + `39/39` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。
+> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`107/107` 主补丁 + `39/39` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。
 
 环境依赖：Python 3.11+（`pip install -r requirements.txt`），同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
 - `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`
@@ -110,7 +110,7 @@ python -O z50_c260_port/build_z50_card.py
 # 3. 校验可复现哈希、仓库卫生与安全不变量（<180 Mbps、原生 d8 九宫格等）
 python z50_c260_port/check_repro.py
 
-# 4. 执行全部 106 项主补丁 + 39 项菜单 Unicorn ARMv7 端到端仿真测试
+# 4. 执行全部 107 项主补丁 + 39 项菜单 Unicorn ARMv7 端到端仿真测试
 python -O z50_c260_port/test_z50_card_unicorn.py
 python -O z50_c260_port/z50_menu_min.py
 python -O z50_c260_port/test_z50_menu_unicorn.py

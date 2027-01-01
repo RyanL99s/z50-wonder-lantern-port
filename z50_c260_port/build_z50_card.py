@@ -462,8 +462,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     rn_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1=256, 2=140, 3=72
     rn_scales_addr = plan.alloc(struct.pack('<4I', 0, 256, 140, 72))
     # 0x102684FC is `ldr r2, [pc, #0x108]` (=0x20141000) -> replay non-PC-relatively!
+    # AAPCS: push {r0-r8, lr} = 40 B + sub sp #144 = 184 B (8-byte aligned).
+    # Stack after sub sp,#144: [sp+144]=saved r0, [sp+148]=saved r1, [sp+184]=caller b_buf.
     rn_wrap_code = assemble(f'''
-        push {{r0-r7, lr}};
+        push {{r0-r8, lr}};
         {c('r4', Z50_LCD_MGR)} ldr r4, [r4, #0x1c];
         cmp r0, r4; bne rn_pass;
         cmp r2, #0; beq rn_pass;
@@ -473,7 +475,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r5, #3; bhi rn_pass;
         {c('r0', rn_scales_addr)} ldr r5, [r0, r5, lsl #2];
         sub sp, #144;
-        ldr r6, [sp, #152];
+        ldr r6, [sp, #184];
         add r1, sp, #8;
         add r2, sp, #76;
         movs r3, #0; movs r7, #0;
@@ -489,9 +491,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         bl rn_stock;
         add sp, #144;
         str r0, [sp, #0];
-        pop {{r0-r7, pc}};
+        pop {{r0-r8, pc}};
         rn_pass:
-        pop {{r0-r7, lr}};
+        pop {{r0-r8, lr}};
         rn_stock:
         push.w {{r0-r11, lr}};
         movw r2, #0x1000; movt r2, #0x2014;
@@ -646,50 +648,122 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         str r1, [sp, #64];
         {c('r0', Z50_CACHE_INV | 1)} bl jp_cache_rows;
 
-        // --- soft-focus: 4-pixel uqsub8 fast-skip (exact output, ~3.4x faster on dark/mid images) ---
+        // --- soft-focus: symmetric branchless 4-pixel Thumb-2 DSP SIMD (zero bl/mul/strb in body) ---
+        // Eliminates the bright-scene stall (24.18 insns/px + bl + store-forwarding stall on 20.7 MP).
+        // Exact math for every pixel x in 1..w-2 using original neighbors:
+        //   if Y[x] > 160 and ((Y[x-1] + Y[x+1]) >> 1) > 160:
+        //     Y[x] = min(255, Y[x] + (((avg - 160) * mode) >> 2))
+        // For mode=3: uhadd8(e, (e>>1) & 0x7F7F7F7F) == ((e + (e>>1)) >> 1) == (3*e) >> 2 (exact 0..95).
         ldr r8, [sp, #28];
         cmp r8, #0; beq jp_lut_pass;
         {c('r11', 0xA0A0A0A0)}
+        {c('r12', 0xA1A1A1A1)}
+        mov.w lr, #0;
         movs r5, #0;
         sf_y:
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_lut_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         ldr r9, [sp, #16]; subs r9, #1;
         cmp r9, #1; bls sf_next_y;
+        ldrb r4, [r6, #0];
         movs r7, #1;
-        // Lead bytes until (r6 + r7) is 4-byte aligned
+        // Lead bytes until (r6 + r7) is 4-byte aligned (r4 = original y[x-1])
         sf_lead:
         cmp r7, r9; bhs sf_next_y;
         add r0, r6, r7; tst r0, #3; beq sf_w4_init;
-        bl sf_do_px; adds r7, #1; b sf_lead;
-        sf_w4_init:
-        subs r10, r9, #3;
-        sf_w4:
-        cmp r7, r10; bhs sf_tail;
-        ldr r0, [r6, r7];
-        uqsub8 r1, r0, r11;
-        cbz r1, sf_skip4;
-        tst r1, #0xFF; beq sf_b1; bl sf_do_px;
-        sf_b1: tst r1, #0xFF00; beq sf_b2; adds r7, #1; bl sf_do_px; subs r7, #1;
-        sf_b2: tst r1, #0xFF0000; beq sf_b3; adds r7, #2; bl sf_do_px; subs r7, #2;
-        sf_b3: tst r1, #0xFF000000; beq sf_skip4; adds r7, #3; bl sf_do_px; subs r7, #3;
-        sf_skip4: adds r7, #4; b sf_w4;
-        sf_tail:
-        cmp r7, r9; bhs sf_next_y;
-        bl sf_do_px; adds r7, #1; b sf_tail;
-        sf_next_y: adds r5, #1; b sf_y;
-
-        sf_do_px:
         ldrb r0, [r6, r7];
-        cmp r0, #160; bls sfd_ret;
-        sub r2, r7, #1; ldrb r2, [r6, r2];
         add r3, r7, #1; ldrb r3, [r6, r3];
+        mov r2, r4; mov r4, r0;
+        cmp r0, #160; bls sf_lead_nxt;
         add r2, r2, r3; lsrs r2, r2, #1;
-        cmp r2, #160; bls sfd_ret;
+        cmp r2, #160; bls sf_lead_nxt;
         subs r2, #160; mul r2, r2, r8; lsrs r2, r2, #2;
         adds r0, r0, r2; usat r0, #8, r0;
         strb r0, [r6, r7];
-        sfd_ret: bx lr;
+        sf_lead_nxt: adds r7, #1; b sf_lead;
+        sf_w4_init:
+        subs r10, r9, #3;
+        cmp r8, #2; blo sf_w4_m1; beq sf_w4_m2;
+        sf_w4_m3:
+        cmp r7, r10; bhs sf_tail;
+        ldr r0, [r6, r7];
+        uqsub8 r1, r0, r11;
+        cbz r1, sf_m3_sk;
+        orr r2, r4, r0, lsl #8;
+        lsrs r1, r0, #8;
+        add r3, r7, #4; ldrb r3, [r6, r3];
+        orr r1, r1, r3, lsl #24;
+        uhadd8 r2, r2, r1;
+        uqsub8 r2, r2, r11;
+        cbz r2, sf_m3_sk;
+        usub8 r1, r0, r12;
+        sel r2, r2, lr;
+        lsrs r1, r2, #1; bic r1, r1, #0x80808080;
+        uhadd8 r2, r2, r1;
+        lsrs r4, r0, #24;
+        uqadd8 r0, r0, r2;
+        str r0, [r6, r7];
+        adds r7, #4; b sf_w4_m3;
+        sf_m3_sk:
+        lsrs r4, r0, #24;
+        adds r7, #4; b sf_w4_m3;
+        sf_w4_m2:
+        cmp r7, r10; bhs sf_tail;
+        ldr r0, [r6, r7];
+        uqsub8 r1, r0, r11;
+        cbz r1, sf_m2_sk;
+        orr r2, r4, r0, lsl #8;
+        lsrs r1, r0, #8;
+        add r3, r7, #4; ldrb r3, [r6, r3];
+        orr r1, r1, r3, lsl #24;
+        uhadd8 r2, r2, r1;
+        uqsub8 r2, r2, r11;
+        cbz r2, sf_m2_sk;
+        usub8 r1, r0, r12;
+        sel r2, r2, lr;
+        lsrs r2, r2, #1; bic r2, r2, #0x80808080;
+        lsrs r4, r0, #24;
+        uqadd8 r0, r0, r2;
+        str r0, [r6, r7];
+        adds r7, #4; b sf_w4_m2;
+        sf_m2_sk:
+        lsrs r4, r0, #24;
+        adds r7, #4; b sf_w4_m2;
+        sf_w4_m1:
+        cmp r7, r10; bhs sf_tail;
+        ldr r0, [r6, r7];
+        uqsub8 r1, r0, r11;
+        cbz r1, sf_m1_sk;
+        orr r2, r4, r0, lsl #8;
+        lsrs r1, r0, #8;
+        add r3, r7, #4; ldrb r3, [r6, r3];
+        orr r1, r1, r3, lsl #24;
+        uhadd8 r2, r2, r1;
+        uqsub8 r2, r2, r11;
+        cbz r2, sf_m1_sk;
+        usub8 r1, r0, r12;
+        sel r2, r2, lr;
+        lsrs r2, r2, #2; bic r2, r2, #0xC0C0C0C0;
+        lsrs r4, r0, #24;
+        uqadd8 r0, r0, r2;
+        str r0, [r6, r7];
+        adds r7, #4; b sf_w4_m1;
+        sf_m1_sk:
+        lsrs r4, r0, #24;
+        adds r7, #4; b sf_w4_m1;
+        sf_tail:
+        cmp r7, r9; bhs sf_next_y;
+        ldrb r0, [r6, r7];
+        add r3, r7, #1; ldrb r3, [r6, r3];
+        mov r2, r4; mov r4, r0;
+        cmp r0, #160; bls sf_tail_nxt;
+        add r2, r2, r3; lsrs r2, r2, #1;
+        cmp r2, #160; bls sf_tail_nxt;
+        subs r2, #160; mul r2, r2, r8; lsrs r2, r2, #2;
+        adds r0, r0, r2; usat r0, #8, r0;
+        strb r0, [r6, r7];
+        sf_tail_nxt: adds r7, #1; b sf_tail;
+        sf_next_y: adds r5, #1; b sf_y;
 
         // --- photo-lut (+ optional fused film-grain): tetrahedral 17^3 + inline YCbCr + lazy chroma offsets ---
         // Stack slots used: [sp+48]=grain_kw_ptr, [sp+52]=y_ptr, [sp+56]=c_ptr, [sp+60]=rng,

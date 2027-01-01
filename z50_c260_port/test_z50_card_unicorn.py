@@ -637,8 +637,39 @@ def main() -> int:
     y_sf_in = [220, 220, 220, 220, 80, 80, 80, 80]
     c_sf_in = [128] * 8
     y_sf, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, 0x100B95C8 + 5)
-    # Center bright pixel: 220 + ((220-160)*2 >> 2) = 250; dark row untouched (80)
-    check('soft-focus boosts bright pixels & preserves shadows', y_sf[1] == 250 and y_sf[5] == 80, str(list(y_sf)))
+    # Symmetric SIMD: both center bright pixels use original neighbors (220 + ((220-160)*2 >> 2) = 250); dark row untouched (80)
+    check('soft-focus boosts bright pixels symmetrically & preserves shadows',
+          list(y_sf) == [220, 250, 250, 220, 80, 80, 80, 80], str(list(y_sf)))
+
+    # 15a-2: SIMD soft-focus bit-exact vs symmetric Python ref for modes 1, 2, 3 (even & odd widths)
+    def _ref_soft(src, w, h, mode):
+        out = bytearray(src)
+        for y in range(h):
+            row = y * w
+            for x in range(1, w - 1):
+                cur = src[row + x]
+                if cur > 160:
+                    avg = (src[row + x - 1] + src[row + x + 1]) >> 1
+                    if avg > 160:
+                        out[row + x] = min(255, cur + (((avg - 160) * mode) >> 2))
+        return bytes(out)
+
+    sf_ok = True
+    sf_detail = ''
+    for mode in (1, 2, 3):
+        sim2.uc.mem_write(sf2, struct.pack('<I', mode))
+        for (tw, th) in ((16, 4), (15, 3)):
+            grad = [(140 + (x * 7 + y * 13) % 116) for y in range(th) for x in range(tw)]
+            y_got, _ = _run_jpeg(grad, [128] * (tw * th), tw, th, 1, 0x100B95C8 + 5, dt_ms=1000)
+            y_exp = _ref_soft(grad, tw, th, mode)
+            if y_got != y_exp:
+                sf_ok = False
+                sf_detail = f'mode={mode} {tw}x{th} mismatch'
+                break
+        if not sf_ok:
+            break
+    sim2.uc.mem_write(sf2, struct.pack('<I', 2))
+    check('SIMD soft-focus modes 1/2/3 match symmetric Python ref bit-for-bit (16x4 & 15x3)', sf_ok, sf_detail)
 
     # 15b: non-capture caller must NOT modify pixels!
     y_nc, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, STOP_ADDR | 1)

@@ -14,7 +14,7 @@
 
 ---
 
-## Status Summary (16 / 37 Packaged + Experimental zh-Hans 8th-Tab Menu, 106 / 106 Card + 39 / 39 Menu Unicorn Tests)
+## Status Summary (16 / 37 Packaged + Experimental zh-Hans 8th-Tab Menu, 107 / 107 Card + 39 / 39 Menu Unicorn Tests)
 
 “Packaged” does not mean hardware-verified. Seven features passed on one camera (`bitrate-slowmo-uncap`, `video-rot`, `grid3x3`, `red-night`, `film-grain` Pass 5, `date-stamp` mode 1, `starlight` mode 2); others are partial, did not trigger, or are not yet tested on hardware.
 
@@ -26,7 +26,7 @@
 | 4 | `mtp-fast` | Always on (`0x1053C0DC`) | Unicorn PASS (not yet HW tested) |
 | 5 | `grid3x3` | Native `d8` toggle (`0x106627C2..0x1066280E`, 6×u16 `3→2`) | **HW PASS** (native `d8` shows 3×3 grid) |
 | 6 | `red-night` | `Z50/REDNIGHT.ON` (`1`/`2`/`3`) | **HW PASS** (`2`: smooth & stable red screen) |
-| 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | Unicorn PASS (retest on HW after `jpeg_encode` Pass 5 + review fixes) |
+| 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | Unicorn PASS (**HW FAIL on `SOFT=3` before SIMD fix**: bright-scene `24.18 insns/px` stall caused no playback / freeze; rewritten to symmetric 4-px Thumb-2 DSP SIMD `6.12 insns/px` — **retest on HW**) |
 | 8 | `photo-lut` | `Z50/LUT.BIN` (`WL3L` 17³ tetrahedral 3D LUT) | Unicorn PASS (fixed dedup guard `[sp,#112]`, `LUT.BIN` leak on error, odd NV12 chroma, `.cube` domain scaling; **retest on HW**) |
 | 9 | `film-grain` | `Z50/GRAIN.ON` (`1`/`2`/`3`) | **HW PASS (Pass 5)** (`GRAIN.ON=3 + STAMP.ON=1`: `5,352 ms → 739 ms`, **7.24×** via 4-slot dedup + 32 B `ldmia`/`stmia` bursts + SIMD; seed now mixes `0xC18FFFF0` ms clock — **retest on HW**) |
 | 10 | `date-stamp` | `Z50/STAMP.ON` (`1`/`2`) | **HW PASS** (`1`: orange date stamp, fast & stable; `STAMP=2` dedup guard `[sp,#112]` & hour/min bounds fixed — **retest `2` on HW**) |
@@ -36,7 +36,7 @@
 | 14 | `af-priority` | `Z50/AFPRI.ON` (`1`) | Unicorn PASS (not yet HW tested) |
 | 15 | `shutter-sound` | `Z50/SHUTTER.ON` (`1`–`6`) + `Z50/SHUTTER.WAV` | Unicorn PASS (not yet HW tested; Z30 silent key `0x188C` absent on Z50) |
 | 16 | `track-recover` | `Z50/TRKREC.ON` (`1`) | Unicorn PASS (not yet HW tested) |
-| + | `menu-min` (experimental) | `z50_menu_min.py` (`output/z50_card_menu_test/`, 5 rows, Simplified Chinese Route 1, `WLC2` 12 B `WL.CFG`) | **HW Partial (`0ab13223`, English v1)**: now upgraded on `review` to Simplified Chinese (Route 1, SD-card-only, stock `font[2]` 847 glyphs via `TEXT_UTF16_FN` style `0x75` + `root_cb[0]` `WIDGET_BIND` `0→3`, no `ROW_RENDER` hook, no `EG163026.BIN` reflash); also fixes blank first highlight, reboot `WL.CFG` retry, AAPCS alignment, and `save_cfg` dirty retry (**retest on HW**) |
+| + | `menu-min` (experimental) | `z50_menu_min.py` (`output/z50_card_menu_test/`, 5 rows, Simplified Chinese Route 1, `WLC2` 12 B `WL.CFG`) | **HW Partial (`324f3f83`, zh-Hans displays on real Z50)**: `OK`/`Sub-OK` changed to save-without-cycling (`Left`/`Right` adjust); `root_cb[0]` preserves `setup_cb[0]` `r0`; stale `.ON` conflict documented for wake-red (**retest on HW**) |
 
 ### Recent Critical Fixes (2026-12-29 – 2026-12-31)
 - **`jp_process` dedup guard clobber (`review` #2)**: Expanded frame `sub sp, #112` → `sub sp, #120` (160 B total with 40 B push, 8-byte aligned) and moved the dedup-active guard from `[sp,#60]` (overwritten by LUT PRNG and 15 B `STAMP=2` text) to **`[sp,#112]`**; added LUT+grain and `STAMP=2` dedup regression tests.
@@ -74,8 +74,8 @@
 | Artifact / Symbol | Verified Value | Verified By |
 | :--- | :--- | :--- |
 | `EG163026.BIN` (`31,409,130 B`, `loader_cell=0xC19015F0`, `Z50_FS_OK=0x04390080`, `resident_id=0x5e0aec7f`) | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Local `check_repro.py` + **1× physical Z50 C 2.60 (`S=0F` / `S=01`)** *(previous `0xC19019F0`/`0x04370080` build `e1d34164...` pinned in audit doc, reproduced on `Fenestra#22`)* |
-| `Z50/WL.PATCH` (`11,552 B`, `tail=10,596 B`, `relocs=57`, `edits=27`, `resident_id=0x5e0aec7f`) | `15ec6b3b963f48b14928012b1867685c75b090f524b62b9f2a9087fa7c991c48` | Local `check_repro.py` (**106/106** Unicorn under `python -O`; **HW retest pending**) |
-| Experimental menu `Z50/WL.PATCH` (`17,800 B`, `tail=16,148 B`, `relocs=173`, `edits=36`, `init=2`, `body_crc32=0x1607ea25`, zh-Hans Route 1) | `324f3f83de4113a9626ee98ffda98d13d8d572635a49a18d6cea489ca899ff5b` | Local `test_z50_menu_unicorn.py` (**39/39** Unicorn; **HW retest pending**) |
+| `Z50/WL.PATCH` (`11,760 B`, `tail=10,804 B`, `relocs=57`, `edits=27`, `resident_id=0x5e0aec7f`) | `8ea45c5cc576d869a0e3c91d75365aa3bfdcbb21f35b13e62e5bb25fc4ac7d68` | Local `check_repro.py` (**107/107** Unicorn under `python -O`; **HW retest pending**) |
+| Experimental menu `Z50/WL.PATCH` (`18,052 B`, `tail=16,388 B`, `relocs=176`, `edits=36`, `init=2`, `body_crc32=0x387cf824`, zh-Hans Route 1) | `1037c46a5a16c2217ac2fcb87ec51b2bbd2cb024deab067b3496c64c6fc0242f` | Local `check_repro.py` + `test_z50_menu_unicorn.py` (**39/39** Unicorn; **HW retest pending**) |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
 | Physical SAPP read-only probe (`0` NOR writes) | Boot 128K `0x0FD0999D`, 256K `0x7EAD26AD`, MAIN `0x8921510D` (`12.47 s`) | Physical Z50 C 2.60 (64 GB exFAT SDXC works natively; trailing 2B CRC-16 left `0xFFFF` in NOR) |
@@ -84,7 +84,7 @@
 
 ## Local Build & Unicorn Simulation Reproduction
 
-> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`106/106` card + `39/39` menu) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below.
+> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`107/107` card + `39/39` menu) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below.
 
 Prerequisites: Python 3.11+ (`pip install -r requirements.txt`), plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
 - `Z_50_0260.bin` (SHA-256: `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`) → `firmware/z50_unpacked/eg1630_026000.bi`
@@ -100,7 +100,7 @@ python -O z50_c260_port/build_z50_card.py
 # 3. Verify exact reproducible hashes, hygiene, and safety invariants (<180 Mbps, native d8 grid)
 python z50_c260_port/check_repro.py
 
-# 4. Run all 106 card + 39 menu Unicorn ARMv7 end-to-end simulation tests
+# 4. Run all 107 card + 39 menu Unicorn ARMv7 end-to-end simulation tests
 python -O z50_c260_port/test_z50_card_unicorn.py
 python -O z50_c260_port/z50_menu_min.py
 python -O z50_c260_port/test_z50_menu_unicorn.py

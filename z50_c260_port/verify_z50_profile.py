@@ -20,11 +20,14 @@ def main() -> int:
     profile = z50_c260()
     print(f'Profile: {profile.model} {profile.firmware} ({profile.key})')
 
+    container_errors = 0
     if Z50_BIN.exists():
         raw = Z50_BIN.read_bytes()
         h = hashlib.sha256(raw).hexdigest()
         ok = (len(raw) == CONTAINER_SIZE and h == CONTAINER_SHA256)
         print(f'Container Z_50_0260.bin: size={len(raw)} sha256={h} -> {"OK" if ok else "MISMATCH"}')
+        if not ok:
+            container_errors = 1
     else:
         print(f'Container not found at {Z50_BIN} (skipping outer check)')
 
@@ -71,6 +74,8 @@ def main() -> int:
 
     # Check if problems are ONLY missing items (i.e. ZERO mismatched bytes/hashes/anchors!)
     real_errors = [p for p in problems if not p.startswith('missing ')]
+    if container_errors:
+        real_errors.insert(0, f'Container Z_50_0260.bin size/sha256 mismatch (expected {CONTAINER_SIZE} B / {CONTAINER_SHA256})')
     print(f'\nByte/hash/anchor verification errors: {len(real_errors)}')
     for e in real_errors:
         print(f'  ERROR: {e}')

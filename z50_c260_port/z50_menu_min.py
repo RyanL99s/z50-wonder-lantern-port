@@ -311,7 +311,7 @@ def add_menu_min(plan, info: dict) -> dict:
     format_row = plan.alloc(bytes(112))
     open_root = plan.alloc(bytes(192))
     page_get_stub = plan.alloc(bytes(64))
-    route_stub = plan.alloc(bytes(288))
+    route_stub = plan.alloc(bytes(320))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(192))
     restore_wrap = plan.alloc(bytes(48))
@@ -456,17 +456,18 @@ def add_menu_min(plan, info: dict) -> dict:
         br_done: pop {{r4-r6, pc}};
     ''', bind_root_widgets, 192))
 
-    # root_cb0_wrap(r0=page_obj): calls copied stock setup_cb[0], then refreshes UTF-16 slots
-    # (re-applying font[2] in case a stock screen reset style 0x75) and binds ROOT_PAGE widgets.
-    # AAPCS: push {r4, lr} = 8 B aligned.
+    # root_cb0_wrap(r0=page_obj): calls copied stock setup_cb[0], preserves its return r0,
+    # then refreshes UTF-16 slots (re-applying font[2]) and binds ROOT_PAGE widgets.
+    # AAPCS: push {r4-r6, lr} = 16 B aligned.
     plan.put(root_cb0_wrap, assemble(f'''
-        push {{r4, lr}};
+        push {{r4-r6, lr}};
         mov r4, r0;
         {constant("r12", setup_cb0 | 1)} blx r12;
+        mov r5, r0;
         {constant("r0", root_page_obj)} cmp r4, r0; bne rc_done;
         {constant("r12", refresh_all | 1)} blx r12;
         mov r0, r4; {constant("r12", bind_root_widgets | 1)} blx r12;
-        rc_done: pop {{r4, pc}};
+        rc_done: mov r0, r5; pop {{r4-r6, pc}};
     ''', root_cb0_wrap, 64))
 
     # refresh_row(r0=row) -> writes row's UTF-16 label & current value into native text slots (281..290)
@@ -551,10 +552,12 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr.w pc, ={PAGE_GET_BHS | 1};
     ''', page_get_stub, 64))
 
-    # ROUTE_FN hook (0x10384326): intercepts Left (-1) and Right/OK/Sub-OK/Touch-UP (+1)
-    # on ROOT_PAGE, calls cycle_row(cur, delta), triggers instant stock page+control redraw
-    # (PAGE_SHOW_REDRAW + CTRL_FOCUS_DRAW), and returns STAY_DEST (0x3A4).
-    # On EV_MENU_BACK with cfg_dirty_cell=1, retries save_cfg() before passing to stock.
+    # ROUTE_FN hook (0x10384326):
+    #   - Left (-1) / Right (+1) / Touch-UP (+1) on ROOT_PAGE: calls cycle_row(cur, delta)
+    #     (which also persists WL.CFG immediately), redraws page & focus, returns STAY_DEST.
+    #   - OK / Sub-OK on ROOT_PAGE: explicitly saves WL.CFG WITHOUT cycling the current row,
+    #     updates save_ok_cell & cfg_dirty_cell, returns STAY_DEST.
+    #   - On EV_MENU_BACK with cfg_dirty_cell=1, retries save_cfg() before passing to stock.
     # All other pages and events pass transparently to stock ROUTE_FN.
     # AAPCS: push {r0-r6, lr} = 32 B (8-byte aligned).
     plan.put(route_stub, assemble(f'''
@@ -565,10 +568,15 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r2", EV_MENU_BACK)} cmp r3, r2; beq rt_back;
         {constant("r2", EV_LEFT)} cmp r3, r2; beq rt_prev;
         {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_next;
-        {constant("r2", EV_OK)} cmp r3, r2; beq rt_next;
-        {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_next;
+        {constant("r2", EV_OK)} cmp r3, r2; beq rt_save;
+        {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_save;
         {constant("r2", EV_TOUCH_UP)} cmp r3, r2; beq rt_next;
         b rt_stock;
+        rt_save:
+        {constant("r12", save_cfg | 1)} blx r12;
+        {constant("r2", save_ok_cell)} str r0, [r2];
+        rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
+        b rt_ret;
         rt_back:
         {constant("r2", cfg_dirty_cell)} ldr r0, [r2]; cmp r0, #0; beq rt_stock;
         {constant("r12", save_cfg | 1)} blx r12;
@@ -595,7 +603,7 @@ def add_menu_min(plan, info: dict) -> dict:
         pop {{r0-r6, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 288))
+    ''', route_stub, 320))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
