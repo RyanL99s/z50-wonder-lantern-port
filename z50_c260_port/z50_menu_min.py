@@ -363,7 +363,10 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r1", Z50_FS_OK)} cmp r0, r1; bne sc_fail;
         movs r0, #0; str r0, [sp, #48];
         ldr r0, [sp, #8]; add r1, sp, #52; movs r2, #{CFG_SIZE}; add r3, sp, #48; {_n(Z50_FD_WRITE)}
-        mov r0, sp; {_n(Z50_CLOSE)}
+        mov r4, r0; mov r0, sp; {_n(Z50_CLOSE)}
+        mov r5, r0;
+        cmp r4, #0; blt sc_zero;
+        {constant("r1", Z50_FS_OK)} cmp r5, r1; bne sc_zero;
         ldr r0, [sp, #48]; cmp r0, #{CFG_SIZE}; bne sc_zero;
         movs r0, #1; b sc_ret;
         sc_fail: ldr r0, [sp, #8]; cmp r0, #0; blt sc_zero; {_n(Z50_FD_CLOSE)}

@@ -148,19 +148,23 @@ def self_test() -> int:
     with tempfile.NamedTemporaryFile('w', suffix='.cube', delete=False, encoding='utf-8') as tf:
         tf.write(cube_txt)
         tpath = Path(tf.name)
+    def _require(cond: bool, msg: str) -> None:
+        if not cond:
+            raise ValueError(msg)
+
     try:
         sz, rows = load_cube(tpath)
-        assert sz == 2 and len(rows) == 8
+        _require(sz == 2 and len(rows) == 8, f'bad cube load: sz={sz} len={len(rows)}')
         blob = pack_wl3l(sz, rows)
-        assert len(blob) == EXPECTED_BYTES, f'bad size {len(blob)}'
+        _require(len(blob) == EXPECTED_BYTES, f'bad size {len(blob)}')
         magic, n_hdr, flags = struct.unpack_from('<4sHH', blob, 0)
-        assert magic == MAGIC and n_hdr == N and flags == 0
+        _require(magic == MAGIC and n_hdr == N and flags == 0, f'bad hdr: {magic!r} {n_hdr} {flags}')
         # Black corner (0,0,0) -> (0,0,0), White corner (16,16,16) -> (255,255,255)
-        assert blob[8:11] == bytes((0, 0, 0))
-        assert blob[-3:] == bytes((255, 255, 255))
+        _require(blob[8:11] == bytes((0, 0, 0)), f'bad black corner: {blob[8:11]!r}')
+        _require(blob[-3:] == bytes((255, 255, 255)), f'bad white corner: {blob[-3:]!r}')
         # Red corner (16,0,0) -> (255,0,0)
         r_off = 8 + 16 * 3
-        assert blob[r_off:r_off + 3] == bytes((255, 0, 0))
+        _require(blob[r_off:r_off + 3] == bytes((255, 0, 0)), f'bad red corner: {blob[r_off:r_off+3]!r}')
     finally:
         tpath.unlink(missing_ok=True)
 
@@ -177,9 +181,9 @@ def self_test() -> int:
     def _px(ri, gi, bi):
         o = 8 + (ri + N * (gi + N * bi)) * 3
         return tuple(blob2[o:o + 3])
-    assert _px(0, 0, 0) == (0, 0, 0) and _px(4, 4, 4) == (0, 0, 0)
-    assert _px(12, 12, 12) == (255, 255, 255) and _px(16, 16, 16) == (255, 255, 255)
-    assert _px(8, 8, 8) == (128, 128, 128), _px(8, 8, 8)
+    _require(_px(0, 0, 0) == (0, 0, 0) and _px(4, 4, 4) == (0, 0, 0), 'domain min clamp failed')
+    _require(_px(12, 12, 12) == (255, 255, 255) and _px(16, 16, 16) == (255, 255, 255), 'domain max clamp failed')
+    _require(_px(8, 8, 8) == (128, 128, 128), f'domain mid mismatch: {_px(8, 8, 8)}')
 
     # 3. Reject 1D LUT explicitly
     try:

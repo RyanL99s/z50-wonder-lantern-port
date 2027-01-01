@@ -1093,15 +1093,15 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         jp_stamp_pass:
         ldr r8, [sp, #44];
         cmp r8, #0; beq jp_clean;
-        ldr r0, [sp, #36]; cmp r0, #0; beq jp_clean;
-        ldr.w r5, [r0, #{Z50_INFO_FIELD}]; cmp r5, #0; beq jp_clean;
+        ldr r0, [sp, #36]; cmp r0, #0; beq jp_st_skip;
+        ldr.w r5, [r0, #{Z50_INFO_FIELD}]; cmp r5, #0; beq jp_st_skip;
         movw r0, #{Z50_DATE_OFFSET}; adds r5, r5, r0;
-        ldrh r0, [r5, #0]; subw r0, r0, #2000; cmp r0, #99; bhi jp_clean;
-        ldrb r1, [r5, #2]; subs r1, #1; cmp r1, #11; bhi jp_clean;
-        ldrb r1, [r5, #3]; subs r1, #1; cmp r1, #30; bhi jp_clean;
+        ldrh r0, [r5, #0]; subw r0, r0, #2000; cmp r0, #99; bhi jp_st_skip;
+        ldrb r1, [r5, #2]; subs r1, #1; cmp r1, #11; bhi jp_st_skip;
+        ldrb r1, [r5, #3]; subs r1, #1; cmp r1, #30; bhi jp_st_skip;
         cmp r8, #2; bne st_fmt_go;
-        ldrb r1, [r5, #4]; cmp r1, #23; bhi jp_clean;
-        ldrb r1, [r5, #5]; cmp r1, #59; bhi jp_clean;
+        ldrb r1, [r5, #4]; cmp r1, #23; bhi jp_st_skip;
+        ldrb r1, [r5, #5]; cmp r1, #59; bhi jp_st_skip;
         st_fmt_go:
         add r7, sp, #48;
         movs r1, #10; strb r1, [r7], #1;
@@ -1123,10 +1123,15 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         st_sc_ok:
         movs r0, #6; mul r0, r9, r0; mul r0, r0, r10;
         movs r1, #7; mul r1, r10, r1;
-        ldr r2, [sp, #16]; subs r2, r2, r0; subs r2, r2, r10; cmp r2, #0; blt jp_clean;
-        ldr r3, [sp, #20]; subs r3, r3, r1; subs r3, r3, r10; cmp r3, #0; blt jp_clean;
+        ldr r2, [sp, #16]; subs r2, r2, r0; subs r2, r2, r10; cmp r2, #0; blt jp_st_skip;
+        ldr r3, [sp, #20]; subs r3, r3, r1; subs r3, r3, r10; cmp r3, #0; blt jp_st_skip;
         bic r2, r2, #1; bic r3, r3, #1;
         str r2, [sp, #88]; str r3, [sp, #92];
+        b st_cache_prep;
+        jp_st_skip:
+        ldr r0, [sp, #64]; cmp r0, #0; bne jp_clean;
+        str r0, [sp, #112]; b jp_done;
+        st_cache_prep:
         // Stamp cache invalidate:
         //   mask=0 (stamp-only): inv Y + CbCr stamp rows (7*scale)
         //   mask=1 (stamp + grain/soft, no LUT): inv CbCr stamp rows ONLY (Y already invalidated!)

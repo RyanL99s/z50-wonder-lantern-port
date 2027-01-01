@@ -967,13 +967,18 @@ def main() -> int:
     check('STAMP=2 (15B text) dedup skips duplicate within 500ms (guard [sp,#112] not clobbered)',
           st_inv_1 > 0 and st_inv_2 == st_inv_1 and y_st2 == y_st1 and c_st2 == c_st1,
           f'inv={st_inv_1}->{st_inv_2}')
-    # STAMP=2 invalid hour/minute (e.g., 255/255) must bail cleanly before indexing FONT_5X7 (0..12).
+    # STAMP=2 invalid hour/minute (e.g., 255/255) must bail cleanly before indexing FONT_5X7 (0..12)
+    # AND must NOT pollute the dedup cache (a valid call 100ms later on the same buffer must still stamp!).
     sim2.uc.mem_write(_st2_info + 0x2538, struct.pack('<HBBBB', 2026, 12, 31, 255, 255))
     _lut_inv_cnt[0] = 0
     y_st_bad, c_st_bad = _run_jpeg([128] * (320 * 16), [128] * (320 * 16), 320, 16, 1, 0x100B95C8 + 5, r4_ctx=_st2_ctx, dt_ms=1000)
-    check('STAMP=2 rejects out-of-range hour/minute (no FONT_5X7 OOB read)',
-          _lut_inv_cnt[0] == 0 and y_st_bad == bytes([128] * (320 * 16)) and c_st_bad == bytes([128] * (320 * 16)),
-          f'inv={_lut_inv_cnt[0]}')
+    bad_inv = _lut_inv_cnt[0]
+    sim2.uc.mem_write(_st2_info + 0x2538, struct.pack('<HBBBB', 2026, 12, 31, 7, 45))
+    y_st_ok, _ = _run_jpeg([128] * (320 * 16), [128] * (320 * 16), 320, 16, 1, 0x100B971A + 5, r4_ctx=_st2_ctx, dt_ms=100)
+    check('STAMP=2 rejects out-of-range hour/minute without polluting dedup table',
+          bad_inv == 0 and y_st_bad == bytes([128] * (320 * 16)) and c_st_bad == bytes([128] * (320 * 16))
+          and _lut_inv_cnt[0] > 0 and y_st_ok != bytes([128] * (320 * 16)),
+          f'inv={bad_inv}->{_lut_inv_cnt[0]}')
     sim2.stubs[0x101DB04C], sim2.stubs[0x101DB010] = _old_inv, _old_cln
 
     # --- Test 19: iso-double-click real Thumb-2 execution ---

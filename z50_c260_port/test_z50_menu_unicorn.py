@@ -613,6 +613,25 @@ def main() -> int:
           and pass_hits == [(rt_root, mm.EV_MENU_BACK)],
           f'fail=({s_ok_fail},{d_fail}) rec=({s_ok_rec},{d_rec})')
 
+    # --- 16b. save_cfg must also report failure on Z50_FD_WRITE < 0 or Z50_CLOSE != Z50_FS_OK ---
+    save_fn = reloc(minfo['functions']['save_cfg'])
+    _orig_fdw = sim_rt.stubs[mm.Z50_FD_WRITE]
+    _orig_cls = sim_rt.stubs[mm.Z50_CLOSE]
+    def _mock_fdw_neg():
+        out_p = sim_rt.uc.reg_read(UC_ARM_REG_R3)
+        if out_p:
+            sim_rt.uc.mem_write(out_p, struct.pack('<I', mm.CFG_SIZE))
+        sim_rt._ret(0xFFFFFFFF)  # negative raw FD error
+    sim_rt.stubs[mm.Z50_FD_WRITE] = _mock_fdw_neg
+    rc_fdw_fail = sim_rt.call_thumb(save_fn)
+    sim_rt.stubs[mm.Z50_FD_WRITE] = _orig_fdw
+    sim_rt.stubs[mm.Z50_CLOSE] = lambda: (sim_rt._close(), sim_rt._ret(0x04000001))[1]
+    rc_cls_fail = sim_rt.call_thumb(save_fn)
+    sim_rt.stubs[mm.Z50_CLOSE] = _orig_cls
+    check('save_cfg rejects Z50_FD_WRITE < 0 and Z50_CLOSE != Z50_FS_OK',
+          rc_fdw_fail == 0 and rc_cls_fail == 0,
+          f'fdw={rc_fdw_fail} cls={rc_cls_fail}')
+
     # --- 17. Build-time font[2] glyph coverage & UTF-16 length guards ---
     im_stock = bzc.Z50StockImage(bzc.Z50_EG_PATH.read_bytes())
     glyph_ok = False
