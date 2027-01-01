@@ -232,7 +232,9 @@ def add_menu_min(plan, info: dict) -> dict:
     lut_mode_addr = int(info['photo_lut']['lut_mode_word'], 16)
     lut_ptr_addr = int(info['photo_lut']['lut_ptr_word'], 16)
     lut_yuv_ptr_addr = int(info['photo_lut']['lut_yuv_ptr_word'], 16)
+    lut_keepalive_cb = int(info['photo_lut']['lut_keepalive_cb'], 16)
     lut_expand_addr = int(info['photo_lut']['lut_expand_addr'], 16)
+    Z50_MS_CLOCK = 0xC18FFFF0
 
     # --- 1. Persistent state cells & UTF-16LE string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
@@ -241,6 +243,8 @@ def add_menu_min(plan, info: dict) -> dict:
     cfg_dirty_cell = plan.alloc(bytes(4))          # u32: 1 if last save_cfg failed and should retry on EV_MENU_BACK
     lut_buf_cell = plan.alloc(bytes(4))            # u32: cached single 14,747 B WL3L pool buffer (reused across slots 1..8)
     lut_yuv_buf_cell = plan.alloc(bytes(4))        # u32: cached single 131,072 B 32^3 delta-YUV pool buffer (reused!)
+    lut_busy_cell = plan.alloc(bytes(4))           # u32: non-blocking ldrex/strex guard around load_lut_slot
+    lut_retry_cell = plan.alloc(bytes(8))          # [0]=attempts_left (max 5), [4]=next_try_ms (wrap-safe)
     cfg_path_ptr = plan.alloc(CFG_PATH)
     lut_legacy_ptr = plan.alloc(LUT_LEGACY_PATH)
     lut_slot_ptrs = [plan.alloc(p) for p in LUT_SLOT_PATHS]
@@ -321,7 +325,8 @@ def add_menu_min(plan, info: dict) -> dict:
     ))
 
     # Reserve code stubs (NO ROW_RENDER hook — root_cb[0] binds ROOT_PAGE widgets to UTF-16 kind 3!)
-    load_lut_slot = plan.alloc(bytes(640))
+    load_lut_slot = plan.alloc(bytes(768))
+    lut_keepalive = plan.alloc(bytes(128))
     load_cfg = plan.alloc(bytes(384))
     save_cfg = plan.alloc(bytes(320))
     put_u16 = plan.alloc(bytes(64))
@@ -347,9 +352,15 @@ def add_menu_min(plan, info: dict) -> dict:
     # (lut_yuv_buf_cell), adopting any legacy LUT.BIN buffers loaded by base init[0].
     # Slot 1 falls back to legacy A:\Z50\LUT.BIN if LUT01.BIN is absent.
     # AAPCS: push {r4-r7, lr} (20 B) + sub sp, #68 = 88 B (8-byte aligned).
+    # Non-blocking ldrex/strex lock (lut_busy_cell) prevents concurrent races between
+    # boot init, pri_tick_slot retry, and menu cycle_row.
     plan.put(load_lut_slot, assemble(f'''
         push {{r4-r7, lr}}; sub sp, #68;
         mov r7, r0;
+        {constant("r4", lut_busy_cell)}
+        ldrex r5, [r4]; cmp r5, #0; bne ll_busy_clrex;
+        movs r5, #1; strex r6, r5, [r4]; cmp r6, #0; bne ll_busy;
+        dmb ish;
         {constant("r4", lut_buf_cell)} ldr r5, [r4];
         cmp r5, #0; bne ll_buf_ok;
         {constant("r0", lut_ptr_addr)} ldr r0, [r0]; cmp r0, #0; beq ll_buf_ok;
@@ -419,8 +430,42 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r1", lut_ptr_addr)} movs r0, #0; str r0, [r1];
         {constant("r1", lut_yuv_ptr_addr)} str r0, [r1];
         ll_ret:
+        dmb ish;
+        {constant("r4", lut_busy_cell)} movs r5, #0; str r5, [r4];
         add sp, #68; pop {{r4-r7, pc}};
-    ''', load_lut_slot, 640))
+        ll_busy_clrex:
+        clrex;
+        ll_busy:
+        movs r0, #0; add sp, #68; pop {{r4-r7, pc}};
+    ''', load_lut_slot, 768))
+
+    # --- 3c. lut_keepalive(): called from pri_tick_slot & menu open ---
+    # Zero-cost fast path once loaded (or when lut_mode == 0). If boot load_cfg() set
+    # lut_mode != 0 but load_lut_slot() failed transiently (e.g. early boot FS/pool timing),
+    # retries at most 5 times spaced 1000 ms apart (wrap-safe ms_clock check).
+    # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
+    plan.put(lut_keepalive, assemble(f'''
+        push {{r4-r6, lr}};
+        {constant("r4", lut_mode_addr)} ldr r5, [r4];
+        cmp r5, #1; blo lk_ret;
+        cmp r5, #{LUT_SLOT_COUNT}; bhi lk_ret;
+        {constant("r4", lut_yuv_ptr_addr)} ldr r0, [r4];
+        cmp r0, #0; bne lk_ret;
+        {constant("r4", lut_retry_cell)} ldr r6, [r4, #0];
+        cmp r6, #0; beq lk_ret;
+        {constant("r0", Z50_MS_CLOCK)} ldr r1, [r0];
+        ldr r2, [r4, #4];
+        subs r3, r1, r2; cmp r3, #0; blt lk_ret;
+        subs r6, r6, #1; str r6, [r4, #0];
+        addw r1, r1, #1000; str r1, [r4, #4];
+        mov r0, r5;
+        {constant("r12", load_lut_slot | 1)} blx r12;
+        cmp r0, #1; bne lk_ret;
+        {constant("r4", lut_retry_cell)} movs r0, #0; str r0, [r4, #0];
+        lk_ret:
+        pop {{r4-r6, pc}};
+    ''', lut_keepalive, 128))
+    plan.put(lut_keepalive_cb, struct.pack('<I', lut_keepalive | 1))
 
     # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
     # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
@@ -452,7 +497,13 @@ def add_menu_min(plan, info: dict) -> dict:
         lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_r5; {constant("r4", soft_addr)} str r0, [r4];
         lc_r5: ldrb r0, [sp, #61]; cmp r0, #{LUT_SLOT_COUNT}; bhi lc_mark;
         {constant("r4", lut_mode_addr)} str r0, [r4];
+        mov r5, r0;
         {constant("r12", load_lut_slot | 1)} blx r12;
+        {constant("r4", lut_retry_cell)}
+        cmp r5, #0; beq lc_lut_ok;
+        cmp r0, #1; beq lc_lut_ok;
+        movs r0, #5; str r0, [r4, #0]; movs r0, #0; str r0, [r4, #4]; b lc_mark;
+        lc_lut_ok: movs r0, #0; str r0, [r4, #0]; str r0, [r4, #4];
         lc_mark: {constant("r4", cfg_loaded_cell)} movs r0, #1; str r0, [r4];
         lc_done: movs r0, #1; add sp, #72; pop {{r4-r6, pc}};
     ''', load_cfg, 384))
@@ -639,6 +690,11 @@ def add_menu_min(plan, info: dict) -> dict:
         cr_no_rn:
         cmp r7, #{LUT_ROW_IDX}; bne cr_no_lut;
         {constant("r12", load_lut_slot | 1)} blx r12;
+        {constant("r2", lut_retry_cell)}
+        cmp r4, #0; beq cr_lut_clr;
+        cmp r0, #1; beq cr_lut_clr;
+        movs r0, #5; str r0, [r2, #0]; movs r0, #0; str r0, [r2, #4]; b cr_no_lut;
+        cr_lut_clr: movs r0, #0; str r0, [r2, #0]; str r0, [r2, #4];
         cr_no_lut:
         {constant("r2", cfg_loaded_cell)} movs r0, #1; str r0, [r2];
         mov r0, r7; {constant("r12", refresh_row | 1)} blx r12;
@@ -849,6 +905,8 @@ def add_menu_min(plan, info: dict) -> dict:
         cfg_loaded_cell=hex(cfg_loaded_cell),
         save_ok_cell=hex(save_ok_cell),
         cfg_dirty_cell=hex(cfg_dirty_cell),
+        lut_busy_cell=hex(lut_busy_cell),
+        lut_retry_cell=hex(lut_retry_cell),
         render_state=hex(render_state),
         cfg_path='A:\\Z50\\WL.CFG',
         cfg_magic='WLC2',
@@ -870,6 +928,7 @@ def add_menu_min(plan, info: dict) -> dict:
         ),
         functions=dict(
             load_lut_slot=hex(load_lut_slot),
+            lut_keepalive=hex(lut_keepalive),
             load_cfg=hex(load_cfg),
             save_cfg=hex(save_cfg),
             put_u16=hex(put_u16),

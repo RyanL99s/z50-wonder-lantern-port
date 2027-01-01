@@ -768,6 +768,59 @@ def main() -> int:
           and sim_lleg.uc.mem_read(ll_ptr1, 1)[0] == 0x55,
           f'ptr0={ll_ptr0:#x}/{ll_yptr0:#x} ptr1={ll_ptr1:#x}/{ll_yptr1:#x}')
 
+    # --- 16. Boot-time LUT load failure arms lut_keepalive retry (fixes cold-boot no-effect) ---
+    sim_lretry = tbase.Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\WL.CFG': struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 0, 2, 0, 0),
+    })
+    cell_lr, _ = sim_lretry.run_loader_ticks(12)
+    d_lr = ((cell_lr >> 16) << 16) - link_base
+    lr_mode = int(minfo['mode_addrs'][5], 16) + d_lr
+    lr_ptr = int(minfo['lut_ptr_word'], 16) + d_lr
+    lr_yptr = int(minfo['lut_yuv_ptr_word'], 16) + d_lr
+    lr_retry = int(minfo['lut_retry_cell'], 16) + d_lr
+    lr_busy = int(minfo['lut_busy_cell'], 16) + d_lr
+    lr_tick = int(pmeta['features']['net_priority']['tick_addr'], 16) + d_lr
+    lr_cfg_loaded = int(minfo['cfg_loaded_cell'], 16) + d_lr
+    ms_addr = 0xC18FFFF0
+    m0 = struct.unpack('<I', sim_lretry.uc.mem_read(lr_mode, 4))[0]
+    p0 = struct.unpack('<I', sim_lretry.uc.mem_read(lr_ptr, 4))[0]
+    yp0 = struct.unpack('<I', sim_lretry.uc.mem_read(lr_yptr, 4))[0]
+    cl0 = struct.unpack('<I', sim_lretry.uc.mem_read(lr_cfg_loaded, 4))[0]
+    rem0, nxt0 = struct.unpack('<II', sim_lretry.uc.mem_read(lr_retry, 8))
+    check('Boot with WL.CFG[9]=2 & missing LUT02.BIN keeps cfg_loaded=1, mode=2, yptr=0 & arms 5 retries',
+          cl0 == 1 and m0 == 2 and p0 == 0 and yp0 == 0 and rem0 == 5 and nxt0 == 0,
+          f'cl={cl0} m={m0} p={p0:#x}/{yp0:#x} retry=({rem0},{nxt0})')
+    # Throttle check: ms=500 fires (rem->4, nxt=1500), ms=600 skips (still rem=4)
+    sim_lretry.uc.mem_write(ms_addr, struct.pack('<I', 500))
+    sim_lretry.call_thumb(lr_tick)
+    rem1, nxt1 = struct.unpack('<II', sim_lretry.uc.mem_read(lr_retry, 8))
+    sim_lretry.uc.mem_write(ms_addr, struct.pack('<I', 600))
+    sim_lretry.call_thumb(lr_tick)
+    rem2, nxt2 = struct.unpack('<II', sim_lretry.uc.mem_read(lr_retry, 8))
+    check('lut_keepalive throttles retries to 1000 ms interval via ms_clock',
+          rem1 == 4 and nxt1 == 1500 and rem2 == 4 and nxt2 == 1500,
+          f'after500=({rem1},{nxt1}) after600=({rem2},{nxt2})')
+    # Now LUT02.BIN becomes readable at ms=1500 -> auto-loads & expands WITHOUT opening menu!
+    sim_lretry.vfs['A:\\Z50\\LUT02.BIN'] = bytearray(lut2)
+    sim_lretry.uc.mem_write(ms_addr, struct.pack('<I', 1500))
+    sim_lretry.call_thumb(lr_tick, max_insns=10_000_000)
+    p_ok = struct.unpack('<I', sim_lretry.uc.mem_read(lr_ptr, 4))[0]
+    yp_ok = struct.unpack('<I', sim_lretry.uc.mem_read(lr_yptr, 4))[0]
+    rem_ok = struct.unpack('<I', sim_lretry.uc.mem_read(lr_retry, 4))[0]
+    check('pri_tick_slot lut_keepalive auto-loads LUT02.BIN without opening menu & clears retry counter',
+          p_ok != 0 and yp_ok != 0 and rem_ok == 0 and sim_lretry.uc.mem_read(p_ok, 1)[0] == 0x22,
+          f'p={p_ok:#x} yp={yp_ok:#x} rem={rem_ok}')
+    # Non-blocking lut_busy_cell guard: returns 0 without clearing active lut_ptr/lut_yuv_ptr
+    sim_lretry.uc.mem_write(lr_busy, struct.pack('<I', 1))
+    busy_rc = sim_lretry.call_thumb(int(minfo['functions']['load_lut_slot'], 16) + d_lr, r0=0)
+    p_after_busy = struct.unpack('<I', sim_lretry.uc.mem_read(lr_ptr, 4))[0]
+    yp_after_busy = struct.unpack('<I', sim_lretry.uc.mem_read(lr_yptr, 4))[0]
+    sim_lretry.uc.mem_write(lr_busy, struct.pack('<I', 0))
+    check('load_lut_slot returns 0 without clearing active LUT when lut_busy_cell=1',
+          busy_rc == 0 and p_after_busy == p_ok and yp_after_busy == yp_ok,
+          f'rc={busy_rc} p={p_after_busy:#x}/{yp_after_busy:#x}')
+
     print(f'\nALL {passed} MENU-MIN UNICORN SIMULATION TESTS PASSED!')
     return 0
 

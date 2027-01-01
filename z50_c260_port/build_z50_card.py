@@ -433,7 +433,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     # Reserve task-priority state & tick target early (populated in feature #13/#14 below)
     # state words: +0 net_mode (0/1/2), +4 net_last_win, +8 af_mode (0/1), +12 af_applied (0/1)
     pri_state_addr = plan.alloc(struct.pack('<4I', 0, 0xFFFFFFFF, 0, 0))
-    pri_tick_slot = plan.alloc(bytes(256))
+    pri_tick_slot = plan.alloc(bytes(320))
     grid_draw_code = assemble(f'''
         {n(Z50_VG_IMAGE)}
         push {{r4,r5}};
@@ -606,6 +606,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     lut_mode_addr = plan.alloc(struct.pack('<I', 0))    # 0=off, 1..8 slot (legacy LUT.BIN sets 1)
     lut_ptr_addr = plan.alloc(struct.pack('<I', 0))     # pointer to raw 17^3*3 u8 RGB payload (0=off)
     lut_yuv_ptr_addr = plan.alloc(struct.pack('<I', 0)) # pointer to expanded 32^3*4 B delta-YUV9 table (0=off)
+    lut_keepalive_cb = plan.alloc(struct.pack('<I', 0)) # optional menu callback: retry failed boot LUT load
     LUT_YUV32_BYTES = 32 * 32 * 32 * 4                  # 131,072 B (128 KiB; 0.78% of 16 MiB pool[0] General)
     grain_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1..3 grain strength
     stamp_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1='YY MM DD, 2='YY MM DD HH:MM
@@ -2051,6 +2052,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     pri_tick_src = _re.sub(r'//[^\n]*', '', f'''
         push {{r0-r12, lr}};
         {c('r12', rn_keepalive_fn | 1)} blx r12;
+        {c('r0', lut_keepalive_cb)} ldr r12, [r0];
+        cmp r12, #0; beq pt_after_lut;
+        blx r12;
+        pt_after_lut:
         {c('r4', pri_state_addr)}
         ldr r0, [r4, #0]; ldr r1, [r4, #8]; orrs r0, r1; beq pt_done;
         {c('r0', Z50_MS_CLOCK)} ldr r5, [r0];
@@ -2104,7 +2109,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         add sp, #16;
         pop {{r4-r12, pc}};
     ''')
-    plan.put(pri_tick_slot, assemble(pri_tick_src, pri_tick_slot, 256))
+    plan.put(pri_tick_slot, assemble(pri_tick_src, pri_tick_slot, 320))
 
     rn_path = plan.alloc(b'A:\\Z50\\REDNIGHT.ON\0')
     sf_path = plan.alloc(b'A:\\Z50\\SOFT.ON\0')
@@ -2773,6 +2778,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_mode_word=hex(lut_mode_addr),
         lut_ptr_word=hex(lut_ptr_addr),
         lut_yuv_ptr_word=hex(lut_yuv_ptr_addr),
+        lut_keepalive_cb=hex(lut_keepalive_cb),
         lut_expand_addr=hex(lut_expand_addr),
         lut_yuv_bytes=LUT_YUV32_BYTES,
         par_for=par_info['par_for'],
