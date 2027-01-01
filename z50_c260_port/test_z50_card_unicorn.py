@@ -658,18 +658,61 @@ def main() -> int:
     sf_detail = ''
     for mode in (1, 2, 3):
         sim2.uc.mem_write(sf2, struct.pack('<I', mode))
-        for (tw, th) in ((16, 4), (15, 3)):
+        for (tw, th) in ((1, 3), (2, 3), (15, 3), (16, 4), (33, 3), (34, 3), (35, 3), (65, 4), (96, 4), (100, 3)):
             grad = [(140 + (x * 7 + y * 13) % 116) for y in range(th) for x in range(tw)]
             y_got, _ = _run_jpeg(grad, [128] * (tw * th), tw, th, 1, 0x100B95C8 + 5, dt_ms=1000)
             y_exp = _ref_soft(grad, tw, th, mode)
             if y_got != y_exp:
                 sf_ok = False
-                sf_detail = f'mode={mode} {tw}x{th} mismatch'
+                diffs = [(i, y_got[i], y_exp[i]) for i in range(len(y_got)) if y_got[i] != y_exp[i]][:5]
+                sf_detail = f'mode={mode} {tw}x{th} diffs={diffs}'
                 break
         if not sf_ok:
             break
+    # Also test sparse bright block + word-7 boundary (only x=31/32 bright) + dark-only 96x4
+    if sf_ok:
+        sim2.uc.mem_write(sf2, struct.pack('<I', 3))
+        edge_in = [80] * 96
+        edge_in[31] = 200; edge_in[32] = 220; edge_in[33] = 240; edge_in[34] = 220
+        y_edge, _ = _run_jpeg(edge_in, [128] * 96, 96, 1, 1, 0x100B95C8 + 5, dt_ms=1000)
+        y_edge_exp = _ref_soft(edge_in, 96, 1, 3)
+        if y_edge != y_edge_exp:
+            sf_ok = False
+            sf_detail = f'word7 boundary mismatch'
+    # Fused soft-focus + film-grain (LUT=0, modes 1/2/3 x 1/2/3): check bounds, edges, dark/white protection
+    sfg_ok = True
+    sfg_detail = ''
+    for sm in (1, 2, 3):
+        for gm in (1, 2, 3):
+            sim2.uc.mem_write(sf2, struct.pack('<I', sm))
+            sim2.uc.mem_write(gr2, struct.pack('<I', gm))
+            g_lim = (4, 8, 16)[gm - 1]
+            # Row 0: dark 0..15 (protected); Row 1: mid 128 (grain only); Row 2: bright 220 (soft+grain); Row 3: 240..255 (soft only, no grain!)
+            tw, th = 65, 4
+            inp = ([i % 16 for i in range(tw)]
+                   + [128] * tw
+                   + [220] * tw
+                   + [240 + (i % 16) for i in range(tw)])
+            y_got, c_got = _run_jpeg(inp, [111] * (tw * th), tw, th, 1, 0x100B95C8 + 5, dt_ms=1000)
+            y_sf_ref = _ref_soft(inp, tw, th, sm)
+            # Row 0 strictly untouched; Row 1 within [-g_lim, +g_lim-1] and non-constant; Row 2 lifted by soft+grain; Row 3 exact soft ref (Y>=240 protected from grain)
+            r0_ok = list(y_got[:tw]) == inp[:tw]
+            r1 = list(y_got[tw:2 * tw])
+            r1_ok = all(-g_lim <= v - 128 <= g_lim - 1 for v in r1) and len(set(r1)) > 1
+            r2_ok = all(max(0, y_sf_ref[2 * tw + x] - g_lim) <= y_got[2 * tw + x] <= min(255, y_sf_ref[2 * tw + x] + g_lim - 1)
+                        for x in range(tw))
+            r3_ok = list(y_got[3 * tw:4 * tw]) == list(y_sf_ref[3 * tw:4 * tw])
+            c_ok = list(c_got) == [111] * (tw * th)
+            if not (r0_ok and r1_ok and r2_ok and r3_ok and c_ok):
+                sfg_ok = False
+                sfg_detail = f'sm={sm} gm={gm} r0={r0_ok} r1={r1_ok} r2={r2_ok} r3={r3_ok} c={c_ok}'
+                break
+        if not sfg_ok:
+            break
+    sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(sf2, struct.pack('<I', 2))
-    check('SIMD soft-focus modes 1/2/3 match symmetric Python ref bit-for-bit (16x4 & 15x3)', sf_ok, sf_detail)
+    check('SIMD 32B burst soft-focus modes 1/2/3 match Python ref bit-for-bit (1..100 widths + word-7 edge)', sf_ok, sf_detail)
+    check('Fused 32B burst soft-focus + film-grain (modes 1/2/3 x 1/2/3) respects soft order, bounds & Y<16/Y>239', sfg_ok, sfg_detail)
 
     # 15b: non-capture caller must NOT modify pixels!
     y_nc, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, STOP_ADDR | 1)

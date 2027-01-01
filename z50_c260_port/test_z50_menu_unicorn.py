@@ -471,7 +471,8 @@ def main() -> int:
         sim_rt._ret(0),
     )
 
-    # Row 0 (Date Stamp): Right (+1)->1, OK (saves, stays 1!), Sub-OK (saves, stays 1!), Touch-UP (+1)->2, Left (-1)->1
+    # Row 0 (Date Stamp): Right (+1)->1, OK 0x24F (saves, stays 1!), Sub-OK 0x263 (saves, stays 1!),
+    # OK button 0x270 (key=0x1B, saves, stays 1!), Right (+1)->2, Left (-1)->1
     sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
     rc_r = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
     m_r = _rt_modes()
@@ -483,16 +484,20 @@ def main() -> int:
     rc_sub = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_SUB_OK)
     m_sub = _rt_modes()
     cfg_after_sub = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    rc_tch = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_TOUCH_UP)
-    m_tch = _rt_modes()
+    sim_rt.vfs.pop('A:\\Z50\\WL.CFG', None)
+    rc_okb = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK_BTN)
+    m_okb = _rt_modes()
+    cfg_after_okb = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
+    rc_r2 = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
+    m_r2 = _rt_modes()
     rc_l = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     m_l = _rt_modes()
     expected_cfg1 = struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 0, 0, 0, 0)
-    check('ROUTE_FN cycles via Right/Touch-UP/Left; OK/Sub-OK save WL.CFG without cycling & return STAY (0x3A4)',
-          (rc_r, rc_ok, rc_sub, rc_tch, rc_l) == (mm.STAY_DEST,) * 5
-          and (m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]) == (1, 1, 1, 2, 1)
-          and cfg_after_ok == expected_cfg1 and cfg_after_sub == expected_cfg1,
-          f'vals={[m_r[0], m_ok[0], m_sub[0], m_tch[0], m_l[0]]}')
+    check('ROUTE_FN cycles via Right/Left; OK (0x24F/0x263/0x270) save WL.CFG without cycling & return STAY (0x3A4)',
+          (rc_r, rc_ok, rc_sub, rc_okb, rc_r2, rc_l) == (mm.STAY_DEST,) * 6
+          and (m_r[0], m_ok[0], m_sub[0], m_okb[0], m_r2[0], m_l[0]) == (1, 1, 1, 1, 2, 1)
+          and cfg_after_ok == expected_cfg1 and cfg_after_sub == expected_cfg1 and cfg_after_okb == expected_cfg1,
+          f'vals={[m_r[0], m_ok[0], m_sub[0], m_okb[0], m_r2[0], m_l[0]]}')
     check('ROUTE_FN invokes PAGE_SHOW_REDRAW(2,0x3B0) & CTRL_FOCUS_DRAW(root,0x12CE) 3x (cycle events only)',
           redraw_calls == [(2, mm.ROOT_PAGE)] * 3
           and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[0])] * 3,

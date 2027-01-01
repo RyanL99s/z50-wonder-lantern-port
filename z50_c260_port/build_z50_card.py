@@ -648,122 +648,242 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         str r1, [sp, #64];
         {c('r0', Z50_CACHE_INV | 1)} bl jp_cache_rows;
 
-        // --- soft-focus: symmetric branchless 4-pixel Thumb-2 DSP SIMD (zero bl/mul/strb in body) ---
-        // Eliminates the bright-scene stall (24.18 insns/px + bl + store-forwarding stall on 20.7 MP).
+        // --- soft-focus: 32-byte ldmia/stmia burst SIMD (+ optional fused film-grain when LUT==0) ---
         // Exact math for every pixel x in 1..w-2 using original neighbors:
         //   if Y[x] > 160 and ((Y[x-1] + Y[x+1]) >> 1) > 160:
         //     Y[x] = min(255, Y[x] + (((avg - 160) * mode) >> 2))
         // For mode=3: uhadd8(e, (e>>1) & 0x7F7F7F7F) == ((e + (e>>1)) >> 1) == (3*e) >> 2 (exact 0..95).
+        // When LUT==0 and grain!=0, fuses grain (QADD8+SSUB8+USUB8+SEL, Y in 16..239) into the
+        // exact same single 32-byte burst R/W pass so DRAM (0xF6BAE800) is traversed ONCE instead of twice.
         ldr r8, [sp, #28];
         cmp r8, #0; beq jp_lut_pass;
-        {c('r11', 0xA0A0A0A0)}
-        {c('r12', 0xA1A1A1A1)}
-        mov.w lr, #0;
+        str r8, [sp, #84];
+        movs r0, #0; movs r1, #0;
+        ldr r2, [sp, #32]; cmp r2, #0; bne sf_fuse_set;
+        ldr r2, [sp, #40]; cmp r2, #0; beq sf_fuse_set;
+        cmp r2, #1; beq sf_gf_m1;
+        cmp r2, #2; beq sf_gf_m2;
+        {c('r0', 0x1F1F1F1F)} {c('r1', 0x10101010)} b sf_fuse_set;
+        sf_gf_m1:
+        {c('r0', 0x07070707)} {c('r1', 0x04040404)} b sf_fuse_set;
+        sf_gf_m2:
+        {c('r0', 0x0F0F0F0F)} {c('r1', 0x08080808)}
+        sf_fuse_set:
+        str r0, [sp, #76]; str r1, [sp, #80];
+        cbz r0, sf_rng_ok;
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r0, [r0];
+        {c('r1', 0x6D2B79F5)} eors r0, r0, r1; it eq; moveq r0, r1;
+        str r0, [sp, #60];
+        sf_rng_ok:
         movs r5, #0;
         sf_y:
-        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_lut_pass;
+        ldr r0, [sp, #20]; cmp r5, r0; bhs sf_exit;
+        str r5, [sp, #68];
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
-        ldr r9, [sp, #16]; subs r9, #1;
-        cmp r9, #1; bls sf_next_y;
-        ldrb r4, [r6, #0];
-        movs r7, #1;
-        // Lead bytes until (r6 + r7) is 4-byte aligned (r4 = original y[x-1])
+        ldr r0, [sp, #16]; add r9, r6, r0; subs r9, #1;
+        str r9, [sp, #72];
+        // Handle pixel x=0: save original Y[0] in orig_prev; apply grain if fused.
+        ldrb r4, [r6, #0]; str r4, [sp, #56];
+        ldr r10, [sp, #76]; cmp r10, #0; beq sf_x0_done;
+        cmp r4, #16; blo sf_x0_done;
+        cmp r4, #239; bhi sf_x0_done;
+        ldr r1, [sp, #60];
+        eor r1, r1, r1, lsl #13; eor r1, r1, r1, lsr #17; eor r1, r1, r1, lsl #5;
+        str r1, [sp, #60];
+        ldr r2, [sp, #80];
+        and r1, r1, r10; uxtb r1, r1; uxtb r2, r2; subs r1, r1, r2;
+        adds r0, r4, r1; usat r0, #8, r0;
+        strb r0, [r6, #0];
+        sf_x0_done:
+        add r6, r6, #1; str r6, [sp, #48];
+        ldr r9, [sp, #72];
+        // Lead bytes until r6 is 4-byte aligned (and r6 < r9)
         sf_lead:
-        cmp r7, r9; bhs sf_next_y;
-        add r0, r6, r7; tst r0, #3; beq sf_w4_init;
-        ldrb r0, [r6, r7];
-        add r3, r7, #1; ldrb r3, [r6, r3];
-        mov r2, r4; mov r4, r0;
-        cmp r0, #160; bls sf_lead_nxt;
+        ldr r6, [sp, #48]; ldr r9, [sp, #72];
+        cmp r6, r9; bhs sf_last_px;
+        tst r6, #3; beq sf_b32_init;
+        ldrb r0, [r6, #0]; ldrb r3, [r6, #1];
+        ldr r2, [sp, #56]; str r0, [sp, #56];
+        mov r1, r0;
+        cmp r0, #160; bls sf_lead_gr;
         add r2, r2, r3; lsrs r2, r2, #1;
-        cmp r2, #160; bls sf_lead_nxt;
+        cmp r2, #160; bls sf_lead_gr;
+        ldr r8, [sp, #84];
         subs r2, #160; mul r2, r2, r8; lsrs r2, r2, #2;
-        adds r0, r0, r2; usat r0, #8, r0;
-        strb r0, [r6, r7];
-        sf_lead_nxt: adds r7, #1; b sf_lead;
-        sf_w4_init:
-        subs r10, r9, #3;
-        cmp r8, #2; blo sf_w4_m1; beq sf_w4_m2;
-        sf_w4_m3:
-        cmp r7, r10; bhs sf_tail;
-        ldr r0, [r6, r7];
-        uqsub8 r1, r0, r11;
-        cbz r1, sf_m3_sk;
-        orr r2, r4, r0, lsl #8;
-        lsrs r1, r0, #8;
-        add r3, r7, #4; ldrb r3, [r6, r3];
-        orr r1, r1, r3, lsl #24;
+        adds r1, r0, r2; usat r1, #8, r1;
+        sf_lead_gr:
+        ldr r10, [sp, #76]; cmp r10, #0; beq sf_lead_st;
+        cmp r1, #16; blo sf_lead_st_go;
+        cmp r1, #239; bhi sf_lead_st_go;
+        ldr r2, [sp, #60];
+        eor r2, r2, r2, lsl #13; eor r2, r2, r2, lsr #17; eor r2, r2, r2, lsl #5;
+        str r2, [sp, #60];
+        ldr r3, [sp, #80];
+        and r2, r2, r10; uxtb r2, r2; uxtb r3, r3; subs r2, r2, r3;
+        adds r1, r1, r2; usat r1, #8, r1;
+        b sf_lead_st_go;
+        sf_lead_st:
+        cmp r1, r0; beq sf_lead_nxt;
+        sf_lead_st_go:
+        strb r1, [r6, #0];
+        sf_lead_nxt:
+        adds r6, #1; str r6, [sp, #48]; b sf_lead;
+
+        // 32-byte (8-word) burst loop: requires r6 4B-aligned and r6 + 32 <= r9 (&Y[w-1])
+        sf_b32_init:
+        ldr r9, [sp, #72]; subs r4, r9, #31; str r4, [sp, #52];
+        ldr r6, [sp, #48]; cmp r6, r4; bhs sf_tail;
+        sub sp, #64;
+        {c('r11', 0xA0A0A0A0)}
+        sf_b32_loop:
+        ldr r6, [sp, #64 + 48];
+        ldmia r6, {{r0-r7}};
+        uqsub8 r8, r0, r11;
+        uqsub8 r9, r1, r11; orrs r8, r8, r9;
+        uqsub8 r9, r2, r11; orrs r8, r8, r9;
+        uqsub8 r9, r3, r11; orrs r8, r8, r9;
+        uqsub8 r9, r4, r11; orrs r8, r8, r9;
+        uqsub8 r9, r5, r11; orrs r8, r8, r9;
+        uqsub8 r9, r6, r11; orrs r8, r8, r9;
+        uqsub8 r9, r7, r11; orrs r8, r8, r9;
+        cmp r8, #0; beq sf_b32_dark;
+        // Bright block: save orig[0..7] at [sp+0..31], fetch Y[x+32] only if word 7 has >160
+        stmia sp, {{r0-r7}};
+        movs r8, #0; str r8, [sp, #64 + 88];
+        uqsub8 r9, r7, r11; cmp r9, #0; beq sf_b32_no_nxt;
+        ldr r8, [sp, #64 + 48]; ldrb r8, [r8, #32]; str r8, [sp, #64 + 92];
+        sf_b32_no_nxt:
+        {c('r12', 0xA1A1A1A1)}
+        mov.w lr, #0;
+        ldr r8, [sp, #64 + 84];
+        movs r6, #0;
+        sf_b32_wl:
+        cmp r6, #32; bhs sf_b32_wdone;
+        ldr r0, [sp, r6];
+        uqsub8 r1, r0, r11; cbz r1, sf_b32_wsame;
+        // prev_b -> r2
+        cbnz r6, sf_wp_mid;
+        ldr r2, [sp, #64 + 56];
+        b sf_wp_ok;
+        sf_wp_mid:
+        sub r2, r6, #4; ldr r2, [sp, r2]; lsrs r2, r2, #24;
+        sf_wp_ok:
+        // next_b -> r3
+        cmp r6, #28; bne sf_wn_mid;
+        ldr r3, [sp, #64 + 92]; b sf_wn_ok;
+        sf_wn_mid:
+        add r3, r6, #4; ldr r3, [sp, r3]; uxtb r3, r3;
+        sf_wn_ok:
+        orr r2, r2, r0, lsl #8;
+        lsrs r1, r0, #8; orr r1, r1, r3, lsl #24;
         uhadd8 r2, r2, r1;
-        uqsub8 r2, r2, r11;
-        cbz r2, sf_m3_sk;
+        uqsub8 r2, r2, r11; cbz r2, sf_b32_wsame;
         usub8 r1, r0, r12;
         sel r2, r2, lr;
-        lsrs r1, r2, #1; bic r1, r1, #0x80808080;
-        uhadd8 r2, r2, r1;
-        lsrs r4, r0, #24;
-        uqadd8 r0, r0, r2;
-        str r0, [r6, r7];
-        adds r7, #4; b sf_w4_m3;
-        sf_m3_sk:
-        lsrs r4, r0, #24;
-        adds r7, #4; b sf_w4_m3;
-        sf_w4_m2:
-        cmp r7, r10; bhs sf_tail;
-        ldr r0, [r6, r7];
-        uqsub8 r1, r0, r11;
-        cbz r1, sf_m2_sk;
-        orr r2, r4, r0, lsl #8;
-        lsrs r1, r0, #8;
-        add r3, r7, #4; ldrb r3, [r6, r3];
-        orr r1, r1, r3, lsl #24;
-        uhadd8 r2, r2, r1;
-        uqsub8 r2, r2, r11;
-        cbz r2, sf_m2_sk;
-        usub8 r1, r0, r12;
-        sel r2, r2, lr;
-        lsrs r2, r2, #1; bic r2, r2, #0x80808080;
-        lsrs r4, r0, #24;
-        uqadd8 r0, r0, r2;
-        str r0, [r6, r7];
-        adds r7, #4; b sf_w4_m2;
-        sf_m2_sk:
-        lsrs r4, r0, #24;
-        adds r7, #4; b sf_w4_m2;
-        sf_w4_m1:
-        cmp r7, r10; bhs sf_tail;
-        ldr r0, [r6, r7];
-        uqsub8 r1, r0, r11;
-        cbz r1, sf_m1_sk;
-        orr r2, r4, r0, lsl #8;
-        lsrs r1, r0, #8;
-        add r3, r7, #4; ldrb r3, [r6, r3];
-        orr r1, r1, r3, lsl #24;
-        uhadd8 r2, r2, r1;
-        uqsub8 r2, r2, r11;
-        cbz r2, sf_m1_sk;
-        usub8 r1, r0, r12;
-        sel r2, r2, lr;
+        cmp r8, #2; blo sf_bm1; beq sf_bm2;
+        lsrs r1, r2, #1; bic r1, r1, #0x80808080; uhadd8 r2, r2, r1; b sf_badd;
+        sf_bm2:
+        lsrs r2, r2, #1; bic r2, r2, #0x80808080; b sf_badd;
+        sf_bm1:
         lsrs r2, r2, #2; bic r2, r2, #0xC0C0C0C0;
-        lsrs r4, r0, #24;
+        sf_badd:
+        cbz r2, sf_b32_wsame;
         uqadd8 r0, r0, r2;
-        str r0, [r6, r7];
-        adds r7, #4; b sf_w4_m1;
-        sf_m1_sk:
-        lsrs r4, r0, #24;
-        adds r7, #4; b sf_w4_m1;
+        movs r1, #1; str r1, [sp, #64 + 88];
+        sf_b32_wsame:
+        add r1, r6, #32; str r0, [sp, r1];
+        adds r6, #4; b sf_b32_wl;
+        sf_b32_wdone:
+        // Save new orig_prev = old word 7 top byte (from [sp+28])
+        ldr r8, [sp, #28]; lsrs r8, r8, #24; str r8, [sp, #64 + 56];
+        ldr r10, [sp, #64 + 76]; cmp r10, #0; bne sf_b32_grain;
+        ldr r8, [sp, #64 + 88]; cmp r8, #0; beq sf_b32_adv;
+        b sf_b32_wb;
+
+        // Dark block: all 32 bytes <= 160 -> zero soft-focus writes!
+        sf_b32_dark:
+        lsrs r8, r7, #24; str r8, [sp, #64 + 56];
+        ldr r10, [sp, #64 + 76]; cmp r10, #0; beq sf_b32_adv;
+        add r8, sp, #32; stmia r8, {{r0-r7}};
+
+        // Apply fused grain to [sp+32..63] (8 words) in-place, then burst-write 32 B back.
+        sf_b32_grain:
+        ldr r9, [sp, #64 + 60];
+        ldr r11, [sp, #64 + 80];
+        {c('r8', 0x80808080)}
+        {c('r12', 0x10101010)}
+        {c('r3', 0xEFEFEFEF)}
+        add r4, sp, #32;
+        movs r5, #8;
+        sf_bg_wl:
+        ldr r0, [r4];
+        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
+        and r1, r9, r10; ssub8 r1, r1, r11;
+        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
+        usub8 r1, r0, r12; sel r2, r2, r0;
+        usub8 r1, r3, r0; sel r0, r2, r0;
+        str r0, [r4], #4;
+        subs r5, #1; bne sf_bg_wl;
+        str r9, [sp, #64 + 60];
+        {c('r11', 0xA0A0A0A0)}
+        sf_b32_wb:
+        add r8, sp, #32; ldmia r8, {{r0-r7}};
+        ldr r8, [sp, #64 + 48]; stmia r8, {{r0-r7}};
+        sf_b32_adv:
+        ldr r6, [sp, #64 + 48]; adds r6, #32; str r6, [sp, #64 + 48];
+        ldr r4, [sp, #64 + 52]; cmp r6, r4; blo sf_b32_loop;
+        add sp, #64;
+
+        // Tail bytes up to r9 (&Y[w-1])
         sf_tail:
-        cmp r7, r9; bhs sf_next_y;
-        ldrb r0, [r6, r7];
-        add r3, r7, #1; ldrb r3, [r6, r3];
-        mov r2, r4; mov r4, r0;
-        cmp r0, #160; bls sf_tail_nxt;
+        ldr r6, [sp, #48]; ldr r9, [sp, #72];
+        cmp r6, r9; bhs sf_last_px;
+        ldrb r0, [r6, #0]; ldrb r3, [r6, #1];
+        ldr r2, [sp, #56]; str r0, [sp, #56];
+        mov r1, r0;
+        cmp r0, #160; bls sf_tail_gr;
         add r2, r2, r3; lsrs r2, r2, #1;
-        cmp r2, #160; bls sf_tail_nxt;
+        cmp r2, #160; bls sf_tail_gr;
+        ldr r8, [sp, #84];
         subs r2, #160; mul r2, r2, r8; lsrs r2, r2, #2;
+        adds r1, r0, r2; usat r1, #8, r1;
+        sf_tail_gr:
+        ldr r10, [sp, #76]; cmp r10, #0; beq sf_tail_st;
+        cmp r1, #16; blo sf_tail_st_go;
+        cmp r1, #239; bhi sf_tail_st_go;
+        ldr r2, [sp, #60];
+        eor r2, r2, r2, lsl #13; eor r2, r2, r2, lsr #17; eor r2, r2, r2, lsl #5;
+        str r2, [sp, #60];
+        ldr r3, [sp, #80];
+        and r2, r2, r10; uxtb r2, r2; uxtb r3, r3; subs r2, r2, r3;
+        adds r1, r1, r2; usat r1, #8, r1;
+        b sf_tail_st_go;
+        sf_tail_st:
+        cmp r1, r0; beq sf_tail_nxt;
+        sf_tail_st_go:
+        strb r1, [r6, #0];
+        sf_tail_nxt:
+        adds r6, #1; str r6, [sp, #48]; b sf_tail;
+
+        // Rightmost pixel x=w-1: grain only if fused (only when w > 1!)
+        sf_last_px:
+        ldr r10, [sp, #76]; cmp r10, #0; beq sf_next_y;
+        ldr r0, [sp, #16]; cmp r0, #2; blo sf_next_y;
+        ldr r9, [sp, #72]; ldrb r0, [r9, #0];
+        cmp r0, #16; blo sf_next_y;
+        cmp r0, #239; bhi sf_next_y;
+        ldr r2, [sp, #60];
+        eor r2, r2, r2, lsl #13; eor r2, r2, r2, lsr #17; eor r2, r2, r2, lsl #5;
+        str r2, [sp, #60];
+        ldr r3, [sp, #80];
+        and r2, r2, r10; uxtb r2, r2; uxtb r3, r3; subs r2, r2, r3;
         adds r0, r0, r2; usat r0, #8, r0;
-        strb r0, [r6, r7];
-        sf_tail_nxt: adds r7, #1; b sf_tail;
-        sf_next_y: adds r5, #1; b sf_y;
+        strb r0, [r9, #0];
+        sf_next_y:
+        ldr r5, [sp, #68]; adds r5, #1; b sf_y;
+        sf_exit:
+        ldr r0, [sp, #32]; cmp r0, #0; bne jp_lut_pass;
+        b jp_stamp_pass;
 
         // --- photo-lut (+ optional fused film-grain): tetrahedral 17^3 + inline YCbCr + lazy chroma offsets ---
         // Stack slots used: [sp+48]=grain_kw_ptr, [sp+52]=y_ptr, [sp+56]=c_ptr, [sp+60]=rng,

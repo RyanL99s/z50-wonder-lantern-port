@@ -78,17 +78,18 @@ RUNTIME_UNICODE_STYLE = TEXT_SLOTS_RAM + 0xE10 + UNICODE_STYLE * 16  # 0xC201EF2
 TITLE_WIDGET_ID = ma.TITLE_WIDGET_ID  # 0x944
 ROW_CTRL_FLAGS = 0x1209             # Keep 0x1209 so value widget is created; root_cb[0] binds kind 3
 
-# Verified Z50 menu event IDs (from ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
-EV_MENU_BACK = 0x242
-EV_UP = 0x247
-EV_DOWN = 0x248
-EV_LEFT = 0x249                    # Cycles current row -1 inside ROOT_PAGE
-EV_RIGHT = 0x24A                   # Cycles current row +1
-EV_OK = 0x24F                      # Cycles current row +1
-EV_DIAL_PREV = 0x261
-EV_DIAL_NEXT = 0x262
-EV_SUB_OK = 0x263                  # Cycles current row +1
-EV_TOUCH_UP = 0x270                # Cycles current row +1
+# Verified Z50 menu event IDs (from key table 0x1065BD14 via 0x102AFB58, ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
+EV_MENU_BACK = 0x242               # key=0x001C (MENU button)
+EV_UP = 0x247                      # key=0x0004 (D-pad Up)
+EV_DOWN = 0x248                    # key=0x0005 (D-pad Down)
+EV_LEFT = 0x249                    # key=0x0003 (D-pad Left)  -> Cycles current row -1 inside ROOT_PAGE
+EV_RIGHT = 0x24A                   # key=0x0002 (D-pad Right) -> Cycles current row +1
+EV_OK = 0x24F                      # key=0x000A (D-pad center alias) -> Saves WL.CFG without cycling
+EV_DIAL_PREV = 0x261               # key=0x0040
+EV_DIAL_NEXT = 0x262               # key=0x0041
+EV_SUB_OK = 0x263                  # key=0x0042 -> Saves WL.CFG without cycling
+EV_OK_BTN = 0x270                  # key=0x001B (dedicated OK button, also touch-up @ 0x10386F4E) -> Saves WL.CFG without cycling
+EV_TOUCH_UP = EV_OK_BTN            # Legacy alias (0x270 is shared by OK button & touch-up on ROOT_PAGE)
 EV_FN_BACK = 0x1041CE23
 EV_FN_UP = 0x1041CE07
 EV_FN_DOWN = 0x1041CE13
@@ -556,10 +557,11 @@ def add_menu_min(plan, info: dict) -> dict:
     ''', page_get_stub, 64))
 
     # ROUTE_FN hook (0x10384326):
-    #   - Left (-1) / Right (+1) / Touch-UP (+1) on ROOT_PAGE: calls cycle_row(cur, delta)
+    #   - Left (-1) / Right (+1) on ROOT_PAGE: calls cycle_row(cur, delta)
     #     (which also persists WL.CFG immediately), redraws page & focus, returns STAY_DEST.
-    #   - OK / Sub-OK on ROOT_PAGE: explicitly saves WL.CFG WITHOUT cycling the current row,
-    #     updates save_ok_cell & cfg_dirty_cell, returns STAY_DEST.
+    #   - OK (0x270 key=0x1B, 0x24F key=0x0A, 0x263 key=0x42) on ROOT_PAGE: explicitly saves
+    #     WL.CFG WITHOUT cycling the current row, updates save_ok_cell & cfg_dirty_cell, returns STAY_DEST.
+    #     (Note: touchscreen tap on ROOT_PAGE also emits 0x270 via 0x10386F4E, so it likewise saves.)
     #   - On EV_MENU_BACK with cfg_dirty_cell=1, retries save_cfg() before passing to stock.
     # All other pages and events pass transparently to stock ROUTE_FN.
     # AAPCS: push {r0-r6, lr} = 32 B (8-byte aligned).
@@ -573,7 +575,7 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_next;
         {constant("r2", EV_OK)} cmp r3, r2; beq rt_save;
         {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_save;
-        {constant("r2", EV_TOUCH_UP)} cmp r3, r2; beq rt_next;
+        {constant("r2", EV_OK_BTN)} cmp r3, r2; beq rt_save;
         b rt_stock;
         rt_save:
         {constant("r12", save_cfg | 1)} blx r12;
