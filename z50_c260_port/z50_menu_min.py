@@ -323,7 +323,7 @@ def add_menu_min(plan, info: dict) -> dict:
         (EV_DOWN, EV_FN_DOWN, 0, STAY_DEST),
         (EV_DIAL_PREV, EV_FN_UP, EV_PRED_DIAL, STAY_DEST),
         (EV_DIAL_NEXT, EV_FN_DOWN, EV_PRED_DIAL, STAY_DEST),
-        (EV_LEFT, EV_FN_NOP, 0, STAY_DEST),
+        (EV_LEFT, EV_FN_BACK, 0, BACK_DEST),
         (EV_RIGHT, EV_FN_NOP, 0, STAY_DEST),
         (EV_OK, EV_FN_NOP, 0, STAY_DEST),
         (EV_SUB_OK, EV_FN_NOP, 0, STAY_DEST),
@@ -388,7 +388,7 @@ def add_menu_min(plan, info: dict) -> dict:
     picker_bind_widgets = plan.alloc(bytes(192))
     picker_cb0_wrap = plan.alloc(bytes(64))
     picker_open = plan.alloc(bytes(320))
-    picker_close = plan.alloc(bytes(96))
+    picker_close = plan.alloc(bytes(112))
     set_row_value = plan.alloc(bytes(256))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
@@ -396,7 +396,7 @@ def add_menu_min(plan, info: dict) -> dict:
     format_row = plan.alloc(bytes(112))
     open_root = plan.alloc(bytes(192))
     page_get_stub = plan.alloc(bytes(80))
-    route_stub = plan.alloc(bytes(576))
+    route_stub = plan.alloc(bytes(640))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(192))
     restore_wrap = plan.alloc(bytes(48))
@@ -912,13 +912,14 @@ def add_menu_min(plan, info: dict) -> dict:
         po_done: pop {{r4-r8, pc}};
     ''', picker_open, 320))
 
-    # picker_close(): refreshes parent row on ROOT_PAGE, redraws ROOT_PAGE & restores focus.
-    # AAPCS: push {r4-r5, lr} = 12 B -> push {r4-r6, lr} = 16 B (8-byte aligned).
+    # picker_close(): refreshes parent row on ROOT_PAGE, redraws TAB_BAR + ROOT_PAGE & restores focus.
+    # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
     plan.put(picker_close, assemble(f'''
         push {{r4-r6, lr}};
         {constant("r0", picker_state)} ldr r4, [r0, #0];
         cmp r4, #{ROW_COUNT}; it hs; movhs r4, #0;
         mov r0, r4; {constant("r12", refresh_row | 1)} blx r12;
+        movs r0, #2; movs r1, #{ma.TAB_BAR_PAGE_INDEX}; {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         {constant("r5", root_page_obj)}
         ldr r0, [r5, #40]; ldr r0, [r0, #12];
@@ -926,7 +927,7 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r5;
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         pop {{r4-r6, pc}};
-    ''', picker_close, 96))
+    ''', picker_close, 112))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
@@ -976,11 +977,18 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r4, r0;
         ldr r3, [sp, #4];
         {constant("r2", EV_MENU_BACK)} cmp r3, r2; beq rt_back;
+        {constant("r2", EV_LEFT)} cmp r3, r2; beq rt_to_tab;
         {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_open_pk;
         {constant("r2", EV_OK)} cmp r3, r2; beq rt_open_pk;
         {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_open_pk;
         {constant("r2", EV_OK_BTN)} cmp r3, r2; beq rt_open_pk;
         b rt_stock;
+        rt_to_tab:
+        movs r0, #2; movs r1, #{ma.TAB_BAR_PAGE_INDEX}; {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        {constant("r0", ma.TAB_BAR_RAM)} {constant("r1", ROOT_CONTROL_ID)}
+        {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
+        add sp, #4; pop {{r1-r6, lr}};
+        {constant("r0", BACK_DEST)} bx lr;
         rt_open_pk:
         ldrh r0, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r0, r0, r2;
         {constant("r12", picker_open | 1)} blx r12;
@@ -1042,7 +1050,7 @@ def add_menu_min(plan, info: dict) -> dict:
         pop {{r0-r6, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 576))
+    ''', route_stub, 640))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;

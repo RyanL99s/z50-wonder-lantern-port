@@ -544,6 +544,15 @@ def main() -> int:
     pg_pk = sim_rt.call_thumb(ma.PAGE_GET, r0=2, r1=mm.PICKER_PAGE)
     check('PAGE_GET(2, 0x3B1) returns shared PICKER_PAGE object', pg_pk == rt_picker, hex(pg_pk))
 
+    # EV_LEFT on ROOT_PAGE redraws TAB_BAR, focuses tab 7 (0x12CD) & returns BACK_DEST (0x3A5)
+    redraw_calls.clear(); focus_calls.clear()
+    rc_back_tab = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
+    check('ROOT_PAGE EV_LEFT redraws TAB_BAR, focuses 0x12CD & returns BACK_DEST (0x3A5)',
+          rc_back_tab == mm.BACK_DEST
+          and redraw_calls == [(2, ma.TAB_BAR_PAGE_INDEX)]
+          and focus_calls == [(ma.TAB_BAR_RAM, mm.ROOT_CONTROL_ID)],
+          f'rc={rc_back_tab:#x} redraw={redraw_calls} focus={focus_calls}')
+
     # Stock passthrough on ROUTE_FN (non-root page AND Up event on root page)
     pass_hits = []
     def _mock_route_resume():
