@@ -403,9 +403,13 @@ def add_menu_min(plan, info: dict) -> dict:
         cmp r0, #0; beq ll_off;
         mov r6, r0; str r6, [r4];
         ll_exp:
+        // Unpublish lut_yuv_ptr before re-expanding in-place so jpeg_encode never sees a half-built table.
+        {constant("r1", lut_yuv_ptr_addr)} movs r0, #0; str r0, [r1];
+        dmb ish;
         adds r0, r5, #8; mov r1, r6;
         {constant("r12", lut_expand_addr | 1)} blx r12;
         cmp r0, #1; bne ll_off;
+        dmb ish;
         adds r0, r5, #8; {constant("r1", lut_ptr_addr)} str r0, [r1];
         {constant("r1", lut_yuv_ptr_addr)} str r6, [r1];
         movs r0, #1; b ll_ret;
