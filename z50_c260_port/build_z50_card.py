@@ -602,6 +602,66 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         for i in range(8)
     )
 
+    def _nv16_pair_asm(w_idx: int, half: int) -> str:
+        ys0, ys1 = (0, 8) if half == 0 else (16, 24)
+        yq0, yq1 = ys0 + 3, ys1 + 3
+        cq0, cq1 = ys0 + 3, ys0 + 11
+        y0_ex = f'uxtb r3, r0;' if ys0 == 0 else f'ubfx r3, r0, #{ys0}, #8;'
+        y1_ex = f'ubfx r4, r0, #{ys1}, #8;' if ys1 < 24 else 'lsrs r4, r0, #24;'
+        c0_ex = f'uxtb r3, r1;' if ys0 == 0 else f'ubfx r3, r1, #{ys0}, #8;'
+        c1_ex = f'ubfx r4, r1, #{ys1}, #8;' if ys1 < 24 else 'lsrs r4, r1, #24;'
+        y0_or = 'orr r8, r3, r4, lsl #8;' if half == 0 else 'orr r8, r8, r3, lsl #16; orr r8, r8, r4, lsl #24;'
+        c0_or = 'orr r9, r3, r4, lsl #8;' if half == 0 else 'orr r9, r9, r3, lsl #16; orr r9, r9, r4, lsl #24;'
+        lb = f'ln16_b_{w_idx}_{half}'
+        ls = f'ln16_s_{w_idx}_{half}'
+        ld = f'ln16_d_{w_idx}_{half}'
+        return f'''
+            ubfx r2, r1, #{cq0}, #5; ubfx r3, r1, #{cq1}, #5;
+            orr r2, r2, r3, lsl #5;
+            cmp r2, lr; beq {lb};
+            mov lr, r2; add r12, r11, r2, lsl #7;
+            {lb}:
+            ubfx r2, r0, #{yq0}, #5; ubfx r3, r0, #{yq1}, #5;
+            ldr r5, [r12, r2, lsl #2];
+            cmp r2, r3; beq {ls};
+            ldr r6, [r12, r3, lsl #2];
+            sbfx r7, r5, #0, #9; {y0_ex} adds r3, r3, r7; usat r3, #8, r3;
+            sbfx r7, r6, #0, #9; {y1_ex} adds r4, r4, r7; usat r4, #8, r4;
+            {y0_or}
+            sbfx r7, r5, #9, #9; sbfx r10, r6, #9, #9; add r7, r7, r10; {c0_ex} add r3, r3, r7, asr #1; usat r3, #8, r3;
+            sbfx r7, r5, #18, #9; sbfx r10, r6, #18, #9; add r7, r7, r10; {c1_ex} add r4, r4, r7, asr #1; usat r4, #8, r4;
+            {c0_or}
+            b {ld};
+            {ls}:
+            sbfx r7, r5, #0, #9; {y0_ex} adds r3, r3, r7; usat r3, #8, r3;
+            {y1_ex} adds r4, r4, r7; usat r4, #8, r4;
+            {y0_or}
+            sbfx r7, r5, #9, #9; {c0_ex} adds r3, r3, r7; usat r3, #8, r3;
+            sbfx r7, r5, #18, #9; {c1_ex} adds r4, r4, r7; usat r4, #8, r4;
+            {c0_or}
+            {ld}:
+        '''
+
+    _lut_nv16_unrolled = '\n'.join(
+        f'ldr r0, [sp, #{i * 4}]; ldr r1, [sp, #{32 + i * 4}];\n'
+        + _nv16_pair_asm(i, 0)
+        + _nv16_pair_asm(i, 1)
+        + f'str r8, [sp, #{i * 4}]; str r9, [sp, #{32 + i * 4}];'
+        for i in range(8)
+    )
+    _lut_nv16_gr_unrolled = '\n'.join(
+        f'''
+        ldr r0, [sp, #{i * 4}];
+        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
+        and r1, r9, r10; ssub8 r1, r1, r11;
+        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
+        usub8 r1, r0, r12; sel r2, r2, r0;
+        usub8 r1, r3, r0; sel r0, r2, r0;
+        str r0, [sp, #{i * 4}];
+        '''
+        for i in range(8)
+    )
+
     jpeg_asm_src = _re.sub(r'//[^\n]*', '', f'''
         push {{r0-r6, lr}};
         mov r5, lr;
@@ -943,55 +1003,19 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         subs r4, r3, #31; str r4, [sp, #84];
         cmp r6, r4; bhs lut_nv16_tail;
         sub sp, #64;
+        mvn lr, #0;
         lut_nv16_b32_loop:
         ldr r6, [sp, #64 + 52]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
         ldr r7, [sp, #64 + 56]; ldmia r7, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
-        movs r10, #0;
-        lut_nv16_bw:
-        ldr r0, [sp, r10];
-        add r8, sp, #32; ldr r1, [r8, r10];
-        // Pair 0 (y0, y1, cb0, cr0)
-        ubfx r2, r1, #3, #5; ubfx r3, r1, #11, #5;
-        orr r2, r2, r3, lsl #5; add r2, r11, r2, lsl #7;
-        ubfx r3, r0, #3, #5; ldr r4, [r2, r3, lsl #2];
-        ubfx r3, r0, #11, #5; ldr r5, [r2, r3, lsl #2];
-        uxtb r3, r0; sbfx r6, r4, #0, #9; adds r3, r3, r6; usat r3, #8, r3;
-        ubfx r6, r0, #8, #8; sbfx r7, r5, #0, #9; adds r6, r6, r7; usat r6, #8, r6;
-        orr r8, r3, r6, lsl #8;
-        uxtb r3, r1; sbfx r6, r4, #9, #9; sbfx r7, r5, #9, #9; add r6, r6, r7; add r3, r3, r6, asr #1; usat r3, #8, r3;
-        ubfx r6, r1, #8, #8; sbfx r7, r4, #18, #9; sbfx r4, r5, #18, #9; add r7, r7, r4; add r6, r6, r7, asr #1; usat r6, #8, r6;
-        orr r9, r3, r6, lsl #8;
-        // Pair 1 (y2, y3, cb1, cr1)
-        ubfx r2, r1, #19, #5; ubfx r3, r1, #27, #5;
-        orr r2, r2, r3, lsl #5; add r2, r11, r2, lsl #7;
-        ubfx r3, r0, #19, #5; ldr r4, [r2, r3, lsl #2];
-        lsrs r3, r0, #27; ldr r5, [r2, r3, lsl #2];
-        ubfx r3, r0, #16, #8; sbfx r6, r4, #0, #9; adds r3, r3, r6; usat r3, #8, r3;
-        lsrs r6, r0, #24; sbfx r7, r5, #0, #9; adds r6, r6, r7; usat r6, #8, r6;
-        orr r8, r8, r3, lsl #16; orr r8, r8, r6, lsl #24;
-        ubfx r3, r1, #16, #8; sbfx r6, r4, #9, #9; sbfx r7, r5, #9, #9; add r6, r6, r7; add r3, r3, r6, asr #1; usat r3, #8, r3;
-        lsrs r6, r1, #24; sbfx r7, r4, #18, #9; sbfx r4, r5, #18, #9; add r7, r7, r4; add r6, r6, r7, asr #1; usat r6, #8, r6;
-        orr r9, r9, r3, lsl #16; orr r9, r9, r6, lsl #24;
-        str r8, [sp, r10];
-        add r8, sp, #32; str r9, [r8, r10];
-        adds r10, #4; cmp r10, #32; blo lut_nv16_bw;
+        {_lut_nv16_unrolled}
         // Optional fused SIMD grain on [sp+0..31] (all cached in stack, 0 DRAM!)
         ldr r10, [sp, #64 + 48]; cmp r10, #0; beq lut_nv16_wb;
-        str r11, [sp, #64 + 32];
+        str r11, [sp, #64 + 32]; str r12, [sp, #64 + 88]; str lr, [sp, #64 + 92];
         ldr r9, [sp, #64 + 60]; ldr r11, [sp, #64 + 68];
         {c('r8', 0x80808080)} {c('r12', 0x10101010)} {c('r3', 0xEFEFEFEF)}
-        movs r5, #0;
-        lut_nv16_gr:
-        ldr r0, [sp, r5];
-        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
-        and r1, r9, r10; ssub8 r1, r1, r11;
-        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
-        usub8 r1, r0, r12; sel r2, r2, r0;
-        usub8 r1, r3, r0; sel r0, r2, r0;
-        str r0, [sp, r5];
-        adds r5, #4; cmp r5, #32; blo lut_nv16_gr;
+        {_lut_nv16_gr_unrolled}
         str r9, [sp, #64 + 60];
-        ldr r11, [sp, #64 + 32];
+        ldr r11, [sp, #64 + 32]; ldr r12, [sp, #64 + 88]; ldr lr, [sp, #64 + 92];
         lut_nv16_wb:
         ldmia sp, {{r0-r7}}; ldr r8, [sp, #64 + 52]; stmia r8!, {{r0-r7}}; str r8, [sp, #64 + 52];
         add r9, sp, #32; ldmia r9, {{r0-r7}}; ldr r9, [sp, #64 + 56]; stmia r9!, {{r0-r7}}; str r9, [sp, #64 + 56];
@@ -1113,11 +1137,16 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lsl r3, r9, #4; lsrs r0, r0, r3; lsrs r1, r1, r3; lsrs r2, r2, r3;
         ubfx r3, r2, #3, #5; ubfx r4, r2, #11, #5;
         orr r3, r3, r4, lsl #5; add r3, r11, r3, lsl #7;
-        // Look up 4 pixels (y00, y10, y01, y11) in the same 128 B slice!
-        ubfx r4, r0, #3, #5; ldr r4, [r3, r4, lsl #2];
-        ubfx r5, r0, #11, #5; ldr r5, [r3, r5, lsl #2];
-        ubfx r6, r1, #3, #5; ldr r6, [r3, r6, lsl #2];
-        ubfx r7, r1, #11, #5; ldr r7, [r3, r7, lsl #2];
+        // Bit-exact all-4-same-Y fast path: 1 table load + 0 chroma averaging!
+        ubfx r4, r0, #3, #5; ubfx r5, r0, #11, #5;
+        ubfx r6, r1, #3, #5; ubfx r7, r1, #11, #5;
+        eor r8, r4, r5; eor r12, r4, r6; orr r8, r8, r12;
+        eor r12, r4, r7; orr r8, r8, r12;
+        cmp r8, #0; beq lut_nv12_all_same;
+        ldr r4, [r3, r4, lsl #2];
+        ldr r5, [r3, r5, lsl #2];
+        ldr r6, [r3, r6, lsl #2];
+        ldr r7, [r3, r7, lsl #2];
         // Update 4 Y bytes
         uxtb r8, r0; sbfx r12, r4, #0, #9; adds r8, r8, r12; usat r8, #8, r8;
         ubfx r0, r0, #8, #8; sbfx r12, r5, #0, #9; adds r0, r0, r12; usat r0, #8, r0;
@@ -1133,6 +1162,20 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         sbfx r12, r6, #18, #9; add r8, r8, r12; sbfx r12, r7, #18, #9; add r8, r8, r12;
         ubfx r2, r2, #8, #8; add r2, r2, r8, asr #2; usat r2, #8, r2;
         orr r2, r3, r2, lsl #8;
+        b lut_nv12_st_h;
+        lut_nv12_all_same:
+        ldr r4, [r3, r4, lsl #2];
+        sbfx r12, r4, #0, #9;
+        uxtb r8, r0; adds r8, r8, r12; usat r8, #8, r8;
+        ubfx r0, r0, #8, #8; adds r0, r0, r12; usat r0, #8, r0;
+        orr r0, r8, r0, lsl #8;
+        uxtb r8, r1; adds r8, r8, r12; usat r8, #8, r8;
+        ubfx r1, r1, #8, #8; adds r1, r1, r12; usat r1, #8, r1;
+        orr r1, r8, r1, lsl #8;
+        sbfx r12, r4, #9, #9; uxtb r3, r2; adds r3, r3, r12; usat r3, #8, r3;
+        sbfx r12, r4, #18, #9; ubfx r2, r2, #8, #8; adds r2, r2, r12; usat r2, #8, r2;
+        orr r2, r3, r2, lsl #8;
+        lut_nv12_st_h:
         // Store halfwords back into stack word!
         ldr r10, [sp, #96 + 88]; add r10, r10, r9, lsl #1;
         strh r0, [sp, r10];
@@ -1562,7 +1605,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcbc_loop;
         jcbc_done: pop {{r4-r8, pc}};
     ''')
-    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 8192)
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 12288)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
     plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
 

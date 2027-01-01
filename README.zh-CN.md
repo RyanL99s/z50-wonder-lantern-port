@@ -16,7 +16,7 @@
 
 沿用 Wonder Lantern Z30 的常驻加载器 v2.5 架构：
 - **常驻 `EG163026.BIN`**：仅在原厂固件末尾增加 **`+5,040 B`** 加载器底座（保留原厂字库，`31,409,130 B` / `0x1DF43EA`，CRC-16 OK），不含任何功能补丁。
-- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `14,264 B` / `tail=13,300 B` / `relocs=59` / `edits=27`，实验性中文菜单版 `21,880 B` / `tail=20,060 B` / `relocs=215` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
+- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `17,548 B` / `tail=16,584 B` / `relocs=59` / `edits=27`，实验性中文菜单版 `25,164 B` / `tail=23,344 B` / `relocs=215` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
 - **拔卡 / 安全模式还原**：拔掉 SD 卡，或放入空文件 `Z50/WL.SKIP`，重启即恢复原厂逻辑；内置 CRC (`S=07`)、`resident_id` (`S=05`)、原厂字节比对 (`S=09`) 三道保护，异常时零写入退出。
 - **说明**：尼康 Z30 / Z50 目前没有已知的“完全零刷机纯 SD 卡冷启动（autoboot）”入口，因此必须先刷一次 5 KB 常驻加载器底座；**全部变砖风险也集中在首次刷入 `EG163026.BIN` 这一步**。
 
@@ -84,8 +84,8 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`14,264 B`，`tail=13,300 B`，`relocs=59`，`edits=27`，`body_crc32=0x9eb81071`，`resident_id=0x5e0aec7f`） | `8b2b217eae0a50a852cf2ad2b10be53a3d611ff4e4b636601efa628b12643496` | 本机 `check_repro.py`（**111/111** Unicorn，`python -O`；高速 `32³` delta-YUV 突发 `photo-lut` 与 `red-night` `[sp,#152]` 修复待复测） |
-| 实验版菜单 `Z50/WL.PATCH`（`21,880 B`，`tail=20,060 B`，`relocs=215`，`edits=36`，`init=2`，`body_crc32=0xb960e31b`，简体中文路线 1，6 行） | `c91d2ed98a287f36e8c652ecbdcc3ba51417d31dddc2420c3729c430c844bac4` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**43/43** Unicorn；Setup/回放串字检查 PASS `#8278329677`；高速 `32³` delta-YUV 突发第 6 行 LUT 与 `red-night` `[sp,#152]` 待复测） |
+| `Z50/WL.PATCH`（`17,548 B`，`tail=16,584 B`，`relocs=59`，`edits=27`，`body_crc32=0x42e8008d`，`resident_id=0x5e0aec7f`） | `d0aae896c1d776989150ac3c932e21c67045db0fa0914797255de400295859f2` | 本机 `check_repro.py`（**111/111** Unicorn，`python -O`；无损展开快路径 `photo-lut` 待复测） |
+| 实验版菜单 `Z50/WL.PATCH`（`25,164 B`，`tail=23,344 B`，`relocs=215`，`edits=36`，`init=2`，`body_crc32=0x3c9064d5`，简体中文路线 1，6 行） | `f71f690938fd10e904ae413cccb3da937ec88bd7cb673cb009a80de02e0a204b` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**43/43** Unicorn；Setup/回放串字检查 PASS `#8278329677`；前版 `3ed266de` 实拍 7 组全带色落盘 `~3–4 s`；新版无损展开快路径待复测） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
