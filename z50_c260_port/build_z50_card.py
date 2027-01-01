@@ -561,6 +561,53 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     Z50_JP_MS_CLOCK = 0xC18FFFF0
 
     import re as _re
+    def _sf_bright_unrolled(mode: int) -> str:
+        # Unrolled 8-word bright soft-focus block: reads orig[0..7] at [sp+0..28], writes out at [sp+32..60].
+        # Live regs: r11=0xA0A0A0A0, r12=0xA1A1A1A1, lr=0, r8=dirty accumulator (OR'd with r2).
+        if mode == 3:
+            scale = 'lsrs r1, r2, #1; bic r1, r1, #0x80808080; uhadd8 r2, r2, r1;'
+        elif mode == 2:
+            scale = 'lsrs r2, r2, #1; bic r2, r2, #0x80808080;'
+        else:
+            scale = 'lsrs r2, r2, #2; bic r2, r2, #0xC0C0C0C0;'
+        out = []
+        for i in range(8):
+            off = i * 4
+            prev_ld = 'ldr r2, [sp, #64 + 56];' if i == 0 else f'ldr r2, [sp, #{off - 4}]; lsrs r2, r2, #24;'
+            next_ld = 'ldr r3, [sp, #64 + 92];' if i == 7 else f'ldr r3, [sp, #{off + 4}]; uxtb r3, r3;'
+            lbl = f'sf_m{mode}_s{i}'
+            out.append(f'''
+                ldr r0, [sp, #{off}];
+                uqsub8 r1, r0, r11; cbz r1, {lbl};
+                {prev_ld}
+                {next_ld}
+                orr r2, r2, r0, lsl #8;
+                lsrs r1, r0, #8; orr r1, r1, r3, lsl #24;
+                uhadd8 r2, r2, r1;
+                uqsub8 r2, r2, r11; cbz r2, {lbl};
+                usub8 r1, r0, r12;
+                sel r2, r2, lr;
+                {scale}
+                uqadd8 r0, r0, r2;
+                orrs r8, r8, r2;
+                {lbl}:
+                str r0, [sp, #{32 + off}];
+            ''')
+        return '\n'.join(out)
+
+    _sf_grain_unrolled = '\n'.join(
+        f'''
+        ldr r0, [sp, #{32 + i * 4}];
+        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
+        and r1, r9, r10; ssub8 r1, r1, r11;
+        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
+        usub8 r1, r0, r12; sel r2, r2, r0;
+        usub8 r1, r3, r0; sel r0, r2, r0;
+        str r0, [sp, #{32 + i * 4}];
+        '''
+        for i in range(8)
+    )
+
     jpeg_asm_src = _re.sub(r'//[^\n]*', '', f'''
         push {{r0-r6, lr}};
         mov r5, lr;
@@ -730,108 +777,77 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r6, #1; str r6, [sp, #48]; b sf_lead;
 
         // 32-byte (8-word) burst loop: requires r6 4B-aligned and r6 + 32 <= r9 (&Y[w-1])
+        // Register-resident across dark/mid blocks: r9=rng, r10=grain_mask (0=soft-only),
+        // r11=grain_bias, lr=0xA0A0A0A0. Unrolled 8-word grain & specialized unrolled bright paths.
         sf_b32_init:
         ldr r9, [sp, #72]; subs r4, r9, #31; str r4, [sp, #52];
         ldr r6, [sp, #48]; cmp r6, r4; bhs sf_tail;
         sub sp, #64;
-        {c('r11', 0xA0A0A0A0)}
+        ldr r9, [sp, #64 + 60];
+        ldr r10, [sp, #64 + 76];
+        ldr r11, [sp, #64 + 80];
+        mov.w lr, #0xA0A0A0A0;
         sf_b32_loop:
         ldr r6, [sp, #64 + 48];
         ldmia r6, {{r0-r7}};
-        uqsub8 r8, r0, r11;
-        uqsub8 r9, r1, r11; orrs r8, r8, r9;
-        uqsub8 r9, r2, r11; orrs r8, r8, r9;
-        uqsub8 r9, r3, r11; orrs r8, r8, r9;
-        uqsub8 r9, r4, r11; orrs r8, r8, r9;
-        uqsub8 r9, r5, r11; orrs r8, r8, r9;
-        uqsub8 r9, r6, r11; orrs r8, r8, r9;
-        uqsub8 r9, r7, r11; orrs r8, r8, r9;
+        uqsub8 r8, r0, lr;
+        uqsub8 r12, r1, lr; orr r8, r8, r12;
+        uqsub8 r12, r2, lr; orr r8, r8, r12;
+        uqsub8 r12, r3, lr; orr r8, r8, r12;
+        uqsub8 r12, r4, lr; orr r8, r8, r12;
+        uqsub8 r12, r5, lr; orr r8, r8, r12;
+        uqsub8 r12, r6, lr; orr r8, r8, r12;
+        uqsub8 r12, r7, lr; orr r8, r8, r12;
         cmp r8, #0; beq sf_b32_dark;
-        // Bright block: save orig[0..7] at [sp+0..31], fetch Y[x+32] only if word 7 has >160
+        // Bright block: spill rng, save orig[0..7], fetch Y[x+32] only if word 7 has >160
+        str r9, [sp, #64 + 60];
         stmia sp, {{r0-r7}};
-        movs r8, #0; str r8, [sp, #64 + 88];
-        uqsub8 r9, r7, r11; cmp r9, #0; beq sf_b32_no_nxt;
+        uqsub8 r8, r7, lr; cmp r8, #0; beq sf_b32_no_nxt;
         ldr r8, [sp, #64 + 48]; ldrb r8, [r8, #32]; str r8, [sp, #64 + 92];
         sf_b32_no_nxt:
-        {c('r12', 0xA1A1A1A1)}
+        mov.w r11, #0xA0A0A0A0;
+        mov.w r12, #0xA1A1A1A1;
         mov.w lr, #0;
-        ldr r8, [sp, #64 + 84];
-        movs r6, #0;
-        sf_b32_wl:
-        cmp r6, #32; bhs sf_b32_wdone;
-        ldr r0, [sp, r6];
-        uqsub8 r1, r0, r11; cbz r1, sf_b32_wsame;
-        // prev_b -> r2
-        cbnz r6, sf_wp_mid;
-        ldr r2, [sp, #64 + 56];
-        b sf_wp_ok;
-        sf_wp_mid:
-        sub r2, r6, #4; ldr r2, [sp, r2]; lsrs r2, r2, #24;
-        sf_wp_ok:
-        // next_b -> r3
-        cmp r6, #28; bne sf_wn_mid;
-        ldr r3, [sp, #64 + 92]; b sf_wn_ok;
-        sf_wn_mid:
-        add r3, r6, #4; ldr r3, [sp, r3]; uxtb r3, r3;
-        sf_wn_ok:
-        orr r2, r2, r0, lsl #8;
-        lsrs r1, r0, #8; orr r1, r1, r3, lsl #24;
-        uhadd8 r2, r2, r1;
-        uqsub8 r2, r2, r11; cbz r2, sf_b32_wsame;
-        usub8 r1, r0, r12;
-        sel r2, r2, lr;
-        cmp r8, #2; blo sf_bm1; beq sf_bm2;
-        lsrs r1, r2, #1; bic r1, r1, #0x80808080; uhadd8 r2, r2, r1; b sf_badd;
-        sf_bm2:
-        lsrs r2, r2, #1; bic r2, r2, #0x80808080; b sf_badd;
-        sf_bm1:
-        lsrs r2, r2, #2; bic r2, r2, #0xC0C0C0C0;
-        sf_badd:
-        cbz r2, sf_b32_wsame;
-        uqadd8 r0, r0, r2;
-        movs r1, #1; str r1, [sp, #64 + 88];
-        sf_b32_wsame:
-        add r1, r6, #32; str r0, [sp, r1];
-        adds r6, #4; b sf_b32_wl;
+        movs r8, #0;
+        ldr r4, [sp, #64 + 84];
+        cmp r4, #2; blo sf_bw_m1; beq sf_bw_m2;
+        {_sf_bright_unrolled(3)}
+        b sf_b32_wdone;
+        sf_bw_m2:
+        {_sf_bright_unrolled(2)}
+        b sf_b32_wdone;
+        sf_bw_m1:
+        {_sf_bright_unrolled(1)}
         sf_b32_wdone:
-        // Save new orig_prev = old word 7 top byte (from [sp+28])
-        ldr r8, [sp, #28]; lsrs r8, r8, #24; str r8, [sp, #64 + 56];
-        ldr r10, [sp, #64 + 76]; cmp r10, #0; bne sf_b32_grain;
-        ldr r8, [sp, #64 + 88]; cmp r8, #0; beq sf_b32_adv;
+        // Save new orig_prev = old word 7 top byte (from [sp+28]); restore live regs
+        ldr r4, [sp, #28]; lsrs r4, r4, #24; str r4, [sp, #64 + 56];
+        ldr r9, [sp, #64 + 60];
+        ldr r10, [sp, #64 + 76];
+        ldr r11, [sp, #64 + 80];
+        mov.w lr, #0xA0A0A0A0;
+        cmp r10, #0; bne sf_b32_grain;
+        cmp r8, #0; beq sf_b32_adv;
         b sf_b32_wb;
 
         // Dark block: all 32 bytes <= 160 -> zero soft-focus writes!
         sf_b32_dark:
         lsrs r8, r7, #24; str r8, [sp, #64 + 56];
-        ldr r10, [sp, #64 + 76]; cmp r10, #0; beq sf_b32_adv;
+        cmp r10, #0; beq sf_b32_adv;
         add r8, sp, #32; stmia r8, {{r0-r7}};
 
-        // Apply fused grain to [sp+32..63] (8 words) in-place, then burst-write 32 B back.
+        // Apply unrolled fused grain to [sp+32..63] in-place, then burst-write 32 B back.
         sf_b32_grain:
-        ldr r9, [sp, #64 + 60];
-        ldr r11, [sp, #64 + 80];
-        {c('r8', 0x80808080)}
-        {c('r12', 0x10101010)}
-        {c('r3', 0xEFEFEFEF)}
-        add r4, sp, #32;
-        movs r5, #8;
-        sf_bg_wl:
-        ldr r0, [r4];
-        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
-        and r1, r9, r10; ssub8 r1, r1, r11;
-        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
-        usub8 r1, r0, r12; sel r2, r2, r0;
-        usub8 r1, r3, r0; sel r0, r2, r0;
-        str r0, [r4], #4;
-        subs r5, #1; bne sf_bg_wl;
-        str r9, [sp, #64 + 60];
-        {c('r11', 0xA0A0A0A0)}
+        mov.w r8, #0x80808080;
+        mov.w r12, #0x10101010;
+        mov.w r3, #0xEFEFEFEF;
+        {_sf_grain_unrolled}
         sf_b32_wb:
         add r8, sp, #32; ldmia r8, {{r0-r7}};
         ldr r8, [sp, #64 + 48]; stmia r8, {{r0-r7}};
         sf_b32_adv:
         ldr r6, [sp, #64 + 48]; adds r6, #32; str r6, [sp, #64 + 48];
         ldr r4, [sp, #64 + 52]; cmp r6, r4; blo sf_b32_loop;
+        str r9, [sp, #64 + 60];
         add sp, #64;
 
         // Tail bytes up to r9 (&Y[w-1])
@@ -1425,7 +1441,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcbc_loop;
         jcbc_done: pop {{r4-r8, pc}};
     ''')
-    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 4864)
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 6656)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
     plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
 
