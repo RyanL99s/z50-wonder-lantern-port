@@ -935,6 +935,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         mov.w lr, #0xA0A0A0A0;
         sf_b32_loop:
         ldr r6, [sp, #64 + 48];
+        pld [r6, #128];
         ldmia r6, {{r0-r7}};
         uqsub8 r8, r0, lr;
         uqsub8 r12, r1, lr; orr r8, r8, r12;
@@ -1083,12 +1084,12 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         str r6, [sp, #32];
         str r7, [sp, #36];
         str r8, [sp, #40];
-        // count/step: NV16 -> (h, 16); NV12 -> ((h+1)>>1, 8)
+        // count/step: NV16 -> (h, 32); NV12 -> ((h+1)>>1, 16)
         ldr r2, [sp, #20];
-        movs r3, #16;
+        movs r3, #32;
         ldr r0, [sp, #24]; cmp r0, #2; bne lut_disp_chk;
         adds r2, r2, #1; lsrs r2, r2, #1;
-        movs r3, #8;
+        movs r3, #16;
         lut_disp_chk:
         ldr r0, [sp, #20]; cmp r0, #512; blo lut_disp_1c;
         adr.w r0, jp_lut_chunk; adds r0, #1;
@@ -1159,8 +1160,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         sub sp, #64;
         mvn lr, #0;
         lut_nv16_b32_loop:
-        ldr r6, [sp, #64 + 52]; pld [r6, #64]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
-        ldr r7, [sp, #64 + 56]; pld [r7, #64]; ldmia r7, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
+        ldr r6, [sp, #64 + 52]; pld [r6, #128]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
+        ldr r7, [sp, #64 + 56]; pld [r7, #128]; ldmia r7, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
         {_lut_nv16_unrolled}
         // Optional fused SIMD grain on [sp+0..31] (all cached in stack, 0 DRAM!)
         ldr r10, [sp, #64 + 48]; cmp r10, #0; beq lut_nv16_wb;
@@ -1272,9 +1273,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r6, r4; bhs lut_nv12_tail;
         sub sp, #96;
         lut_nv12_b32_loop:
-        ldr r6, [sp, #96 + 52]; pld [r6, #64]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
-        ldr r6, [sp, #96 + 80]; pld [r6, #64]; ldmia r6, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
-        ldr r7, [sp, #96 + 56]; pld [r7, #64]; ldmia r7, {{r0-r7}}; add r8, sp, #64; stmia r8, {{r0-r7}};
+        ldr r6, [sp, #96 + 52]; pld [r6, #128]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
+        ldr r6, [sp, #96 + 80]; pld [r6, #128]; ldmia r6, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
+        ldr r7, [sp, #96 + 56]; pld [r7, #128]; ldmia r7, {{r0-r7}}; add r8, sp, #64; stmia r8, {{r0-r7}};
         str r11, [sp, #96 + 32];
         movs r10, #0;
         lut_nv12_bw:
@@ -1451,9 +1452,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         add sp, #120;
         pop {{r4-r11, r12, pc}};
 
-        // --- film-grain: branchless 4-pixel ARMv7 SIMD (QADD8 + SSUB8 + USUB8 + SEL) ---
-        // Uses 8-word (32 B = 32 px) ldmia/stmia bursts for uncached DRAM speed:
-        // Verified on real Z50 C 2.60 (5568x3712 @ 0xF6BAE800): 2,458ms (4B) -> 920ms (16B) -> 667ms (32B)!
+        // --- film-grain: dual-core par_for + branchless 4-pixel ARMv7 SIMD (32 B bursts + PLD #128) ---
         // Zero mul, zero LUT ldrh, zero inner branches. Protects Y < 16 (incl. 0) and Y > 239 (incl. 255).
         // Ranges: mode 1 -> [-4,+3], mode 2 -> [-8,+7], mode 3 -> [-16,+15].
         jp_grain_pass:
@@ -1461,23 +1460,55 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r0, #0; beq jp_stamp_pass;
         cmp r0, #1; beq gr_m1;
         cmp r0, #2; beq gr_m2;
-        {c('r10', 0x1F1F1F1F)} {c('r11', 0x10101010)} b gr_m_ok;
+        {c('r6', 0x1F1F1F1F)} {c('r7', 0x10101010)} b gr_m_ok;
         gr_m1:
-        {c('r10', 0x07070707)} {c('r11', 0x04040404)} b gr_m_ok;
+        {c('r6', 0x07070707)} {c('r7', 0x04040404)} b gr_m_ok;
         gr_m2:
-        {c('r10', 0x0F0F0F0F)} {c('r11', 0x08080808)}
+        {c('r6', 0x0F0F0F0F)} {c('r7', 0x08080808)}
         gr_m_ok:
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r8, [r0];
+        {c('r1', 0x6D2B79F5)} eors r8, r8, r1; it eq; moveq r8, r1;
+        sub sp, #32;
+        ldr r0, [sp, #32 + 0]; str r0, [sp, #0];
+        ldr r0, [sp, #32 + 8]; str r0, [sp, #4];
+        ldr r0, [sp, #32 + 16]; str r0, [sp, #8];
+        ldr r2, [sp, #32 + 20]; str r2, [sp, #12];
+        str r6, [sp, #16];
+        str r7, [sp, #20];
+        str r8, [sp, #24];
+        cmp r2, #512; blo gr_disp_1c;
+        adr.w r0, jp_grain_chunk; adds r0, #1;
+        mov r1, sp; movs r3, #32;
+        {c('r12', par_for_addr | 1)} blx r12;
+        b gr_disp_done;
+        gr_disp_1c:
+        mov r0, sp; movs r1, #0; movs r3, #0;
+        bl jp_grain_chunk;
+        gr_disp_done:
+        add sp, #32;
+        b jp_stamp_pass;
+
+        // Re-entrant chunk worker: jp_grain_chunk(r0=arg, r1=start, r2=end, r3=who)
+        // AAPCS: push {{r4-r11, lr}} (36 B) + sub sp, #20 (20 B) = 56 B (8-byte aligned).
+        jp_grain_chunk:
+        push {{r4-r11, lr}};
+        sub sp, #20;
+        mov r4, r0; mov r5, r1;
+        ldr r6, [r4, #12]; cmp r2, r6; it hi; movhi r2, r6; str r2, [sp, #0];
+        ldr r0, [r4, #0]; str r0, [sp, #4];
+        ldr r0, [r4, #4]; str r0, [sp, #8];
+        ldr r0, [r4, #8]; str r0, [sp, #12];
+        ldr r10, [r4, #16]; ldr r11, [r4, #20];
+        ldr r9, [r4, #24];
+        movw r1, #0x79B1; movt r1, #0x9E37;
+        mul r1, r1, r5; eors r9, r9, r1; it eq; moveq r9, r1;
         {c('r8', 0x80808080)}
         {c('r12', 0x10101010)}
         {c('r3', 0xEFEFEFEF)}
-        {c('r9', Z50_JP_MS_CLOCK)} ldr r9, [r9];
-        {c('r0', 0x6D2B79F5)} eors r9, r9, r0; it eq; moveq r9, r0;
-        movs r5, #0;
         gr_y:
-        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
-        ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
-        ldr r0, [sp, #16]; add r7, r6, r0;
-        // Lead bytes until r6 is 4-byte aligned
+        ldr r0, [sp, #0]; cmp r5, r0; bhs gr_done;
+        ldr r0, [sp, #4]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
+        ldr r0, [sp, #12]; add r7, r6, r0;
         gr_lead:
         cmp r6, r7; bhs gr_next_y;
         tst r6, #3; beq gr_w4_init;
@@ -1493,12 +1524,13 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         strb r0, [r6], #1; b gr_lead;
         gr_w4_init:
         subs r4, r7, r6; cmp r4, #32; blo gr_w1_init;
-        sub sp, #32;
-        str r5, [sp, #32 + 88]; str r7, [sp, #32 + 92];
-        sub r4, r7, #31; str r4, [sp, #32 + 96];
-        str r6, [sp, #32 + 100];
+        sub sp, #48;
+        str r5, [sp, #32 + 0]; str r7, [sp, #32 + 4];
+        sub r4, r7, #31; str r4, [sp, #32 + 8];
+        str r6, [sp, #32 + 12];
         gr_b32:
-        ldr r6, [sp, #32 + 100];
+        ldr r6, [sp, #32 + 12];
+        pld [r6, #128];
         ldmia r6, {{r0-r7}};
         stmia sp, {{r0-r7}};
         {c('r3', 0xEFEFEFEF)}
@@ -1511,16 +1543,16 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r0, [sp, #24]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #24];
         ldr r0, [sp, #28]; eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5; and r1, r9, r10; ssub8 r1, r1, r11; eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8; usub8 r1, r0, r12; sel r2, r2, r0; usub8 r1, r3, r0; sel r0, r2, r0; str r0, [sp, #28];
         ldmia sp, {{r0-r7}};
-        ldr r12, [sp, #32 + 100];
+        ldr r12, [sp, #32 + 12];
         stmia r12!, {{r0-r7}};
-        str r12, [sp, #32 + 100];
-        ldr r4, [sp, #32 + 96];
+        str r12, [sp, #32 + 12];
+        ldr r4, [sp, #32 + 8];
         cmp r12, r4;
         {c('r12', 0x10101010)}
         blo gr_b32;
-        ldr r6, [sp, #32 + 100];
-        ldr r5, [sp, #32 + 88]; ldr r7, [sp, #32 + 92];
-        add sp, #32;
+        ldr r6, [sp, #32 + 12];
+        ldr r5, [sp, #32 + 0]; ldr r7, [sp, #32 + 4];
+        add sp, #48;
         {c('r3', 0xEFEFEFEF)}
         gr_w1_init:
         bic r4, r7, #3;
@@ -1547,6 +1579,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         gr_tail_st:
         strb r0, [r6], #1; b gr_tail;
         gr_next_y: adds r5, #1; b gr_y;
+        gr_done:
+        add sp, #20;
+        pop {{r4-r11, pc}};
 
         jp_stamp_pass:
         ldr r8, [sp, #44];
