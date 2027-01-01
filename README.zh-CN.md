@@ -86,8 +86,8 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`19,520 B`，`tail=18,508 B`，`relocs=71`，`edits=27`，`init=1`，`body_crc32=0x0c5b5c17`，`resident_id=0x5e0aec7f`） | `66c9be5584c98fc4930e052f18d49d64e4347a4ac280f62037e50632f84336e2` | 本机 `check_repro.py`（**112/112** Unicorn，`python -O`；双核 `par_for` `step=32` / `PLD #128` 加速 `photo-lut` 与独立 `film-grain`；含 `red-night` 开机/唤醒自动恢复与 `jp_busy` 守卫） |
-| 实验版菜单 `Z50/WL.PATCH`（`27,472 B`，`tail=25,536 B`，`relocs=244`，`edits=36`，`init=2`，`body_crc32=0x551a0476`，简体中文路线 1，6 行） | `914d83ab10e4c41cda94dd8c436d3d81362949ec89c195d5d59650ce27a8173c` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**47/47** Unicorn；**双核 `par_for` 提速真机 PASS**；**冷启动 `lut_keepalive` 免开菜单自动生效真机 PASS**；`red-night` 纯暗红 + 开机/唤醒自动恢复、`STAMP=2`、颗粒种子、`SOFT=3` 亮场、6 行 Setup/回放串字重查与 LUT 切槽色彩变化均已真机 PASS） |
+| `Z50/WL.PATCH`（`19,688 B`，`tail=18,668 B`，`relocs=73`，`edits=27`，`init=1`，`body_crc32=0x08689921`，`resident_id=0x5e0aec7f`） | `bcaa7f391ebd55d2d837bf3235163b13b9deae96da4e116e5621fbd318b4e987` | 本机 `check_repro.py`（**112/112** 主补丁 + **5/5** 双核 `par_for` Unicorn，`python -O`；含 `par_stats` 遥测、Z50 静态优先级表佐证 `pri=29`、`red-night` 开机/唤醒自动恢复与 `jp_busy` 守卫） |
+| 实验版菜单 `Z50/WL.PATCH`（`27,656 B`，`tail=25,700 B`，`relocs=249`，`edits=36`，`init=2`，`body_crc32=0xf81e2414`，简体中文路线 1，6 行） | `e185b880d5c58dc9e4f179d2e005a4746cf09f1e1a2d309a5ffd119f9fd77ef3` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**47/47** Unicorn；**双核 `par_for` 体感提速真机 PASS**，正式 A/B 耗时与 10 张连拍/待机/休眠唤醒待补测，**`LUT+噪点=3` 仍建议单拍优先**；**冷启动 `lut_keepalive` 免开菜单自动生效真机 PASS**，已加 `lut_slot_cell` 发布前复查） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -96,7 +96,7 @@
 
 ## 四、本地构建与 Unicorn 仿真复现
 
-> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`112/112` 主补丁 + `47/47` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
+> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`112/112` 主补丁 + `47/47` 菜单 + `5/5` 双核 `par_for`）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
 
 环境依赖：Python 3.11+（`pip install -r requirements.txt`），同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
 - `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`

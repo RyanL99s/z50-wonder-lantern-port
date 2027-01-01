@@ -81,8 +81,32 @@ Because `resident_id = crc32(b'WL-Z50-C260-v2.5' + u32le(loader_cell))`, `EG1630
 | `25928f89` (superseded `review`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `17,548 B` / `d0aae896c1d776989150ac3c932e21c67045db0fa0914797255de400295859f2`; Menu `25,164 B` / `f71f690938fd10e904ae413cccb3da937ec88bd7cb673cb009a80de02e0a204b` | Bit-exact unrolled NV16/NV12; **HW**: `red-night` pure dim red PASS (but lost on power-on/wake until menu), `STAMP=2` PASS, grain seed corr `-0.0179` PASS, `SOFT=3` bright PASS; `photo-lut` slightly faster (~3 s), `6:黑白` slower, `2:正片+噪点=3` burst still freezes |
 | `2f07a97c`/`05982e92` (superseded `review`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `17,968 B` / `541698bb392a86607647cc2e398857879661883046f4b0c73a72087f71403948`; Menu `25,608 B` / `7db9c190d045ce5f5b83ac6fce980809f6baa923dd818190e187472945f6b163` | Added `rn_apply`/`rn_keepalive` + `jp_busy` CAS guard; `112/112` + `43/43` Unicorn PASS; **HW**: `red-night` pure dim red + **power-on & sleep/wake auto-restore PASS**; **6-row Setup/Playback text-bleed recheck PASS**; **LUT slot-switch color change PASS**; `LUT+grain=3` burst briefly black-screens (recovers after wait/restart, photos saved) |
 | `0ac35a50`/`aa0d13a6` (previous `main`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `17,968 B` / `541698bb392a86607647cc2e398857879661883046f4b0c73a72087f71403948`; Menu `25,612 B` / `b937561d07f717c1f5c46caa988afd8f7d425c09c9745cecd37b6a2ec3279bb1` | `load_lut_slot` unpublishes `lut_yuv_ptr` + `dmb ish` before/after in-place re-expand; merged to `main` (CI `53132925909` success, Issue #2 closed) |
-| `ec6add21`/`f69b4b38` (superseded `feat/lut-dual-core`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `19,448 B` / `4809905ef2c159244e3bf13f1df355e44d2695a58b8b98d1cc34e9acaa26098d`; Menu `27,092 B` / `71efc4df38071cc0b9aebe8a9b5fd67f9ec75b1ab37fd0f768573628d62761b7` | Ported Z30 `par_for` dual-core worker (`z50_parallel.py`), `step=32` / `PLD #128`, dual-core `film-grain`; **HW PASS** (faster across the board, burst no longer long-hangs; **found cold-boot LUT no-effect bug**) |
-| `90115ada` (latest `review`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `19,520 B` / `66c9be5584c98fc4930e052f18d49d64e4347a4ac280f62037e50632f84336e2`; Menu `27,472 B` / `914d83ab10e4c41cda94dd8c436d3d81362949ec89c195d5d59650ce27a8173c` | Added `lut_keepalive` (`pri_tick_slot`, max 5 retries @ 1000 ms) + `lut_busy_cell` CAS guard; `112/112` + `47/47` Unicorn PASS; **HW PASS** (cold-boot applies `2:正片` without entering menu) |
+| `ec6add21`/`f69b4b38` (superseded `feat/lut-dual-core`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `19,448 B` / `4809905ef2c159244e3bf13f1df355e44d2695a58b8b98d1cc34e9acaa26098d`; Menu `27,092 B` / `71efc4df38071cc0b9aebe8a9b5fd67f9ec75b1ab37fd0f768573628d62761b7` | Ported Z30 `par_for` dual-core worker (`z50_parallel.py`), `step=32` / `PLD #128`, dual-core `film-grain`; **HW subjective speed-up** (no long black-screen restart in tested burst; formal A/B ms & 10-shot burst still pending; **found cold-boot LUT no-effect bug**) |
+| `90115ada`/`47d7ec95` (superseded `review`) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `19,520 B` / `66c9be5584c98fc4930e052f18d49d64e4347a4ac280f62037e50632f84336e2`; Menu `27,472 B` / `914d83ab10e4c41cda94dd8c436d3d81362949ec89c195d5d59650ce27a8173c` | Added `lut_keepalive` (`pri_tick_slot`, max 5 retries @ 1000 ms) + `lut_busy_cell` CAS guard; `112/112` + `47/47` Unicorn PASS; CI `53136977344` success; **HW PASS** (cold-boot applies `2:正片` without entering menu) |
+| latest `review` (Issue #3 evidence pack) | `0xC19015F0` | `0x04390080` | `0x5e0aec7f` | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Default `19,688 B` / `bcaa7f391ebd55d2d837bf3235163b13b9deae96da4e116e5621fbd318b4e987`; Menu `27,656 B` / `e185b880d5c58dc9e4f179d2e005a4746cf09f1e1a2d309a5ffd119f9fd77ef3` | Added `par_stats` RAM telemetry (zero I/O), `lut_slot_cell` stale-slot publish check, `test_z50_parallel_unicorn.py` (**5/5 PASS**), Z50 RTOS disassembly + SVC IDs + static task priority table (`pri 28 < WL-PARW(29) < pri 30`), unified docs (`112/112` + `47/47` + `5/5` Unicorn). Upstream bit31 timeout-wait & `BUSY` fallback documented as faithful Z30 design |
+
+### Dual-Core `par_for` Evidence Grading (Issue #3)
+
+- **CONFIRMED (Z50 `eg1630_026000.bi` disassembly / HW verified)**:
+  - `MS_CLOCK = 0xC18FFFF0` (HW verified monotonic ms clock)
+  - `RTOS_SLEEP = 0x10036090` (`tk_dly_tsk`, SVC `0x80520100` @ `0x10036094`)
+  - `ZERO_FILL = 0x10173018` (`bzero`, 32 B `stmhs` loop)
+  - `TASK_BUILD = 0x10172C6A` (reads `config+0`=core, `+4`=priority, `+8`=stack)
+  - `TASK_START = 0x10172E5A` (`mov r1,r0; b.w 0x10172D14` -> `tk_sta_tsk` SVC `0x80030200`)
+  - `EVENT_CREATE = 0x101730F4` (32 B exact 1-of-1 match to Z30)
+  - `EVENT_POST = 0x10172E60` (`adds r0,#0x20; b.w 0x10173180` -> `tk_set_flg` SVC `0x802e0200`)
+  - `DISPATCH = 0x10172E14` (event `+0x20`, wait pattern `+0x30`=48, callback `+0x2c`=44, `blx r1`)
+- **Z30-INHERITED (corroborated by Z50 static task table; HW core-probe still pending)**:
+  - `WORKER_CORE = 2` (second core bitmask, same as Z30 HW probe)
+  - `WORKER_PRIORITY = 29` (Z50 static task table @ `eg+0x1deb55c..0x1ded300`: `CAP*` 8, `BE_LV`/`PIPELV` 10, `AFSVC` 12, `IMPJPGEN`/`LVENC`/`PDAF` 16, `AF_AREA` 18, `MOVFS_*` 20, `STG*`/`LVEND` 22, `CONTAF` 24, `GUISRV`/`BATTSVC` 26, `CARDPS0/1`/`FILESRV`/`FILESVP` 28 < **`WL-PARW` (29)** < `EYEDEV`/`WTMAIN` 30, `PTPCMAIN`/`WDC*` 32, `CARDSRV`/`TEMPMON` 34)
+  - Return convention `0=OK` for `TASK_BUILD`/`TASK_START`
+- **Upstream Intentional Design (faithful Z30 `parallel.py` port)**:
+  - `PAR_TIMEOUT_MS = 2000` sets bit31 (`0x80000000`) and continues waiting on `BUSY` so the caller never reuses/frees buffers while the worker may still write them.
+  - `BUSY` fallback and `NEXT=0xFFFFFFFF` parking match upstream Z30.
+- **`lut_keepalive` Known Limits**:
+  - Runs in `pri_tick_slot` (LV overlay context); slow SD card may briefly pause one LV frame during retry.
+  - Max 5 retries × 1000 ms ≈ ~5 s boot window.
+  - `lut_slot_cell` re-checked vs `lut_mode_addr` before publishing `lut_ptr`/`lut_yuv_ptr` to avoid stale-slot overwrite.
 
 ---
 

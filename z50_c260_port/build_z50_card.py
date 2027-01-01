@@ -587,6 +587,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     import z50_parallel
     par_info = z50_parallel.build_par_for(plan)
     par_for_addr = int(par_info['par_for'], 16) & ~1
+    # RAM telemetry (zero I/O): [0..15]=lut(calls,last_rc,worker_hits,last_ms), [16..31]=grain(...)
+    par_stats_addr = plan.alloc(bytes(32))
+    par_info['stats_addr'] = hex(par_stats_addr)
     info['photo_parallel'] = par_info
 
     Z50_JPEG = 0x100A9EBA
@@ -1093,9 +1096,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         movs r3, #16;
         lut_disp_chk:
         ldr r0, [sp, #20]; cmp r0, #512; blo lut_disp_1c;
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r0, [r0]; str r0, [sp, #44];
         adr.w r0, jp_lut_chunk; adds r0, #1;
         mov r1, sp;
         {c('r12', par_for_addr | 1)} blx r12;
+        mov r6, r0;
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r1, [r0]; ldr r0, [sp, #44]; subs r1, r1, r0;
+        {c('r2', par_stats_addr)}
+        ldr r0, [r2, #0]; adds r0, #1; str r0, [r2, #0];
+        str r6, [r2, #4];
+        movw r0, #0xFFFF; tst r6, r0; it ne; ldrne r0, [r2, #8]; it ne; addne r0, #1; it ne; strne r0, [r2, #8];
+        str r1, [r2, #12];
         b lut_disp_done;
         lut_disp_1c:
         mov r0, sp; movs r1, #0; movs r3, #0;
@@ -1478,9 +1489,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         str r7, [sp, #20];
         str r8, [sp, #24];
         cmp r2, #512; blo gr_disp_1c;
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r0, [r0]; str r0, [sp, #28];
         adr.w r0, jp_grain_chunk; adds r0, #1;
         mov r1, sp; movs r3, #32;
         {c('r12', par_for_addr | 1)} blx r12;
+        mov r6, r0;
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r1, [r0]; ldr r0, [sp, #28]; subs r1, r1, r0;
+        {c('r2', par_stats_addr + 16)}
+        ldr r0, [r2, #0]; adds r0, #1; str r0, [r2, #0];
+        str r6, [r2, #4];
+        movw r0, #0xFFFF; tst r6, r0; it ne; ldrne r0, [r2, #8]; it ne; addne r0, #1; it ne; strne r0, [r2, #8];
+        str r1, [r2, #12];
         b gr_disp_done;
         gr_disp_1c:
         mov r0, sp; movs r1, #0; movs r3, #0;

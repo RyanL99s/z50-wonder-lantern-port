@@ -3,16 +3,31 @@
 # (src/z30_extensions/features/photo/parallel.py) with upstream permission.
 """Dual-core par_for low-priority worker task for Nikon Z50 C 2.60.
 
-All 8 RTOS/clock addresses were byte-matched directly against unmodified
-Z50 C 2.60 `eg1630_026000.bi`:
-  - MS_CLOCK     = 0xC18FFFF0 (HW verified)
-  - RTOS_SLEEP   = 0x10036090 (tk_dly_tsk, 40 B exact 1-of-1 match to Z30)
-  - ZERO_FILL    = 0x10173018 (bzero, 32 B exact 1-of-1 match to Z30)
-  - TASK_BUILD   = 0x10172C6A (32 B exact 1-of-1 match to Z30)
-  - TASK_START   = 0x10172E5A (mov r1, r0; b.w 0x10172D14)
+Evidence grading for all 8 RTOS/clock addresses & semantics in Z50 C 2.60
+`eg1630_026000.bi`:
+  [CONFIRMED - binary disassembly / HW verified]
+  - MS_CLOCK     = 0xC18FFFF0 (HW verified monotonic ms clock)
+  - RTOS_SLEEP   = 0x10036090 (tk_dly_tsk, SVC 0x80520100 @ 0x10036094)
+  - ZERO_FILL    = 0x10173018 (bzero, 32 B stmhs loop)
+  - TASK_BUILD   = 0x10172C6A (reads config+0=core, +4=pri, +8=stack)
+  - TASK_START   = 0x10172E5A (mov r1,r0; b.w 0x10172D14 -> tk_sta_tsk SVC 0x80030200)
   - EVENT_CREATE = 0x101730F4 (32 B exact 1-of-1 match to Z30)
-  - EVENT_POST   = 0x10172E60 (adds r0, #0x20; b.w 0x10173180)
-  - DISPATCH     = 0x10172E14 (exact instruction match to Z30 0x10199C90)
+  - EVENT_POST   = 0x10172E60 (adds r0,#0x20; b.w 0x10173180 -> tk_set_flg SVC 0x802e0200)
+  - DISPATCH     = 0x10172E14 (event +0x20, wait pat +0x30=48, cb +0x2c=44, blx r1)
+
+  [Z30-INHERITED - corroborated by Z50 static task table; not yet HW core-probed]
+  - WORKER_CORE = 2 (second core bitmask, same as Z30 HW probe)
+  - WORKER_PRIORITY = 29 (Z50 static task table @ eg+0x1deb55c..0x1ded300:
+    CAP* pri 8, BE_LV/PIPELV pri 10, AFSVC pri 12, IMPJPGEN/LVENC/PDAF pri 16,
+    AF_AREA pri 18, MOVFS_* pri 20, STG*/LVEND pri 22, CONTAF pri 24,
+    GUISRV/BATTSVC pri 26, CARDPS0/1 & FILESRV pri 28 < WL-PARW(29) <
+    EYEDEV/WTMAIN pri 30, PTPCMAIN/WDC* pri 32, CARDSRV/TEMPMON pri 34)
+  - Return convention 0=OK for TASK_BUILD/TASK_START (faithful Z30 port)
+
+  [UPSTREAM INTENTIONAL DESIGN - faithful port of Z30 parallel.py]
+  - Timeout (2000 ms) sets bit31 and continues waiting on BUSY so the caller
+    never reuses/frees buffers while the worker may still be writing them.
+  - BUSY fallback and NEXT=0xFFFFFFFF parking are identical to upstream Z30.
 
 par_for(r0=fn, r1=arg, r2=count, r3=step) -> (worker_chunks | flags)
   Calls fn(arg, begin, end, who) concurrently across [0, count) in chunks of

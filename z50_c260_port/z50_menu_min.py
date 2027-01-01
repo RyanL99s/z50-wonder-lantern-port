@@ -245,6 +245,7 @@ def add_menu_min(plan, info: dict) -> dict:
     lut_yuv_buf_cell = plan.alloc(bytes(4))        # u32: cached single 131,072 B 32^3 delta-YUV pool buffer (reused!)
     lut_busy_cell = plan.alloc(bytes(4))           # u32: non-blocking ldrex/strex guard around load_lut_slot
     lut_retry_cell = plan.alloc(bytes(8))          # [0]=attempts_left (max 5), [4]=next_try_ms (wrap-safe)
+    lut_slot_cell = plan.alloc(bytes(4))           # u32: slot being loaded (re-checked vs lut_mode_addr before publish)
     cfg_path_ptr = plan.alloc(CFG_PATH)
     lut_legacy_ptr = plan.alloc(LUT_LEGACY_PATH)
     lut_slot_ptrs = [plan.alloc(p) for p in LUT_SLOT_PATHS]
@@ -361,6 +362,7 @@ def add_menu_min(plan, info: dict) -> dict:
         ldrex r5, [r4]; cmp r5, #0; bne ll_busy_clrex;
         movs r5, #1; strex r6, r5, [r4]; cmp r6, #0; bne ll_busy;
         dmb ish;
+        {constant("r4", lut_slot_cell)} str r7, [r4];
         {constant("r4", lut_buf_cell)} ldr r5, [r4];
         cmp r5, #0; bne ll_buf_ok;
         {constant("r0", lut_ptr_addr)} ldr r0, [r0]; cmp r0, #0; beq ll_buf_ok;
@@ -420,10 +422,16 @@ def add_menu_min(plan, info: dict) -> dict:
         adds r0, r5, #8; mov r1, r6;
         {constant("r12", lut_expand_addr | 1)} blx r12;
         cmp r0, #1; bne ll_off;
+        // Re-check lut_mode_addr right before publishing so a concurrent mode change cannot be overwritten.
+        {constant("r1", lut_slot_cell)} ldr r0, [r1];
+        {constant("r1", lut_mode_addr)} ldr r2, [r1];
+        cmp r0, r2; bne ll_stale;
         dmb ish;
         adds r0, r5, #8; {constant("r1", lut_ptr_addr)} str r0, [r1];
         {constant("r1", lut_yuv_ptr_addr)} str r6, [r1];
         movs r0, #1; b ll_ret;
+        ll_stale:
+        movs r0, #0; b ll_ret;
         ll_close_off:
         mov r0, sp; {_n(Z50_CLOSE)}
         ll_off:
@@ -439,10 +447,11 @@ def add_menu_min(plan, info: dict) -> dict:
         movs r0, #0; add sp, #68; pop {{r4-r7, pc}};
     ''', load_lut_slot, 768))
 
-    # --- 3c. lut_keepalive(): called from pri_tick_slot & menu open ---
+    # --- 3c. lut_keepalive(): called from pri_tick_slot (LV overlay context) ---
     # Zero-cost fast path once loaded (or when lut_mode == 0). If boot load_cfg() set
     # lut_mode != 0 but load_lut_slot() failed transiently (e.g. early boot FS/pool timing),
-    # retries at most 5 times spaced 1000 ms apart (wrap-safe ms_clock check).
+    # retries at most 5 times spaced 1000 ms apart (~5 s boot window; slow SD card may
+    # briefly pause one LV frame during retry). Wrap-safe ms_clock check.
     # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
     plan.put(lut_keepalive, assemble(f'''
         push {{r4-r6, lr}};
