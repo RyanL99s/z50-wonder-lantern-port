@@ -522,6 +522,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     Z50_FS_OK = 0x04390080
 
     soft_mode_addr = plan.alloc(struct.pack('<I', 0))   # 0=off, 1..3 glow strength
+    lut_mode_addr = plan.alloc(struct.pack('<I', 0))    # 0=off, 1..8 slot (legacy LUT.BIN sets 1)
     lut_ptr_addr = plan.alloc(struct.pack('<I', 0))     # pointer to 17^3*3 u8 RGB payload (0=off)
     grain_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1..3 grain strength
     stamp_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1='YY MM DD, 2='YY MM DD HH:MM
@@ -2278,6 +2279,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r0, [r4, #0]; {c('r1', WL3L_MAGIC)} cmp r0, r1; bne lut_free_close;
         ldrh r0, [r4, #4]; cmp r0, #17; bne lut_free_close;
         adds r0, r4, #8; {c('r1', lut_ptr_addr)} str r0, [r1];
+        movs r0, #1; {c('r1', lut_mode_addr)} str r0, [r1];
         b lut_close;
         lut_free_close:
         mov r0, r4; {n(Z50_POOL_FREE)}
@@ -2314,6 +2316,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     info['soft_focus'] = dict(hook=hex(Z50_JPEG), mode_word=hex(soft_mode_addr), config='A:\\Z50\\SOFT.ON')
     info['photo_lut'] = dict(
         hook=hex(Z50_JPEG), callers=[hex(x) for x in Z50_JPEG_CALLERS],
+        lut_mode_word=hex(lut_mode_addr),
         lut_ptr_word=hex(lut_ptr_addr), format='WL3L v1 (17x17x17 u8 RGB, 14,747 B)',
         config='A:\\Z50\\LUT.BIN',
     )

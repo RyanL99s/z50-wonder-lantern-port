@@ -54,6 +54,7 @@ EXPECTED_INITIAL = [
     (283, '星光'), (288, '关闭'),
     (284, '噪点'), (289, '关闭'),
     (285, '柔焦'), (290, '关闭'),
+    (291, '色彩滤镜'), (292, '关闭'),
 ]
 
 
@@ -68,12 +69,12 @@ def _read_utf16z(sim, ptr: int, max_chars: int = 32) -> str:
 
 
 def _init_text_slots(sim, buf_base: int = 0xC6200000) -> None:
-    for slot in range(280, 291):
+    for slot in range(280, 293):
         sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', buf_base + (slot - 280) * 0x40))
 
 
 def _clear_text_slots(sim) -> None:
-    for slot in range(280, 291):
+    for slot in range(280, 293):
         sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', 0))
 
 EG_PATH = ROOT / 'output' / 'z50_card' / 'EG163026.BIN'
@@ -268,10 +269,12 @@ def main() -> int:
     rc_ptr = struct.unpack('<I', sim.uc.mem_read(rm_ptr + 12, 4))[0]
     c_row0 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr, 28))
     c_row4 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr + 4 * 28, 28))
-    check('Root row controls keep flags 0x1209 (so value widgets are built) & slots 281..290',
+    c_row5 = struct.unpack('<7I', sim.uc.mem_read(rc_ptr + 5 * 28, 28))
+    check('Root row controls keep flags 0x1209 (so value widgets are built) & slots 281..292',
           c_row0[0] == 281 and c_row0[4] == 0x1209 and c_row0[5] == 286 and c_row0[6] == 0x12CE
-          and c_row4[0] == 285 and c_row4[4] == 0x1209 and c_row4[5] == 290 and c_row4[6] == 0x12D2,
-          f'r0={c_row0} r4={c_row4}')
+          and c_row4[0] == 285 and c_row4[4] == 0x1209 and c_row4[5] == 290 and c_row4[6] == 0x12D2
+          and c_row5[0] == 291 and c_row5[4] == 0x1209 and c_row5[5] == 292 and c_row5[6] == 0x12D3,
+          f'r0={c_row0} r5={c_row5}')
 
     sim.uc.mem_write(root_obj + 0x16, struct.pack('<HH', 2, 1))
     rendered.clear()
@@ -279,7 +282,7 @@ def main() -> int:
     check('open_root zeroes cursor, redraws & focuses CID 0x12CE, returns 0',
           rc_or == 0 and struct.unpack('<HH', sim.uc.mem_read(root_obj + 0x16, 4)) == (0, 0)
           and or_redraw == [(2, mm.ROOT_PAGE)] and or_focus == [(root_obj, mm.ROW_CONTROL_IDS[0])])
-    check('open_root writes UTF-16 title (280) + 5 labels (281..285) + 5 values (286..290)',
+    check('open_root writes UTF-16 title (280) + 6 labels + 6 values (281..292)',
           rendered == EXPECTED_INITIAL and minfo['version'] == 'min-v1-zh-hans', str(rendered))
 
     # --- 9. root_cb[0] wrapper: setup_cb0, NULL guards, kind 1/2/6 -> 0 -> 3 bind & idempotency ---
@@ -294,15 +297,15 @@ def main() -> int:
     layer_calls = []
     val_calls = []
     fake_title_w = 0xC6300000
-    fake_lbl_ws = [0xC6300100 + i * 0x40 for i in range(5)]
-    fake_val_ws = [0xC6300300 + i * 0x40 for i in range(5)]
+    fake_lbl_ws = [0xC6300100 + i * 0x40 for i in range(6)]
+    fake_val_ws = [0xC6300300 + i * 0x40 for i in range(6)]
     fake_objc = 0xC6300800
     fake_wcont = 0xC6300900
     sim.uc.mem_write(fake_wcont + 8, struct.pack('<II', 0xC6300A00, 0xC6300B00))
     sim.uc.mem_write(fake_title_w + 8, struct.pack('<II', 0x254, 6))  # stock title kind=6
-    for i in range(5):
-        sim.uc.mem_write(fake_lbl_ws[i] + 8, struct.pack('<II', 281 + i, 2))
-        sim.uc.mem_write(fake_val_ws[i] + 8, struct.pack('<II', 286 + i, 2))
+    for i in range(6):
+        sim.uc.mem_write(fake_lbl_ws[i] + 8, struct.pack('<II', mm.LABEL_SLOTS[i], 2))
+        sim.uc.mem_write(fake_val_ws[i] + 8, struct.pack('<II', mm.VALUE_SLOTS[i], 2))
     sim.stubs[setup_cb0_addr] = _wrap_aapcs('setup_cb0', lambda: (
         cb0_calls.append(sim.uc.reg_read(UC_ARM_REG_R0)), sim._ret(0x42)
     ))
@@ -313,11 +316,11 @@ def main() -> int:
     def _mock_wlayer():
         r = sim.uc.reg_read(UC_ARM_REG_R2)
         layer_calls.append(r)
-        sim._ret(fake_lbl_ws[r] if r < 5 else 0)
+        sim._ret(fake_lbl_ws[r] if r < 6 else 0)
     def _mock_wval():
         r = sim.uc.reg_read(UC_ARM_REG_R1)
         val_calls.append(r)
-        sim._ret(fake_val_ws[r] if r < 5 else 0)
+        sim._ret(fake_val_ws[r] if r < 6 else 0)
     def _mock_wbind():
         w = sim.uc.reg_read(UC_ARM_REG_R0)
         sl = sim.uc.reg_read(UC_ARM_REG_R1)
@@ -341,15 +344,15 @@ def main() -> int:
           and sim.uc.mem_read(mm.RUNTIME_UNICODE_STYLE, 1)[0] == mm.HANS_FONT,
           f'cb0={cb0_calls} rc={rc_cb0a:#x} bind={len(bind_calls)}')
 
-    # 9b. Populated widgets: all 11 transition (0, 0) -> (slot, 3) & still preserves setup_cb0 r0
+    # 9b. Populated widgets: all 13 transition (0, 0) -> (slot, 3) & still preserves setup_cb0 r0
     sim.uc.mem_write(root_obj + 12, struct.pack('<I', fake_objc))
     sim.uc.mem_write(root_obj + 36, struct.pack('<I', fake_wcont))
     rc_cb0b = sim.call_thumb(rcb0_ptr & ~1, r0=root_obj)
     expected_binds = []
-    for w, sl in [(fake_title_w, 280)] + list(zip(fake_lbl_ws, range(281, 286))) + list(zip(fake_val_ws, range(286, 291))):
+    for w, sl in [(fake_title_w, 280)] + list(zip(fake_lbl_ws, mm.LABEL_SLOTS)) + list(zip(fake_val_ws, mm.VALUE_SLOTS)):
         expected_binds.append((w, 0, 0))
         expected_binds.append((w, sl, 3))
-    check('root_cb[0] binds title + 5 labels + 5 values to UTF-16 kind 3 via 0->3 (r0 preserved)',
+    check('root_cb[0] binds title + 6 labels + 6 values to UTF-16 kind 3 via 0->3 (r0 preserved)',
           bind_calls == expected_binds and find_calls == [(mm.TITLE_WIDGET_ID, fake_objc)] and rc_cb0b == 0x42,
           f'binds={len(bind_calls)} rc={rc_cb0b:#x}')
 
@@ -388,17 +391,17 @@ def main() -> int:
     sim.call_thumb(cycle_fn, r0=4, r1=1)
     cfg_bytes = bytes(sim.vfs.get('A:\\Z50\\WL.CFG', b''))
     check('cycle_row updates live mode words & saves 12B WLC2 WL.CFG',
-          _modes() == (2, 3, 1, 3, 2)
+          _modes() == (2, 3, 1, 3, 2, 0)
           and cfg_bytes == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 2, 3, 1, 3, 2, 0, 0, 0),
           f'modes={_modes()} cfg={cfg_bytes.hex()}')
 
     # Confirm refresh_all reflects new live values in native text slots
     rendered.clear()
     sim.call_thumb(reloc(minfo['functions']['refresh_all']))
-    check('refresh_all writes updated UTF-16 values (日期+时间, 1/15秒, 噪点=3, 柔焦=2)',
+    check('refresh_all writes updated UTF-16 values (日期+时间, 1/15秒, 噪点=3, 柔焦=2, 色彩滤镜=关闭)',
           (286, '日期+时间') in rendered and (287, '3') in rendered
           and (288, '1/15秒') in rendered and (289, '3') in rendered
-          and (290, '2') in rendered,
+          and (290, '2') in rendered and (292, '关闭') in rendered,
           str(rendered))
 
     # --- 11. Cold-boot reload: WL.CFG overrides .ON defaults ---
@@ -417,8 +420,8 @@ def main() -> int:
         struct.unpack('<I', sim_re.uc.mem_read(int(x, 16) + d_re, 4))[0]
         for x in minfo['mode_addrs']
     )
-    check('Boot reload applies WL.CFG (2,3,1,3,2) over .ON defaults (1,1,3,1,1)',
-          'S=01' in log_re and modes_re == (2, 3, 1, 3, 2), f'modes={modes_re}')
+    check('Boot reload applies WL.CFG (2,3,1,3,2,0) over .ON defaults (1,1,3,1,1,0)',
+          'S=01' in log_re and modes_re == (2, 3, 1, 3, 2, 0), f'modes={modes_re}')
 
     # --- 12. Corrupt WL.CFG leaves .ON defaults untouched ---
     sim_bad = tbase.Z50Sim(eg, report, {
@@ -436,8 +439,8 @@ def main() -> int:
         struct.unpack('<I', sim_bad.uc.mem_read(int(x, 16) + d_b, 4))[0]
         for x in minfo['mode_addrs']
     )
-    check('Corrupt WL.CFG (BAD!) ignored; .ON defaults (1,2,2,2,1) preserved',
-          'S=01' in log_b and modes_b == (1, 2, 2, 2, 1), f'modes={modes_b}')
+    check('Corrupt WL.CFG (BAD!) ignored; .ON defaults (1,2,2,2,1,0) preserved',
+          'S=01' in log_b and modes_b == (1, 2, 2, 2, 1, 0), f'modes={modes_b}')
 
     # --- 13. ROUTE_FN hook: interactive key events & stock passthrough ---
     # Fresh instance at (0,0,0) to verify Left/Right/OK/Sub-OK/Touch-UP via real ROUTE_FN entry
@@ -452,11 +455,11 @@ def main() -> int:
     def _rt_modes():
         return tuple(struct.unpack('<I', sim_rt.uc.mem_read(a, 4))[0] for a in rt_modes_a)
 
-    # Verify root_meta.dispatch points to valid 5-row event table ending at 0x307
-    dp5 = struct.unpack('<5I', sim_rt.uc.mem_read(rt_disp, 20))
+    # Verify root_meta.dispatch points to valid 6-row event table ending at 0x307
+    dp6 = struct.unpack('<6I', sim_rt.uc.mem_read(rt_disp, 24))
     ev_last = struct.unpack('<I', sim_rt.uc.mem_read(rt_ev + 10 * 16, 4))[0]
-    check('root_meta.dispatch populated (5 rows, terminator 0x307)',
-          dp5 == (rt_ev,) * 5 and ev_last == mm.SETUP_TAB_TERMINATOR, hex(ev_last))
+    check('root_meta.dispatch populated (6 rows, terminator 0x307)',
+          dp6 == (rt_ev,) * 6 and ev_last == mm.SETUP_TAB_TERMINATOR, hex(ev_last))
 
     # Mock stock redraw helpers to prove instant LCD refresh is invoked with exact ABI
     redraw_calls = []
@@ -511,7 +514,7 @@ def main() -> int:
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
     rt_cfg = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
     check('ROUTE_FN uses screen+scroll cursor (row 4, Soft Focus), redraws CID 0x12D2 & persists WLC2 WL.CFG',
-          _rt_modes() == (1, 0, 0, 0, 3)
+          _rt_modes() == (1, 0, 0, 0, 3, 0)
           and rt_cfg == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 3, 0, 0, 0)
           and redraw_calls == [(2, mm.ROOT_PAGE)] * 3
           and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[4])] * 3,
@@ -541,11 +544,11 @@ def main() -> int:
     modes_d_addr = [int(x, 16) + d_def for x in minfo['mode_addrs']]
     def _d_modes():
         return tuple(struct.unpack('<I', sim_def.uc.mem_read(a, 4))[0] for a in modes_d_addr)
-    check('Boot without WL.CFG leaves cfg_loaded=0 & keeps .ON default (1,0,0,0,0)',
+    check('Boot without WL.CFG leaves cfg_loaded=0 & keeps .ON default (1,0,0,0,0,0)',
           struct.unpack('<I', sim_def.uc.mem_read(cfg_flag_d, 4))[0] == 0
-          and _d_modes() == (1, 0, 0, 0, 0),
+          and _d_modes() == (1, 0, 0, 0, 0, 0),
           f'flag={struct.unpack("<I", sim_def.uc.mem_read(cfg_flag_d, 4))[0]} modes={_d_modes()}')
-    # Now SD mounts with WL.CFG (2,3,1,3,2); opening MENU (RESTORE_SITE) retries load_cfg()!
+    # Now SD mounts with WL.CFG (2,3,1,3,2,0); opening MENU (RESTORE_SITE) retries load_cfg()!
     sim_def.vfs['A:\\Z50\\WL.CFG'] = bytearray(struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 2, 3, 1, 3, 2, 0, 0, 0))
     _init_text_slots(sim_def)
     def_rendered = []
@@ -562,14 +565,14 @@ def main() -> int:
     sim_def.call_thumb(ma.RESTORE_SITE)
     check('RESTORE_SITE retries load_cfg() when cfg_loaded=0, sets cfg_loaded=1 & renders loaded UTF-16 values',
           struct.unpack('<I', sim_def.uc.mem_read(cfg_flag_d, 4))[0] == 1
-          and _d_modes() == (2, 3, 1, 3, 2)
+          and _d_modes() == (2, 3, 1, 3, 2, 0)
           and (286, '日期+时间') in def_rendered and (289, '3') in def_rendered,
           f'modes={_d_modes()} rendered={def_rendered}')
     # Once cfg_loaded=1, changing WL.CFG on disk must NOT overwrite live in-session values on MENU reopen
     sim_def.vfs['A:\\Z50\\WL.CFG'] = bytearray(struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 0, 0, 0, 0))
     sim_def.call_thumb(ma.RESTORE_SITE)
     check('RESTORE_SITE skips load_cfg() once cfg_loaded=1 (never overwrites live edits)',
-          _d_modes() == (2, 3, 1, 3, 2), f'modes={_d_modes()}')
+          _d_modes() == (2, 3, 1, 3, 2, 0), f'modes={_d_modes()}')
 
     # --- 15. Missing WL.CFG retry transitions 0 -> 2 (no repeated SD OPEN on later MENU presses) ---
     sim_miss = tbase.Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch})
@@ -655,6 +658,97 @@ def main() -> int:
     # --- 18. AAPCS 8-byte stack alignment check across all native calls in menu stubs ---
     check('All native calls inside menu stubs are AAPCS 8-byte SP aligned',
           len(sp_misaligned) == 0, f'misaligned={sp_misaligned}')
+
+    # --- 19. Photo LUT (Row 5: 色彩滤镜) 8-slot switching, buffer reuse, fallback, safety & boot reload ---
+    def _make_wl3l(fill_byte: int) -> bytes:
+        return struct.pack('<IHH', mm.WL3L_MAGIC, 17, 0) + bytes([fill_byte]) * (17 * 17 * 17 * 3)
+
+    lut1 = _make_wl3l(0x11)
+    lut2 = _make_wl3l(0x22)
+    lut4_bad = struct.pack('<IHH', 0x58585858, 17, 0) + bytes(17 * 17 * 17 * 3)
+    sim_lut = tbase.Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\LUT01.BIN': lut1,
+        'A:\\Z50\\LUT02.BIN': lut2,
+        'A:\\Z50\\LUT04.BIN': lut4_bad,
+    })
+    cell_l, _ = sim_lut.run_loader_ticks(12)
+    d_l = ((cell_l >> 16) << 16) - link_base
+    lut_ptr_l = int(minfo['lut_ptr_word'], 16) + d_l
+    lut_buf_l = int(minfo['lut_buf_cell'], 16) + d_l
+    lut_mode_l = int(minfo['mode_addrs'][5], 16) + d_l
+    cyc_l = int(minfo['functions']['cycle_row'], 16) + d_l
+    _init_text_slots(sim_lut)
+    lut_txt = []
+    sim_lut.stubs[ma.TEXT_UTF16_FN] = lambda: (
+        lut_txt.append((sim_lut.uc.reg_read(UC_ARM_REG_R1), _read_utf16z(sim_lut, sim_lut.uc.reg_read(UC_ARM_REG_R0)))),
+        sim_lut._ret(0),
+    )[1]
+    alloc_before = len([s for s in sim_lut.pool_allocs.values() if s == mm.WL3L_FILE_BYTES])
+    # Slot 0 -> 1 (LUT01.BIN)
+    sim_lut.call_thumb(cyc_l, r0=5, r1=1)
+    ptr1 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    buf1 = struct.unpack('<I', sim_lut.uc.mem_read(lut_buf_l, 4))[0]
+    cfg1 = bytes(sim_lut.vfs.get('A:\\Z50\\WL.CFG', b''))
+    ok_s1 = (ptr1 == buf1 + 8 and buf1 != 0
+             and sim_lut.uc.mem_read(ptr1, 1)[0] == 0x11
+             and cfg1[9] == 1 and (292, '1:负片') in lut_txt)
+    # Slot 1 -> 2 (LUT02.BIN, MUST reuse exact same pool buffer!)
+    lut_txt.clear()
+    sim_lut.call_thumb(cyc_l, r0=5, r1=1)
+    ptr2 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    buf2 = struct.unpack('<I', sim_lut.uc.mem_read(lut_buf_l, 4))[0]
+    alloc_after = len([s for s in sim_lut.pool_allocs.values() if s == mm.WL3L_FILE_BYTES])
+    ok_s2 = (buf2 == buf1 and ptr2 == buf1 + 8
+             and sim_lut.uc.mem_read(ptr2, 1)[0] == 0x22
+             and alloc_after - alloc_before == 1 and (292, '2:正片') in lut_txt)
+    # Slot 2 -> 3 (missing LUT03.BIN -> lut_ptr cleared safely)
+    sim_lut.call_thumb(cyc_l, r0=5, r1=1)
+    ptr3 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    # Slot 3 -> 4 (corrupt magic LUT04.BIN -> lut_ptr cleared safely)
+    sim_lut.call_thumb(cyc_l, r0=5, r1=1)
+    ptr4 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    # Wrap to 0 (关闭) -> lut_ptr=0, WL.CFG[9]=0
+    for _ in range(5):
+        sim_lut.call_thumb(cyc_l, r0=5, r1=1)
+    ptr0 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    mode0 = struct.unpack('<I', sim_lut.uc.mem_read(lut_mode_l, 4))[0]
+    cfg0 = bytes(sim_lut.vfs.get('A:\\Z50\\WL.CFG', b''))
+    check('Photo LUT row 5 loads LUT01/02 reusing 1 buffer, handles missing/corrupt safely & wraps to off',
+          ok_s1 and ok_s2 and ptr3 == 0 and ptr4 == 0 and ptr0 == 0 and mode0 == 0 and cfg0[9] == 0,
+          f's1={ok_s1} s2={ok_s2} p3={ptr3} p4={ptr4} p0={ptr0} m0={mode0}')
+
+    # Boot reload with WL.CFG[9]=2 loads LUT02.BIN automatically
+    sim_lboot = tbase.Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\LUT02.BIN': lut2,
+        'A:\\Z50\\WL.CFG': struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 0, 2, 0, 0),
+    })
+    cell_lb, _ = sim_lboot.run_loader_ticks(12)
+    d_lb = ((cell_lb >> 16) << 16) - link_base
+    lb_ptr = struct.unpack('<I', sim_lboot.uc.mem_read(int(minfo['lut_ptr_word'], 16) + d_lb, 4))[0]
+    lb_mode = struct.unpack('<I', sim_lboot.uc.mem_read(int(minfo['mode_addrs'][5], 16) + d_lb, 4))[0]
+    check('Boot reload with WL.CFG[9]=2 automatically loads LUT02.BIN',
+          lb_mode == 2 and lb_ptr != 0 and sim_lboot.uc.mem_read(lb_ptr, 1)[0] == 0x22,
+          f'mode={lb_mode} ptr={lb_ptr:#x}')
+
+    # Slot 1 fallback to legacy A:\Z50\LUT.BIN when LUT01.BIN is absent, and WL.CFG[9]=0 overrides it to off
+    sim_lleg = tbase.Z50Sim(eg, report, {
+        'A:\\Z50\\WL.PATCH': patch,
+        'A:\\Z50\\LUT.BIN': _make_wl3l(0x55),
+        'A:\\Z50\\WL.CFG': struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 0, 0, 0, 0, 0, 0, 0, 0),
+    })
+    cell_ll, _ = sim_lleg.run_loader_ticks(12)
+    d_ll = ((cell_ll >> 16) << 16) - link_base
+    ll_ptr_a = int(minfo['lut_ptr_word'], 16) + d_ll
+    ll_ptr0 = struct.unpack('<I', sim_lleg.uc.mem_read(ll_ptr_a, 4))[0]
+    _init_text_slots(sim_lleg)
+    sim_lleg.stubs[ma.TEXT_UTF16_FN] = lambda: sim_lleg._ret(0)
+    sim_lleg.call_thumb(int(minfo['functions']['cycle_row'], 16) + d_ll, r0=5, r1=1)
+    ll_ptr1 = struct.unpack('<I', sim_lleg.uc.mem_read(ll_ptr_a, 4))[0]
+    check('WL.CFG[9]=0 turns off legacy LUT.BIN at boot; selecting slot 1 falls back to LUT.BIN',
+          ll_ptr0 == 0 and ll_ptr1 != 0 and sim_lleg.uc.mem_read(ll_ptr1, 1)[0] == 0x55,
+          f'ptr0={ll_ptr0:#x} ptr1={ll_ptr1:#x}')
 
     print(f'\nALL {passed} MENU-MIN UNICORN SIMULATION TESTS PASSED!')
     return 0

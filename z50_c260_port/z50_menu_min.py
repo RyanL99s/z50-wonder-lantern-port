@@ -8,6 +8,7 @@ with live RAM updates and A:\\Z50\\WL.CFG (WLC2, 12 B) persistence:
   - Row 2: 星光     (关闭 / 1/15秒 / 1/8秒 / 1/4秒 -> star_mode_addr)
   - Row 3: 噪点     (关闭 / 1 / 2 / 3             -> grain_mode_addr)
   - Row 4: 柔焦     (关闭 / 1 / 2 / 3             -> soft_mode_addr)
+  - Row 5: 色彩滤镜 (关闭 / 1:负片 .. 8:夜景       -> lut_mode_addr + lut_ptr_addr via LUT01..08.BIN)
 
 Design & safety:
   - Route 1: runs purely inside SD-card Z50/WL.PATCH (NO reflash of EG163026.BIN).
@@ -55,7 +56,7 @@ SETUP_PAGE = 0x190                 # Stock Setup menu page index
 SETUP_PAGE_OBJ = 0xC183BBA0        # Stock page 0x190 RAM object
 SETUP_TAB_TERMINATOR = 0x307       # Index 98 in 0x1111A34C (99 entries x 16 B)
 ROOT_CONTROL_ID = 0x12CD           # Verified 0 occurrences in stock eg1630_026000.bi
-ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0, 0x12D1, 0x12D2)  # Private to ROOT_PAGE meta
+ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0, 0x12D1, 0x12D2, 0x12D3)  # Private to ROOT_PAGE meta
 SPARE_ICON_SET = 8                 # 0xEA1 x 6 (already in stock ICON_SETS @ 0x10655BA0)
 TAB_ICON = 0x254                   # Fallback icon ID stored at control +0 (matches Setup tab)
 
@@ -66,10 +67,10 @@ PAGE_GET_BHS = 0x104146A6
 ROUTE_STOCK = bytes.fromhex('2de9f04705000e4640f2a439')  # 12 B @ 0x10384326
 ROUTE_RESUME = 0x10384332
 
-# Native Z50 text slot IDs in 0xC201D9C8 (300 x 12 B table; high slots 280..290)
+# Native Z50 text slot IDs in 0xC201D9C8 (300 x 12 B table; high slots 280..292)
 TITLE_SLOT = 280
-LABEL_SLOTS = (281, 282, 283, 284, 285)
-VALUE_SLOTS = (286, 287, 288, 289, 290)
+LABEL_SLOTS = (281, 282, 283, 284, 285, 291)
+VALUE_SLOTS = (286, 287, 288, 289, 290, 292)
 TITLE_STR = '微光插件'
 TEXT_SLOTS_RAM = ma.TEXT_SLOTS_RAM  # 0xC201D9C8 (300 x 12 B table; [entry+4] is 0x33 B buffer ptr)
 UNICODE_STYLE = ma.UNICODE_STYLE    # 0x75 (117)
@@ -111,10 +112,17 @@ Z50_READ = 0x102E37B8
 Z50_CLOSE = 0x102E36D2
 Z50_FD_CLOSE = 0x1029247E
 Z50_FD_WRITE = 0x102924FA
+Z50_POOL_ALLOC = 0x10172348
+WL3L_MAGIC = 0x4C334C57
+WL3L_FILE_BYTES = 8 + 17 * 17 * 17 * 3
+LUT_SLOT_COUNT = 8
+LUT_ROW_IDX = 5
 
 CFG_PATH = b'A:\\Z50\\WL.CFG\0'
+LUT_LEGACY_PATH = b'A:\\Z50\\LUT.BIN\0'
+LUT_SLOT_PATHS = tuple(f'A:\\Z50\\LUT{i:02d}.BIN\0'.encode('ascii') for i in range(1, LUT_SLOT_COUNT + 1))
 CFG_MAGIC = 0x32434C57  # b'WLC2' little-endian
-CFG_SIZE = 12           # magic(4) + stamp(1) + rn(1) + star(1) + grain(1) + soft(1) + reserved(3)
+CFG_SIZE = 12           # magic(4) + stamp(1) + rn(1) + star(1) + grain(1) + soft(1) + lut(1) + reserved(2)
 
 MENU_OUT_DIR = ROOT / 'output' / 'z50_card_menu_test'
 
@@ -125,6 +133,7 @@ ROW_SPECS = (
     ('星光', ('关闭', '1/15秒', '1/8秒', '1/4秒'), 3),
     ('噪点', ('关闭', '1', '2', '3'), 3),
     ('柔焦', ('关闭', '1', '2', '3'), 3),
+    ('色彩滤镜', ('关闭', '1:负片', '2:正片', '3:人像', '4:暖调', '5:电影', '6:黑白', '7:冷调', '8:夜景'), LUT_SLOT_COUNT),
 )
 ROW_COUNT = len(ROW_SPECS)
 
@@ -217,30 +226,36 @@ def add_menu_min(plan, info: dict) -> dict:
     star_addr = int(info['starlight']['mode_word'], 16)
     grain_addr = int(info['film_grain']['mode_word'], 16)
     soft_addr = int(info['soft_focus']['mode_word'], 16)
+    lut_mode_addr = int(info['photo_lut']['lut_mode_word'], 16)
+    lut_ptr_addr = int(info['photo_lut']['lut_ptr_word'], 16)
 
     # --- 1. Persistent state cells & UTF-16LE string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
     cfg_loaded_cell = plan.alloc(bytes(4))         # u32: 0=untried/missing at boot, 1=loaded or edited, 2=retried once on MENU open (missing)
     save_ok_cell = plan.alloc(struct.pack('<I', 1))# u32: result of most recent save_cfg (1=ok, 0=fail)
     cfg_dirty_cell = plan.alloc(bytes(4))          # u32: 1 if last save_cfg failed and should retry on EV_MENU_BACK
+    lut_buf_cell = plan.alloc(bytes(4))            # u32: cached single 14,747 B pool buffer (reused across slots 1..8)
     cfg_path_ptr = plan.alloc(CFG_PATH)
+    lut_legacy_ptr = plan.alloc(LUT_LEGACY_PATH)
+    lut_slot_ptrs = [plan.alloc(p) for p in LUT_SLOT_PATHS]
+    lut_slot_ptrs_tbl = plan.alloc(struct.pack(f'<{LUT_SLOT_COUNT}I', *lut_slot_ptrs))
     title_str_ptr = plan.alloc(_utf16_z(TITLE_STR))
     row_labels = [plan.alloc(_utf16_z(lbl)) for lbl, _, _ in ROW_SPECS]
     row_values = [
         [plan.alloc(_utf16_z(v)) for v in vals]
         for _, vals, _ in ROW_SPECS
     ]
-    # Pack value pointer tables (padded to 4 entries each for simple indexing)
-    val_ptrs = []
-    for vlist in row_values:
-        padded = list(vlist) + [vlist[0]] * (4 - len(vlist))
-        val_ptrs.append(plan.alloc(struct.pack('<4I', *padded)))
+    # Pack value pointer tables (exact length max+1; format_row clamps index <= mode_max_tbl[row])
+    val_ptrs = [
+        plan.alloc(struct.pack(f'<{len(vlist)}I', *vlist))
+        for vlist in row_values
+    ]
     label_ptrs_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}I', *row_labels))
     val_tbl_ptrs = plan.alloc(struct.pack(f'<{ROW_COUNT}I', *val_ptrs))
     mode_addrs_tbl = plan.alloc(struct.pack(
-        f'<{ROW_COUNT}I', stamp_addr, rn_addr, star_addr, grain_addr, soft_addr
+        f'<{ROW_COUNT}I', stamp_addr, rn_addr, star_addr, grain_addr, soft_addr, lut_mode_addr
     ))
-    mode_max_tbl = plan.alloc(struct.pack('<8B', 2, 3, 3, 3, 3, 0, 0, 0))  # inclusive max per row
+    mode_max_tbl = plan.alloc(struct.pack('<8B', 2, 3, 3, 3, 3, LUT_SLOT_COUNT, 0, 0))  # inclusive max per row
     label_slot_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}H2x', *LABEL_SLOTS))
     value_slot_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}H2x', *VALUE_SLOTS))
 
@@ -300,15 +315,16 @@ def add_menu_min(plan, info: dict) -> dict:
     ))
 
     # Reserve code stubs (NO ROW_RENDER hook — root_cb[0] binds ROOT_PAGE widgets to UTF-16 kind 3!)
-    load_cfg = plan.alloc(bytes(352))
-    save_cfg = plan.alloc(bytes(288))
+    load_lut_slot = plan.alloc(bytes(416))
+    load_cfg = plan.alloc(bytes(384))
+    save_cfg = plan.alloc(bytes(320))
     put_u16 = plan.alloc(bytes(64))
     bind_widget = plan.alloc(bytes(80))
     bind_root_widgets = plan.alloc(bytes(192))
     root_cb0_wrap = plan.alloc(bytes(64))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
-    cycle_row = plan.alloc(bytes(224))
+    cycle_row = plan.alloc(bytes(256))
     format_row = plan.alloc(bytes(112))
     open_root = plan.alloc(bytes(192))
     page_get_stub = plan.alloc(bytes(64))
@@ -319,6 +335,65 @@ def add_menu_min(plan, info: dict) -> dict:
     # Patch ROOT_PAGE cb[0] to point to root_cb0_wrap | 1 (stock 0x1041C4B2/0x1041C480/0x1041C35C).
     struct.pack_into('<I', root_cb_bytes, 0, root_cb0_wrap | 1)
     plan.put(root_cb, bytes(root_cb_bytes))
+
+    # --- 3b. load_lut_slot(r0=slot 0..8) -> r0 = 1 if loaded, 0 if off/missing/invalid ---
+    # Reuses ONE 14,747 B pool buffer (cached in lut_buf_cell, also adopting any legacy LUT.BIN
+    # buffer loaded by base init[0]). Slot 1 falls back to legacy A:\Z50\LUT.BIN if LUT01.BIN is absent.
+    # AAPCS: push {r4-r7, lr} (20 B) + sub sp, #68 = 88 B (8-byte aligned).
+    plan.put(load_lut_slot, assemble(f'''
+        push {{r4-r7, lr}}; sub sp, #68;
+        mov r7, r0;
+        {constant("r4", lut_buf_cell)} ldr r5, [r4];
+        cmp r5, #0; bne ll_buf_ok;
+        {constant("r0", lut_ptr_addr)} ldr r0, [r0]; cmp r0, #0; beq ll_buf_ok;
+        subs r5, r0, #8; str r5, [r4];
+        ll_buf_ok:
+        cmp r7, #0; beq ll_off;
+        cmp r7, #{LUT_SLOT_COUNT}; bhi ll_off;
+        subs r1, r7, #1;
+        {constant("r2", lut_slot_ptrs_tbl)} ldr r6, [r2, r1, lsl #2];
+        mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; mov r1, r6; {_n(Z50_SET_PATH)}
+        mov r0, sp; movs r1, #0; movs r2, #0; {_n(Z50_OPEN)}
+        {constant("r1", Z50_FS_OK)} cmp r0, r1; beq ll_open_ok;
+        ldr r0, [sp, #8]; cmp r0, #0; blt ll_try_leg;
+        mov r0, sp; {_n(Z50_CLOSE)}
+        ll_try_leg:
+        cmp r7, #1; bne ll_off;
+        mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
+        mov r0, sp; {constant("r1", lut_legacy_ptr)} {_n(Z50_SET_PATH)}
+        mov r0, sp; movs r1, #0; movs r2, #0; {_n(Z50_OPEN)}
+        {constant("r1", Z50_FS_OK)} cmp r0, r1; beq ll_open_ok;
+        ldr r0, [sp, #8]; cmp r0, #0; blt ll_off;
+        mov r0, sp; {_n(Z50_CLOSE)} b ll_off;
+        ll_open_ok:
+        {constant("r4", lut_buf_cell)} ldr r5, [r4];
+        cmp r5, #0; bne ll_rd_init;
+        {constant("r0", WL3L_FILE_BYTES)} movs r1, #0; {_n(Z50_POOL_ALLOC)}
+        cmp r0, #0; beq ll_close_off;
+        mov r5, r0; str r5, [r4];
+        ll_rd_init:
+        movs r6, #0;
+        ll_rd:
+        mov r0, sp; adds r1, r5, r6;
+        {constant("r2", WL3L_FILE_BYTES)} cmp r6, r2; bhs ll_hdr; subs r2, r2, r6;
+        add r3, sp, #48; movs r7, #0; str r7, [r3];
+        {_n(Z50_READ)} {constant("r1", Z50_FS_OK)} cmp r0, r1; bne ll_close_off;
+        ldr r0, [sp, #48]; cmp r0, #0; beq ll_close_off;
+        adds r6, r6, r0; b ll_rd;
+        ll_hdr:
+        mov r0, sp; {_n(Z50_CLOSE)}
+        ldr r0, [r5, #0]; {constant("r1", WL3L_MAGIC)} cmp r0, r1; bne ll_off;
+        ldrh r0, [r5, #4]; cmp r0, #17; bne ll_off;
+        adds r0, r5, #8; {constant("r1", lut_ptr_addr)} str r0, [r1];
+        movs r0, #1; b ll_ret;
+        ll_close_off:
+        mov r0, sp; {_n(Z50_CLOSE)}
+        ll_off:
+        {constant("r1", lut_ptr_addr)} movs r0, #0; str r0, [r1];
+        ll_ret:
+        add sp, #68; pop {{r4-r7, pc}};
+    ''', load_lut_slot, 416))
 
     # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
     # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
@@ -342,10 +417,13 @@ def add_menu_min(plan, info: dict) -> dict:
         lc_r1: ldrb r0, [sp, #57]; cmp r0, #3; bhi lc_r2; {constant("r4", rn_addr)} str r0, [r4];
         lc_r2: ldrb r0, [sp, #58]; cmp r0, #3; bhi lc_r3; {constant("r4", star_addr)} str r0, [r4];
         lc_r3: ldrb r0, [sp, #59]; cmp r0, #3; bhi lc_r4; {constant("r4", grain_addr)} str r0, [r4];
-        lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_mark; {constant("r4", soft_addr)} str r0, [r4];
+        lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_r5; {constant("r4", soft_addr)} str r0, [r4];
+        lc_r5: ldrb r0, [sp, #61]; cmp r0, #{LUT_SLOT_COUNT}; bhi lc_mark;
+        {constant("r4", lut_mode_addr)} str r0, [r4];
+        {constant("r12", load_lut_slot | 1)} blx r12;
         lc_mark: {constant("r4", cfg_loaded_cell)} movs r0, #1; str r0, [r4];
         lc_done: movs r0, #1; add sp, #72; pop {{r4-r6, pc}};
-    ''', load_cfg, 352))
+    ''', load_cfg, 384))
 
     # save_cfg() -> r0 = 1 on success, 0 on failure
     # AAPCS: push {r4-r6, lr} (16 B) + sub sp, #72 = 88 B (8-byte aligned).
@@ -357,7 +435,8 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r4", star_addr)} ldr r0, [r4]; strb r0, [sp, #58];
         {constant("r4", grain_addr)} ldr r0, [r4]; strb r0, [sp, #59];
         {constant("r4", soft_addr)} ldr r0, [r4]; strb r0, [sp, #60];
-        movs r0, #0; strb r0, [sp, #61]; strh r0, [sp, #62];
+        {constant("r4", lut_mode_addr)} ldr r0, [r4]; strb r0, [sp, #61];
+        movs r0, #0; strh r0, [sp, #62];
         mov r0, sp; movs r1, #48; {_n(Z50_MEMSET)} mvn r0, #0; str r0, [sp, #8];
         mov r0, sp; {constant("r1", cfg_path_ptr)} {_n(Z50_SET_PATH)}
         mov r0, sp; {constant("r1", Z50_FS_CREATE)} movs r2, #0; {_n(Z50_OPEN)}
@@ -373,7 +452,7 @@ def add_menu_min(plan, info: dict) -> dict:
         sc_fail: ldr r0, [sp, #8]; cmp r0, #0; blt sc_zero; {_n(Z50_FD_CLOSE)}
         sc_zero: movs r0, #0;
         sc_ret: add sp, #72; pop {{r4-r6, pc}};
-    ''', save_cfg, 288))
+    ''', save_cfg, 320))
 
     # --- 5. Row helpers: cycle_row, format_row, refresh_row, refresh_all ---
     # format_row(r0=row) -> r0=label_cstr, r1=value_cstr, r2=cur_val (0 if out of range)
@@ -521,6 +600,9 @@ def add_menu_min(plan, info: dict) -> dict:
         cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
         cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
         cr_store: str r0, [r6]; mov r4, r0;
+        cmp r7, #{LUT_ROW_IDX}; bne cr_no_lut;
+        {constant("r12", load_lut_slot | 1)} blx r12;
+        cr_no_lut:
         {constant("r2", cfg_loaded_cell)} movs r0, #1; str r0, [r2];
         mov r0, r7; {constant("r12", refresh_row | 1)} blx r12;
         {constant("r12", save_cfg | 1)} blx r12;
@@ -528,7 +610,7 @@ def add_menu_min(plan, info: dict) -> dict:
         rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
         mov r0, r4; pop {{r4-r8, pc}};
         cr_bad: movs r0, #0; pop {{r4-r8, pc}};
-    ''', cycle_row, 224))
+    ''', cycle_row, 256))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
@@ -750,6 +832,7 @@ def add_menu_min(plan, info: dict) -> dict:
             setup_cb0=hex(setup_cb0),
         ),
         functions=dict(
+            load_lut_slot=hex(load_lut_slot),
             load_cfg=hex(load_cfg),
             save_cfg=hex(save_cfg),
             put_u16=hex(put_u16),
@@ -780,7 +863,9 @@ def add_menu_min(plan, info: dict) -> dict:
             ui_post_draw=hex(UI_POST_DRAW),
         ),
         rows=[lbl for lbl, _, _ in ROW_SPECS],
-        mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr), hex(grain_addr), hex(soft_addr)],
+        mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr), hex(grain_addr), hex(soft_addr), hex(lut_mode_addr)],
+        lut_ptr_word=hex(lut_ptr_addr),
+        lut_buf_cell=hex(lut_buf_cell),
         new_geometry=hex(new_geometry),
         new_controls=hex(new_controls),
         new_dispatch=hex(new_dispatch),
