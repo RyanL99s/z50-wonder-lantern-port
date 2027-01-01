@@ -52,11 +52,15 @@ import z50_menu_anchors as ma  # noqa: E402
 STAY_DEST = 0x3A4                  # Verified in ROUTE_FN (0x1038432E: movw sb, #0x3a4)
 BACK_DEST = 0x3A5                  # Verified in 0x190 row 0 [5] ev=0x249 (back to tab bar; Z30 was 0x3BC)
 ROOT_PAGE = 0x3B0                  # Free index strictly above group-2 max (0x3A3), STAY (0x3A4), BACK (0x3A5)
+PICKER_PAGE = 0x3B1                # Z30-style shared choice picker subpage (2..9 choices, '*' mark, scroll)
+PICKER_MAX_CHOICES = 9             # Covers 色彩滤镜 (关闭 + 1..8)
+PICKER_VIS_MAX = 8                 # Max rows visible on screen (8 x 52px)
 SETUP_PAGE = 0x190                 # Stock Setup menu page index
 SETUP_PAGE_OBJ = 0xC183BBA0        # Stock page 0x190 RAM object
 SETUP_TAB_TERMINATOR = 0x307       # Index 98 in 0x1111A34C (99 entries x 16 B)
 ROOT_CONTROL_ID = 0x12CD           # Verified 0 occurrences in stock eg1630_026000.bi
 ROW_CONTROL_IDS = (0x12CE, 0x12CF, 0x12D0, 0x12D1, 0x12D2, 0x12D3)  # Private to ROOT_PAGE meta
+PICKER_CONTROL_IDS = tuple(0x12D4 + i for i in range(PICKER_MAX_CHOICES))  # Private to PICKER_PAGE meta
 SPARE_ICON_SET = 8                 # 0xEA1 x 6 (already in stock ICON_SETS @ 0x10655BA0)
 TAB_ICON = 0x254                   # Fallback icon ID stored at control +0 (matches Setup tab)
 
@@ -67,11 +71,16 @@ PAGE_GET_BHS = 0x104146A6
 ROUTE_STOCK = bytes.fromhex('2de9f04705000e4640f2a439')  # 12 B @ 0x10384326
 ROUTE_RESUME = 0x10384332
 
-# Native Z50 text slot IDs in 0xC201D9C8 (300 x 12 B table; high slots 280..292)
+# Native Z50 text slot IDs in 0xC201D9C8 (300 x 12 B table; root=280..292, picker=263..279)
 TITLE_SLOT = 280
 LABEL_SLOTS = (281, 282, 283, 284, 285, 291)
 VALUE_SLOTS = (286, 287, 288, 289, 290, 292)
+PICKER_TITLE_SLOT = 263
+PICKER_LABEL_SLOTS = tuple(264 + i for i in range(PICKER_VIS_MAX))  # 264..271
+PICKER_MARK_SLOTS = tuple(272 + i for i in range(PICKER_VIS_MAX))   # 272..279
 TITLE_STR = '微光插件'
+MARK_STR = '*'
+EMPTY_STR = ''
 TEXT_SLOTS_RAM = ma.TEXT_SLOTS_RAM  # 0xC201D9C8 (300 x 12 B table; [entry+4] is 0x33 B buffer ptr)
 UNICODE_STYLE = ma.UNICODE_STYLE    # 0x75 (117)
 HANS_FONT = ma.HANS_FONT            # 2 (0x106F4123, 847 glyphs, zh-Hans)
@@ -217,7 +226,7 @@ def add_menu_min(plan, info: dict) -> dict:
     """Attach the minimal v1 8th-tab Simplified Chinese (Route 1) menu to an assembled Z50 card plan."""
     im = plan.image
     _verify_stock_menu_sites(im)
-    all_ui_strings = [TITLE_STR] + [lbl for lbl, _, _ in ROW_SPECS] + [
+    all_ui_strings = [TITLE_STR, MARK_STR, EMPTY_STR] + [lbl for lbl, _, _ in ROW_SPECS] + [
         v for _, vals, _ in ROW_SPECS for v in vals
     ]
     font2_glyph_count = _verify_font_glyphs(im, all_ui_strings, HANS_FONT)
@@ -251,6 +260,8 @@ def add_menu_min(plan, info: dict) -> dict:
     lut_slot_ptrs = [plan.alloc(p) for p in LUT_SLOT_PATHS]
     lut_slot_ptrs_tbl = plan.alloc(struct.pack(f'<{LUT_SLOT_COUNT}I', *lut_slot_ptrs))
     title_str_ptr = plan.alloc(_utf16_z(TITLE_STR))
+    mark_str_ptr = plan.alloc(_utf16_z(MARK_STR))
+    empty_str_ptr = plan.alloc(_utf16_z(EMPTY_STR))
     row_labels = [plan.alloc(_utf16_z(lbl)) for lbl, _, _ in ROW_SPECS]
     row_values = [
         [plan.alloc(_utf16_z(v)) for v in vals]
@@ -269,6 +280,10 @@ def add_menu_min(plan, info: dict) -> dict:
     mode_max_tbl = plan.alloc(struct.pack('<8B', 2, 3, 3, 3, 3, LUT_SLOT_COUNT, 0, 0))  # inclusive max per row
     label_slot_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}H2x', *LABEL_SLOTS))
     value_slot_tbl = plan.alloc(struct.pack(f'<{ROW_COUNT}H2x', *VALUE_SLOTS))
+    picker_lbl_slot_tbl = plan.alloc(struct.pack(f'<{PICKER_VIS_MAX}H', *PICKER_LABEL_SLOTS))
+    picker_mrk_slot_tbl = plan.alloc(struct.pack(f'<{PICKER_VIS_MAX}H', *PICKER_MARK_SLOTS))
+    picker_cids_tbl = plan.alloc(struct.pack(f'<{PICKER_MAX_CHOICES}I', *PICKER_CONTROL_IDS))
+    picker_state = plan.alloc(bytes(16))  # [0]=row, [4]=count, [8]=current, [12]=last_scroll
 
     # Optional RAM snapshot of last refreshed row text pointers (for debugging & Unicorn inspection)
     render_state = plan.alloc(bytes(16))  # [last_row, last_label_ptr, last_val_ptr, last_val_idx]
@@ -325,7 +340,42 @@ def add_menu_min(plan, info: dict) -> dict:
         '<11I', (ROOT_PAGE << 16) | 2, ma.TAB_BAR_RAM, 0, 0, root_cb, 0, 0, 0, 0, 0, root_meta
     ))
 
-    # Reserve code stubs (NO ROW_RENDER hook — root_cb[0] binds ROOT_PAGE widgets to UTF-16 kind 3!)
+    # --- 2b. Build shared Z30-style PICKER_PAGE (0x3B1) object, callbacks, dynamic geom/meta ---
+    picker_cb_bytes = bytearray(im.read(setup_cb_rom, 20))
+    picker_cb = plan.alloc(bytes(picker_cb_bytes))
+    picker_layout_bytes = bytearray(im.read(setup_layout_rom, 32))
+    struct.pack_into('<I', picker_layout_bytes, 0, PICKER_TITLE_SLOT)
+    picker_layout = plan.alloc(bytes(picker_layout_bytes))
+    picker_boxes = plan.alloc(struct.pack(
+        f'<{PICKER_VIS_MAX * 4}h',
+        *[v for i in range(PICKER_VIS_MAX) for v in (72, 62 + i * 52, 702, 110 + i * 52)],
+    ))
+    picker_labels_g = plan.alloc(struct.pack(
+        f'<{PICKER_VIS_MAX * 4}h',
+        *[v for i in range(PICKER_VIS_MAX) for v in (78, 66 + i * 52, 600, 106 + i * 52)],
+    ))
+    picker_marks_g = plan.alloc(struct.pack(
+        f'<{PICKER_VIS_MAX * 4}h',
+        *[v for i in range(PICKER_VIS_MAX) for v in (620, 62 + i * 52, 702, 110 + i * 52)],
+    ))
+    picker_geom_tpl = plan.alloc(struct.pack('<4I', PICKER_VIS_MAX, picker_boxes, picker_labels_g, picker_marks_g))
+    picker_geom_copy = plan.alloc(bytes(16))
+    picker_ctrls = bytearray()
+    for i, cid in enumerate(PICKER_CONTROL_IDS):
+        si = i & (PICKER_VIS_MAX - 1)
+        picker_ctrls.extend(struct.pack('<7I', PICKER_LABEL_SLOTS[si], 0xFFFF, 0xFFFF, 0, ROW_CTRL_FLAGS, PICKER_MARK_SLOTS[si], cid))
+    picker_ctrls_addr = plan.alloc(bytes(picker_ctrls))
+    picker_dispatch = plan.alloc(struct.pack(f'<{PICKER_MAX_CHOICES}I', *([root_ev_tbl] * PICKER_MAX_CHOICES)))
+    picker_meta_tpl = plan.alloc(struct.pack(
+        '<7I', 0x1002, picker_geom_tpl, picker_layout, picker_ctrls_addr, picker_dispatch,
+        (PICKER_VIS_MAX << 16) | PICKER_MAX_CHOICES, 0
+    ))
+    picker_meta_copy = plan.alloc(bytes(28))
+    picker_page_obj = plan.alloc(struct.pack(
+        '<11I', (PICKER_PAGE << 16) | 2, root_page_obj, 0, 0, picker_cb, 0, 0, 0, 0, 0, picker_meta_copy
+    ))
+
+    # Reserve code stubs (NO ROW_RENDER hook — root_cb[0] & picker_cb[0] bind widgets to UTF-16 kind 3!)
     load_lut_slot = plan.alloc(bytes(768))
     lut_keepalive = plan.alloc(bytes(128))
     load_cfg = plan.alloc(bytes(384))
@@ -334,19 +384,27 @@ def add_menu_min(plan, info: dict) -> dict:
     bind_widget = plan.alloc(bytes(80))
     bind_root_widgets = plan.alloc(bytes(192))
     root_cb0_wrap = plan.alloc(bytes(64))
+    picker_refresh = plan.alloc(bytes(320))
+    picker_bind_widgets = plan.alloc(bytes(192))
+    picker_cb0_wrap = plan.alloc(bytes(64))
+    picker_open = plan.alloc(bytes(320))
+    picker_close = plan.alloc(bytes(96))
+    set_row_value = plan.alloc(bytes(256))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
-    cycle_row = plan.alloc(bytes(256))
+    cycle_row = plan.alloc(bytes(160))
     format_row = plan.alloc(bytes(112))
     open_root = plan.alloc(bytes(192))
-    page_get_stub = plan.alloc(bytes(64))
-    route_stub = plan.alloc(bytes(320))
+    page_get_stub = plan.alloc(bytes(80))
+    route_stub = plan.alloc(bytes(512))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(192))
     restore_wrap = plan.alloc(bytes(48))
-    # Patch ROOT_PAGE cb[0] to point to root_cb0_wrap | 1 (stock 0x1041C4B2/0x1041C480/0x1041C35C).
+    # Patch ROOT_PAGE cb[0] & PICKER_PAGE cb[0] (stock 0x1041C4B2/0x1041C480/0x1041C35C).
     struct.pack_into('<I', root_cb_bytes, 0, root_cb0_wrap | 1)
     plan.put(root_cb, bytes(root_cb_bytes))
+    struct.pack_into('<I', picker_cb_bytes, 0, picker_cb0_wrap | 1)
+    plan.put(picker_cb, bytes(picker_cb_bytes))
 
     # --- 3b. load_lut_slot(r0=slot 0..8) -> r0 = 1 if loaded, 0 if off/missing/invalid/OOM ---
     # Reuses ONE 14,747 B WL3L buffer (lut_buf_cell) and ONE 131,072 B 32^3 delta-YUV buffer
@@ -678,41 +736,197 @@ def add_menu_min(plan, info: dict) -> dict:
         ra_end: pop {{r4, pc}};
     ''', refresh_all, 128))
 
-    # cycle_row(r0=row, r1=delta) updates live mode word mod (max+1), marks cfg_loaded=1, refreshes text slot, persists WL.CFG.
-    # Records save_cfg() status in save_ok_cell; sets cfg_dirty_cell=1 if write failed so EV_MENU_BACK retries.
-    # AAPCS: push {r4-r8, lr} = 24 B (8-byte aligned).
-    plan.put(cycle_row, assemble(f'''
-        push {{r4-r8, lr}};
-        cmp r0, #{ROW_COUNT}; bhs cr_bad;
-        mov r4, r0; mov r5, r1; mov r7, r0;
-        {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
-        {constant("r2", mode_max_tbl)} ldrb r3, [r2, r4]; adds r3, r3, #1;
-        ldr r0, [r6];
-        adds r0, r0, r5;
-        cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
-        cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
-        cr_store: str r0, [r6]; mov r4, r0;
-        cmp r7, #1; bne cr_no_rn;
+    # set_row_value(r0=row, r1=new_val) -> writes live mode word (clamped 0..max),
+    # applies red-night / photo-lut side effects, marks cfg_loaded=1, refreshes root row, persists WL.CFG.
+    # AAPCS: push {r4-r7, lr} = 20 B -> add sub sp, #4 = 24 B (8-byte aligned).
+    plan.put(set_row_value, assemble(f'''
+        push {{r4-r7, lr}}; sub sp, #4;
+        cmp r0, #{ROW_COUNT}; bhs sv_bad;
+        mov r7, r0;
+        {constant("r2", mode_max_tbl)} ldrb r3, [r2, r7];
+        cmp r1, r3; it hi; movhi r1, #0;
+        mov r4, r1;
+        {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r7, lsl #2];
+        str r4, [r6];
+        cmp r7, #1; bne sv_no_rn;
         {constant("r2", rn_applied_addr)} movs r1, #0; str r1, [r2];
+        mov r0, r4;
         {constant("r12", rn_apply_fn | 1)} blx r12;
         {constant("r2", rn_applied_addr)} str r0, [r2];
-        cr_no_rn:
-        cmp r7, #{LUT_ROW_IDX}; bne cr_no_lut;
+        sv_no_rn:
+        cmp r7, #{LUT_ROW_IDX}; bne sv_no_lut;
+        mov r0, r4;
         {constant("r12", load_lut_slot | 1)} blx r12;
         {constant("r2", lut_retry_cell)}
-        cmp r4, #0; beq cr_lut_clr;
-        cmp r0, #1; beq cr_lut_clr;
-        movs r0, #5; str r0, [r2, #0]; movs r0, #0; str r0, [r2, #4]; b cr_no_lut;
-        cr_lut_clr: movs r0, #0; str r0, [r2, #0]; str r0, [r2, #4];
-        cr_no_lut:
+        cmp r4, #0; beq sv_lut_clr;
+        cmp r0, #1; beq sv_lut_clr;
+        movs r0, #5; str r0, [r2, #0]; movs r0, #0; str r0, [r2, #4]; b sv_no_lut;
+        sv_lut_clr: movs r0, #0; str r0, [r2, #0]; str r0, [r2, #4];
+        sv_no_lut:
         {constant("r2", cfg_loaded_cell)} movs r0, #1; str r0, [r2];
         mov r0, r7; {constant("r12", refresh_row | 1)} blx r12;
         {constant("r12", save_cfg | 1)} blx r12;
         {constant("r2", save_ok_cell)} str r0, [r2];
         rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
-        mov r0, r4; pop {{r4-r8, pc}};
-        cr_bad: movs r0, #0; pop {{r4-r8, pc}};
-    ''', cycle_row, 256))
+        mov r0, r4; add sp, #4; pop {{r4-r7, pc}};
+        sv_bad: movs r0, #0; add sp, #4; pop {{r4-r7, pc}};
+    ''', set_row_value, 256))
+
+    # cycle_row(r0=row, r1=delta): wraps mod (max+1) and delegates to set_row_value.
+    # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
+    plan.put(cycle_row, assemble(f'''
+        push {{r4-r6, lr}};
+        cmp r0, #{ROW_COUNT}; bhs cr_bad;
+        mov r4, r0; mov r5, r1;
+        {constant("r2", mode_addrs_tbl)} ldr r6, [r2, r4, lsl #2];
+        {constant("r2", mode_max_tbl)} ldrb r3, [r2, r4]; adds r3, r3, #1;
+        ldr r0, [r6];
+        adds r0, r0, r5;
+        cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
+        cr_hi: cmp r0, r3; blt cr_go; subs r0, r0, r3; b cr_hi;
+        cr_go: mov r1, r0; mov r0, r4;
+        {constant("r12", set_row_value | 1)} blx r12;
+        pop {{r4-r6, pc}};
+        cr_bad: movs r0, #0; pop {{r4-r6, pc}};
+    ''', cycle_row, 160))
+
+    # --- 5b. Z30-style shared choice picker helpers ---
+    # picker_refresh(): writes title slot 263 + visible 8 label/mark slots (264..279) with '*' on current.
+    # AAPCS: push {r4-r11, lr} = 36 B -> sub sp, #4 = 40 B (8-byte aligned).
+    plan.put(picker_refresh, assemble(f'''
+        push {{r4-r11, lr}}; sub sp, #4;
+        {constant("r0", TEXT_SLOTS_RAM)} ldr.w r0, [r0, #{PICKER_TITLE_SLOT * 12 + 4}];
+        cmp r0, #0; beq pr_done;
+        {constant("r4", picker_state)}
+        ldr r5, [r4, #0]; cmp r5, #{ROW_COUNT}; bhs pr_done;
+        ldr r6, [r4, #4];
+        ldr r7, [r4, #8];
+        {constant("r0", label_ptrs_tbl)} ldr r0, [r0, r5, lsl #2];
+        {constant("r1", PICKER_TITLE_SLOT)}
+        {constant("r12", put_u16 | 1)} blx r12;
+        {constant("r0", val_tbl_ptrs)} ldr r8, [r0, r5, lsl #2];
+        {constant("r0", picker_page_obj)} ldrh r9, [r0, #0x18];
+        str r9, [r4, #12];
+        movs r10, #0;
+        pr_loop:
+        cmp r10, #{PICKER_VIS_MAX}; bhs pr_done;
+        add r11, r9, r10;
+        cmp r11, r6; bhs pr_empty;
+        ldr r0, [r8, r11, lsl #2];
+        {constant("r1", picker_lbl_slot_tbl)} ldrh r1, [r1, r10, lsl #1];
+        {constant("r12", put_u16 | 1)} blx r12;
+        {constant("r0", empty_str_ptr)}
+        cmp r11, r7; bne pr_mrk;
+        {constant("r0", mark_str_ptr)}
+        pr_mrk:
+        {constant("r1", picker_mrk_slot_tbl)} ldrh r1, [r1, r10, lsl #1];
+        {constant("r12", put_u16 | 1)} blx r12;
+        adds r10, r10, #1; b pr_loop;
+        pr_empty:
+        {constant("r0", empty_str_ptr)}
+        {constant("r1", picker_lbl_slot_tbl)} ldrh r1, [r1, r10, lsl #1];
+        {constant("r12", put_u16 | 1)} blx r12;
+        {constant("r0", empty_str_ptr)}
+        {constant("r1", picker_mrk_slot_tbl)} ldrh r1, [r1, r10, lsl #1];
+        {constant("r12", put_u16 | 1)} blx r12;
+        adds r10, r10, #1; b pr_loop;
+        pr_done: add sp, #4; pop {{r4-r11, pc}};
+    ''', picker_refresh, 320))
+
+    # picker_bind_widgets(r0=picker_page_obj): bind title + visible labels/marks to UTF-16 kind 3 via kind 0.
+    # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
+    plan.put(picker_bind_widgets, assemble(f'''
+        push {{r4-r6, lr}};
+        movs r4, r0; beq pb_done;
+        ldr r1, [r4, #12]; cmp r1, #0; beq pb_rows;
+        {constant("r0", TITLE_WIDGET_ID)}
+        {constant("r12", ma.WIDGET_FIND | 1)} blx r12;
+        {constant("r1", PICKER_TITLE_SLOT)}
+        {constant("r12", bind_widget | 1)} blx r12;
+        pb_rows:
+        ldr r5, [r4, #36]; cmp r5, #0; beq pb_done;
+        ldr r0, [r5, #8]; cmp r0, #0; beq pb_vals;
+        movs r6, #0;
+        pb_lloop:
+        cmp r6, #{PICKER_VIS_MAX}; bhs pb_vals;
+        mov r0, r5; movs r1, #1; mov r2, r6;
+        {constant("r12", ma.WIDGET_LAYER_GET | 1)} blx r12;
+        {constant("r1", picker_lbl_slot_tbl)} ldrh r1, [r1, r6, lsl #1];
+        {constant("r12", bind_widget | 1)} blx r12;
+        adds r6, r6, #1; b pb_lloop;
+        pb_vals:
+        ldr r0, [r5, #12]; cmp r0, #0; beq pb_done;
+        movs r6, #0;
+        pb_vloop:
+        cmp r6, #{PICKER_VIS_MAX}; bhs pb_done;
+        mov r0, r5; mov r1, r6; movs r2, #0;
+        {constant("r12", ma.WIDGET_VALUE_GET | 1)} blx r12;
+        {constant("r1", picker_mrk_slot_tbl)} ldrh r1, [r1, r6, lsl #1];
+        {constant("r12", bind_widget | 1)} blx r12;
+        adds r6, r6, #1; b pb_vloop;
+        pb_done: pop {{r4-r6, pc}};
+    ''', picker_bind_widgets, 192))
+
+    # picker_cb0_wrap(r0=page_obj): calls setup_cb0, preserves r0, refreshes picker slots & binds widgets.
+    plan.put(picker_cb0_wrap, assemble(f'''
+        push {{r4-r6, lr}};
+        mov r4, r0;
+        {constant("r12", setup_cb0 | 1)} blx r12;
+        mov r5, r0;
+        {constant("r0", picker_page_obj)} cmp r4, r0; bne pc_done;
+        {constant("r12", picker_refresh | 1)} blx r12;
+        mov r0, r4; {constant("r12", picker_bind_widgets | 1)} blx r12;
+        pc_done: mov r0, r5; pop {{r4-r6, pc}};
+    ''', picker_cb0_wrap, 64))
+
+    # picker_open(r0=row): initializes dynamic meta/geom copy for row's option count,
+    # opens picker on the screen holding current choice, refreshes slots, redraws & focuses current.
+    # AAPCS: push {r4-r8, lr} = 24 B (8-byte aligned).
+    plan.put(picker_open, assemble(f'''
+        push {{r4-r8, lr}};
+        cmp r0, #{ROW_COUNT}; bhs po_done;
+        mov r4, r0;
+        {constant("r1", mode_max_tbl)} ldrb r5, [r1, r4]; adds r5, r5, #1;
+        {constant("r1", mode_addrs_tbl)} ldr r1, [r1, r4, lsl #2]; ldr r6, [r1];
+        cmp r6, r5; it hs; movhs r6, #0;
+        // Copy 28 B meta template -> picker_meta_copy, 16 B geom template -> picker_geom_copy
+        {constant("r1", picker_meta_tpl)} {constant("r2", picker_meta_copy)} movs r3, #0;
+        po_m: ldr r0, [r1, r3]; str r0, [r2, r3]; adds r3, #4; cmp r3, #28; blo po_m;
+        {constant("r1", picker_geom_tpl)} {constant("r7", picker_geom_copy)} movs r3, #0;
+        po_g: ldr r0, [r1, r3]; str r0, [r7, r3]; adds r3, #4; cmp r3, #16; blo po_g;
+        str r7, [r2, #4];
+        mov r0, r5; cmp r0, #{PICKER_VIS_MAX}; it hi; movhi r0, #{PICKER_VIS_MAX};
+        str r0, [r7, #0];
+        orr r0, r5, r0, lsl #16; str r0, [r2, #20];
+        // Position scroll/screen cursor on current choice
+        {constant("r8", picker_page_obj)}
+        bic r1, r6, #{PICKER_VIS_MAX - 1};
+        strh r1, [r8, #0x18];
+        subs r0, r6, r1; strh r0, [r8, #0x16];
+        {constant("r0", picker_state)}
+        str r4, [r0, #0]; str r5, [r0, #4]; str r6, [r0, #8]; str r1, [r0, #12];
+        {constant("r12", picker_refresh | 1)} blx r12;
+        movs r0, #2; {constant("r1", PICKER_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        mov r0, r8; {constant("r1", picker_cids_tbl)} ldr r1, [r1, r6, lsl #2];
+        {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
+        po_done: pop {{r4-r8, pc}};
+    ''', picker_open, 320))
+
+    # picker_close(): refreshes parent row on ROOT_PAGE, redraws ROOT_PAGE & restores focus.
+    # AAPCS: push {r4-r5, lr} = 12 B -> push {r4-r6, lr} = 16 B (8-byte aligned).
+    plan.put(picker_close, assemble(f'''
+        push {{r4-r6, lr}};
+        {constant("r0", picker_state)} ldr r4, [r0, #0];
+        cmp r4, #{ROW_COUNT}; it hs; movhs r4, #0;
+        mov r0, r4; {constant("r12", refresh_row | 1)} blx r12;
+        movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        {constant("r5", root_page_obj)}
+        ldr r0, [r5, #40]; ldr r0, [r0, #12];
+        movs r1, #28; mla r0, r4, r1, r0; ldr r1, [r0, #24];
+        mov r0, r5;
+        {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
+        pop {{r4-r6, pc}};
+    ''', picker_close, 96))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
@@ -731,40 +945,45 @@ def add_menu_min(plan, info: dict) -> dict:
 
     plan.put(page_get_stub, assemble(f'''
         cmp r0, #2; bne pg_stock;
-        {constant("r2", ROOT_PAGE)} cmp r1, r2; bne pg_stock;
+        {constant("r2", ROOT_PAGE)} cmp r1, r2; bne pg_chk_pk;
         {constant("r0", root_page_obj)} bx lr;
+        pg_chk_pk:
+        {constant("r2", PICKER_PAGE)} cmp r1, r2; bne pg_stock;
+        {constant("r0", picker_page_obj)} bx lr;
         pg_stock:
         cmp r0, #7; mov r2, r0; mov.w r0, #0; bhs pg_bhs;
         ldr.w pc, ={PAGE_GET_RESUME | 1};
         pg_bhs:
         ldr.w pc, ={PAGE_GET_BHS | 1};
-    ''', page_get_stub, 64))
+    ''', page_get_stub, 80))
 
-    # ROUTE_FN hook (0x10384326):
-    #   - Left (-1) / Right (+1) on ROOT_PAGE: calls cycle_row(cur, delta)
-    #     (which also persists WL.CFG immediately), redraws page & focus, returns STAY_DEST.
-    #   - OK (0x270 key=0x1B, 0x24F key=0x0A, 0x263 key=0x42) on ROOT_PAGE: explicitly saves
-    #     WL.CFG WITHOUT cycling the current row, updates save_ok_cell & cfg_dirty_cell, returns STAY_DEST.
-    #     (Note: touchscreen tap on ROOT_PAGE also emits 0x270 via 0x10386F4E, so it likewise saves.)
-    #   - On EV_MENU_BACK with cfg_dirty_cell=1, retries save_cfg() before passing to stock.
+    # ROUTE_FN hook (0x10384326): Z30 / Nikon native interaction logic.
+    #   - On ROOT_PAGE (0x3B0):
+    #     * OK (0x24F/0x263/0x270) or Right (0x24A): opens shared PICKER_PAGE for current row.
+    #     * EV_MENU_BACK (0x242): retries save_cfg() if cfg_dirty_cell=1, then passes to stock.
+    #     * Up/Down/Left/Dials: pass transparently to stock.
+    #   - On PICKER_PAGE (0x3B1):
+    #     * OK (0x24F/0x263/0x270): commits chosen option via set_row_value(), saves WL.CFG,
+    #       returns to ROOT_PAGE on the same row.
+    #     * Left (0x249) / EV_MENU_BACK (0x242): cancels without changing & returns to ROOT_PAGE.
+    #     * Up/Down/Dials: wraps 0..count-1, updates scroll/screen cursor, refreshes slots on page flip.
     # All other pages and events pass transparently to stock ROUTE_FN.
     # AAPCS: push {r0-r6, lr} = 32 B (8-byte aligned).
     plan.put(route_stub, assemble(f'''
         push {{r0-r6, lr}};
+        {constant("r2", picker_page_obj)} cmp r0, r2; beq rt_picker;
         {constant("r2", root_page_obj)} cmp r0, r2; bne rt_stock;
         mov r4, r0;
         ldr r3, [sp, #4];
         {constant("r2", EV_MENU_BACK)} cmp r3, r2; beq rt_back;
-        {constant("r2", EV_LEFT)} cmp r3, r2; beq rt_prev;
-        {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_next;
-        {constant("r2", EV_OK)} cmp r3, r2; beq rt_save;
-        {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_save;
-        {constant("r2", EV_OK_BTN)} cmp r3, r2; beq rt_save;
+        {constant("r2", EV_RIGHT)} cmp r3, r2; beq rt_open_pk;
+        {constant("r2", EV_OK)} cmp r3, r2; beq rt_open_pk;
+        {constant("r2", EV_SUB_OK)} cmp r3, r2; beq rt_open_pk;
+        {constant("r2", EV_OK_BTN)} cmp r3, r2; beq rt_open_pk;
         b rt_stock;
-        rt_save:
-        {constant("r12", save_cfg | 1)} blx r12;
-        {constant("r2", save_ok_cell)} str r0, [r2];
-        rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
+        rt_open_pk:
+        ldrh r0, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r0, r0, r2;
+        {constant("r12", picker_open | 1)} blx r12;
         b rt_ret;
         rt_back:
         {constant("r2", cfg_dirty_cell)} ldr r0, [r2]; cmp r0, #0; beq rt_stock;
@@ -772,18 +991,46 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r2", save_ok_cell)} str r0, [r2];
         rsb r0, r0, #1; {constant("r2", cfg_dirty_cell)} str r0, [r2];
         b rt_stock;
-        rt_prev: movs r1, #0; subs r1, #1; b rt_go;
-        rt_next: movs r1, #1;
-        rt_go:
-        ldrh r5, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r5, r5, r2;
-        mov r0, r5;
-        {constant("r12", cycle_row | 1)} blx r12;
-        ldrh r1, [r4, #2]; movs r0, #2;
-        {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
-        cmp r5, #{ROW_COUNT}; bhs rt_ret;
-        ldr r0, [r4, #40]; ldr r0, [r0, #12];
-        movs r1, #28; mla r0, r5, r1, r0; ldr r1, [r0, #24];
-        mov r0, r4;
+
+        rt_picker:
+        mov r4, r0;
+        ldr r3, [sp, #4];
+        {constant("r2", EV_MENU_BACK)} cmp r3, r2; beq pk_cancel;
+        {constant("r2", EV_LEFT)} cmp r3, r2; beq pk_cancel;
+        {constant("r2", EV_OK)} cmp r3, r2; beq pk_ok;
+        {constant("r2", EV_SUB_OK)} cmp r3, r2; beq pk_ok;
+        {constant("r2", EV_OK_BTN)} cmp r3, r2; beq pk_ok;
+        {constant("r2", EV_UP)} cmp r3, r2; beq pk_up;
+        {constant("r2", EV_DIAL_PREV)} cmp r3, r2; beq pk_up;
+        {constant("r2", EV_DOWN)} cmp r3, r2; beq pk_down;
+        {constant("r2", EV_DIAL_NEXT)} cmp r3, r2; beq pk_down;
+        b rt_ret;
+        pk_cancel:
+        {constant("r12", picker_close | 1)} blx r12;
+        b rt_ret;
+        pk_ok:
+        ldrh r1, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r1, r1, r2;
+        {constant("r0", picker_state)} ldr r0, [r0, #0];
+        {constant("r12", set_row_value | 1)} blx r12;
+        {constant("r12", picker_close | 1)} blx r12;
+        b rt_ret;
+        pk_up: movs r5, #0; subs r5, #1; b pk_move;
+        pk_down: movs r5, #1;
+        pk_move:
+        {constant("r2", picker_state)} ldr r6, [r2, #4]; cmp r6, #0; beq rt_ret;
+        ldrh r0, [r4, #0x16]; ldrh r1, [r4, #0x18]; add r0, r0, r1;
+        add r0, r0, r5;
+        cmp r0, #0; it lt; addlt r0, r0, r6;
+        cmp r0, r6; it ge; subge r0, r0, r6;
+        mov r5, r0;
+        bic r1, r5, #{PICKER_VIS_MAX - 1};
+        strh r1, [r4, #0x18];
+        subs r0, r5, r1; strh r0, [r4, #0x16];
+        ldr r0, [r2, #12]; cmp r0, r1; beq pk_draw;
+        {constant("r12", picker_refresh | 1)} blx r12;
+        pk_draw:
+        movs r0, #2; {constant("r1", PICKER_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        mov r0, r4; {constant("r1", picker_cids_tbl)} ldr r1, [r1, r5, lsl #2];
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         rt_ret:
         add sp, #4; pop {{r1-r6, lr}};
@@ -792,7 +1039,7 @@ def add_menu_min(plan, info: dict) -> dict:
         pop {{r0-r6, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 320))
+    ''', route_stub, 512))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;
@@ -902,6 +1149,9 @@ def add_menu_min(plan, info: dict) -> dict:
         icon_set=SPARE_ICON_SET,
         row_height=ma.TAB_ROW,
         root_page=ROOT_PAGE,
+        picker_page=PICKER_PAGE,
+        picker_page_obj=hex(picker_page_obj),
+        picker_state=hex(picker_state),
         root_page_obj=hex(root_page_obj),
         root_cb=hex(root_cb),
         root_dispatch=hex(root_dispatch),
@@ -944,6 +1194,12 @@ def add_menu_min(plan, info: dict) -> dict:
             bind_widget=hex(bind_widget),
             bind_root_widgets=hex(bind_root_widgets),
             root_cb0_wrap=hex(root_cb0_wrap),
+            picker_refresh=hex(picker_refresh),
+            picker_bind_widgets=hex(picker_bind_widgets),
+            picker_cb0_wrap=hex(picker_cb0_wrap),
+            picker_open=hex(picker_open),
+            picker_close=hex(picker_close),
+            set_row_value=hex(set_row_value),
             refresh_row=hex(refresh_row),
             refresh_all=hex(refresh_all),
             cycle_row=hex(cycle_row),
@@ -959,6 +1215,9 @@ def add_menu_min(plan, info: dict) -> dict:
             title=TITLE_SLOT,
             labels=list(LABEL_SLOTS),
             values=list(VALUE_SLOTS),
+            picker_title=PICKER_TITLE_SLOT,
+            picker_labels=list(PICKER_LABEL_SLOTS),
+            picker_marks=list(PICKER_MARK_SLOTS),
             flags=hex(ROW_CTRL_FLAGS),
         ),
         redraw_helpers=dict(

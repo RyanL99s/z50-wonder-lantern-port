@@ -75,7 +75,7 @@
 | :--- | :--- | :--- |
 | `EG163026.BIN` (`31,409,130 B`, `loader_cell=0xC19015F0`, `Z50_FS_OK=0x04390080`, `resident_id=0x5e0aec7f`) | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Local `check_repro.py` + **1× physical Z50 C 2.60 (`S=0F` / `S=01`)** *(previous `0xC19019F0`/`0x04370080` build `e1d34164...` pinned in audit doc, reproduced on `Fenestra#22`)* |
 | `Z50/WL.PATCH` (`19,688 B`, `tail=18,668 B`, `relocs=73`, `edits=27`, `init=1`, `body_crc32=0x08689921`, `resident_id=0x5e0aec7f`) | `bcaa7f391ebd55d2d837bf3235163b13b9deae96da4e116e5621fbd318b4e987` | Local `check_repro.py` (**112/112** card + **5/5** dual-core `par_for` Unicorn under `python -O`; `par_stats` RAM telemetry, Z50 static priority table verified for `pri=29`, `red-night` boot/wake auto-restore & `jp_busy` CAS guard included) |
-| Experimental menu `Z50/WL.PATCH` (`27,656 B`, `tail=25,700 B`, `relocs=249`, `edits=36`, `init=2`, `body_crc32=0xf81e2414`, zh-Hans Route 1, 6 rows) | `e185b880d5c58dc9e4f179d2e005a4746cf09f1e1a2d309a5ffd119f9fd77ef3` | Local `check_repro.py` + `test_z50_menu_unicorn.py` (**47/47** Unicorn; dual-core `par_for` subjective speed-up HW PASS — formal A/B ms & 10-shot `LUT+grain=3` burst still pending; cold-boot `lut_keepalive` auto-retry HW PASS without opening menu, with `lut_slot_cell` stale-slot publish check) |
+| Experimental menu `Z50/WL.PATCH` (`30,040 B`, `tail=27,816 B`, `relocs=316`, `edits=36`, `init=2`, `body_crc32=0x5cdc9716`, zh-Hans Route 1, 6 rows + Z30-style shared `PICKER_PAGE` `0x3B1`) | `b2000e6b34a0003718e198c62a8788e13f860b021b75f082ea9e6964d9d1980a` | Local `check_repro.py` + `test_z50_menu_unicorn.py` (**49/49** Unicorn; `OK`/`Right` opens picker with `*` mark, 9-option LUT scroll, `OK` commits+saves+returns, `Left`/`MENU` cancels; pending HW check on `review`) |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
 | Physical SAPP read-only probe (`0` NOR writes) | Boot 128K `0x0FD0999D`, 256K `0x7EAD26AD`, MAIN `0x8921510D` (`12.47 s`) | Physical Z50 C 2.60 (64 GB exFAT SDXC works natively; trailing 2B CRC-16 left `0xFFFF` in NOR) |
@@ -84,7 +84,7 @@
 
 ## Local Build & Unicorn Simulation Reproduction
 
-> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`112/112` card + `47/47` menu + `5/5` dual-core `par_for`) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below. Note that `check_repro.py` prints `[WARN]` and skips the upstream-pin and experimental menu-hash checks if those local directories/outputs are absent.
+> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`112/112` card + `49/49` menu + `5/5` dual-core `par_for`) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below. Note that `check_repro.py` prints `[WARN]` and skips the upstream-pin and experimental menu-hash checks if those local directories/outputs are absent.
 
 Prerequisites: Python 3.11+ (`pip install -r requirements.txt`), plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
 - `Z_50_0260.bin` (SHA-256: `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`) → `firmware/z50_unpacked/eg1630_026000.bi`
@@ -100,7 +100,7 @@ python -O z50_c260_port/build_z50_card.py
 # 3. Verify exact reproducible hashes, hygiene, and safety invariants (<180 Mbps, native d8 grid)
 python z50_c260_port/check_repro.py
 
-# 4. Run all 112 card + 47 menu + 5 dual-core par_for Unicorn ARMv7 end-to-end simulation tests
+# 4. Run all 112 card + 49 menu + 5 dual-core par_for Unicorn ARMv7 end-to-end simulation tests
 python -O z50_c260_port/test_z50_card_unicorn.py
 python -O z50_c260_port/z50_menu_min.py
 python -O z50_c260_port/test_z50_menu_unicorn.py
@@ -115,6 +115,6 @@ python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.B
 
 ## 中文简要说明
 
-- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0`、`jpeg_encode [r0]` 解引用、去重守卫 `[sp,#60]→[sp,#112]`、`STAMP=2` 时/分越界校验、全量 AAPCS 8 字节栈对齐、`red-night` `[sp,#184]→[sp,#152]` 及开机/休眠唤醒自动恢复、`photo-lut` 预展开 `32³` delta-YUV9 + 32 B 突发 + 移植 Z30 `par_for` 双核并行（`step=32`、`PLD #128`，含独立 `film-grain` 双核化与 `par_stats` RAM 遥测）及冷启动 `lut_keepalive` 自动重试（含 `lut_slot_cell` 发布前复查；注：`lut_keepalive` 运行在 LV overlay 上下文，最多 5 次×1000 ms≈开机 5 s 窗口）；实验性第 8 标签菜单为简体中文（6 行，复用原厂 `font[2]` 847 字、不重刷 `EG163026.BIN`）；本地通过 **`112/112` 主补丁 + `47/47` 菜单 + `5/5` 双核 `par_for` Unicorn 仿真（含 `python -O`）**。**真机口径**：双核版体感明显提速、冷启动免开菜单出正片已验证，但正式 A/B 耗时与 `LUT+噪点=3` 10 张连拍/休眠唤醒/30 分钟待机仍待补测，**`LUT+噪点=3` 仍建议单拍优先**。**仍属早期 WIP，不能保证 0% 变砖风险。**
+- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0`、`jpeg_encode [r0]` 解引用、去重守卫 `[sp,#60]→[sp,#112]`、`STAMP=2` 时/分越界校验、全量 AAPCS 8 字节栈对齐、`red-night` `[sp,#184]→[sp,#152]` 及开机/休眠唤醒自动恢复、`photo-lut` 预展开 `32³` delta-YUV9 + 32 B 突发 + 移植 Z30 `par_for` 双核并行（`step=32`、`PLD #128`，含独立 `film-grain` 双核化与 `par_stats` RAM 遥测）及冷启动 `lut_keepalive` 自动重试（含 `lut_slot_cell` 发布前复查）；实验性第 8 标签菜单已升级为 **Z30 同款共享选择子页（`PICKER_PAGE=0x3B1`、`OK`/`►` 进入、`*` 标记、9 项色彩滤镜翻页滚动、`OK` 保存自动返回、`◄`/`MENU` 取消）**，仍复用原厂 `font[2]` 847 字、不重刷 `EG163026.BIN`；本地通过 **`112/112` 主补丁 + `49/49` 菜单 + `5/5` 双核 `par_for` Unicorn 仿真（含 `python -O`）**。**真机口径**：双核版体感明显提速、冷启动免开菜单出正片已验证，新选择子页待真机实测，正式 A/B 耗时与 `LUT+噪点=3` 10 张连拍/休眠唤醒/30 分钟待机仍待补测，**`LUT+噪点=3` 仍建议单拍优先**。**仍属早期 WIP，不能保证 0% 变砖风险。**
 - **版权说明**：本仓库**不包含任何尼康原厂固件或二进制补丁**，请使用从尼康官网自行获取的 `Z_50_0260.bin` 在本地构建。
 - **后续计划**：进一步优化 `photo-lut`（压低 `3–4 s` 出图延迟）、真机复测 `red-night` `[sp,#152]` 与 `STAMP=2`，并继续排查 `ISODBL.ON` 键掩码。

@@ -69,12 +69,12 @@ def _read_utf16z(sim, ptr: int, max_chars: int = 32) -> str:
 
 
 def _init_text_slots(sim, buf_base: int = 0xC6200000) -> None:
-    for slot in range(280, 293):
-        sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', buf_base + (slot - 280) * 0x40))
+    for slot in range(263, 293):
+        sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', buf_base + (slot - 263) * 0x40))
 
 
 def _clear_text_slots(sim) -> None:
-    for slot in range(280, 293):
+    for slot in range(263, 293):
         sim.uc.mem_write(mm.TEXT_SLOTS_RAM + slot * 12 + 4, struct.pack('<I', 0))
 
 EG_PATH = ROOT / 'output' / 'z50_card' / 'EG163026.BIN'
@@ -474,51 +474,75 @@ def main() -> int:
         sim_rt._ret(0),
     )
 
-    # Row 0 (Date Stamp): Right (+1)->1, OK 0x24F (saves, stays 1!), Sub-OK 0x263 (saves, stays 1!),
-    # OK button 0x270 (key=0x1B, saves, stays 1!), Right (+1)->2, Left (-1)->1
-    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
-    rc_r = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
-    m_r = _rt_modes()
-    sim_rt.vfs.pop('A:\\Z50\\WL.CFG', None)
-    rc_ok = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK)
-    m_ok = _rt_modes()
-    cfg_after_ok = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    sim_rt.vfs.pop('A:\\Z50\\WL.CFG', None)
-    rc_sub = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_SUB_OK)
-    m_sub = _rt_modes()
-    cfg_after_sub = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    sim_rt.vfs.pop('A:\\Z50\\WL.CFG', None)
-    rc_okb = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK_BTN)
-    m_okb = _rt_modes()
-    cfg_after_okb = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    rc_r2 = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
-    m_r2 = _rt_modes()
-    rc_l = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
-    m_l = _rt_modes()
-    expected_cfg1 = struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 0, 0, 0, 0)
-    check('ROUTE_FN cycles via Right/Left; OK (0x24F/0x263/0x270) save WL.CFG without cycling & return STAY (0x3A4)',
-          (rc_r, rc_ok, rc_sub, rc_okb, rc_r2, rc_l) == (mm.STAY_DEST,) * 6
-          and (m_r[0], m_ok[0], m_sub[0], m_okb[0], m_r2[0], m_l[0]) == (1, 1, 1, 1, 2, 1)
-          and cfg_after_ok == expected_cfg1 and cfg_after_sub == expected_cfg1 and cfg_after_okb == expected_cfg1,
-          f'vals={[m_r[0], m_ok[0], m_sub[0], m_okb[0], m_r2[0], m_l[0]]}')
-    check('ROUTE_FN invokes PAGE_SHOW_REDRAW(2,0x3B0) & CTRL_FOCUS_DRAW(root,0x12CE) 3x (cycle events only)',
-          redraw_calls == [(2, mm.ROOT_PAGE)] * 3
-          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[0])] * 3,
-          f'redraw={len(redraw_calls)} focus={focus_calls[-1] if focus_calls else None}')
+    # Z30-style PICKER_PAGE (0x3B1) interaction tests
+    _init_text_slots(sim_rt)
+    rt_picker = int(minfo['picker_page_obj'], 16) + d_rt
+    pk_rendered = {}
+    sim_rt.stubs[ma.TEXT_UTF16_FN] = lambda: (
+        pk_rendered.__setitem__(sim_rt.uc.reg_read(UC_ARM_REG_R1), _read_utf16z(sim_rt, sim_rt.uc.reg_read(UC_ARM_REG_R0))),
+        sim_rt._ret(0),
+    )
 
-    # Row 4 (cursor = screen 3 + scroll 1 = 4, Soft Focus): Right -> 1, Left -> 0, Left -> 3
+    # Row 0 (Date Stamp, 3 options): Right opens picker, Down->1, OK commits 1 & returns to ROOT_PAGE
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
+    rc_open = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
+    pk_scr, pk_scrl = struct.unpack('<HH', sim_rt.uc.mem_read(rt_picker + 0x16, 4))
+    rc_dn = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_DOWN)
+    rc_ok = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_OK)
+    cfg_after_ok = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
+    expected_cfg1 = struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 0, 0, 0, 0)
+    check('ROOT Right/OK opens PICKER_PAGE with * mark; Down+OK commits, saves WLC2 WL.CFG & returns to ROOT_PAGE',
+          (rc_open, rc_dn, rc_ok) == (mm.STAY_DEST,) * 3
+          and (pk_scr, pk_scrl) == (0, 0)
+          and pk_rendered.get(263) == '日期水印'
+          and pk_rendered.get(264) == '关闭' and pk_rendered.get(272) == '*'
+          and _rt_modes()[0] == 1 and cfg_after_ok == expected_cfg1
+          and redraw_calls[-1] == (2, mm.ROOT_PAGE) and focus_calls[-1] == (rt_root, mm.ROW_CONTROL_IDS[0]),
+          f'modes={_rt_modes()} pk={pk_rendered.get(263)}/{pk_rendered.get(264)}/{pk_rendered.get(272)}')
+
+    # Cancel on PICKER_PAGE via Left & EV_MENU_BACK leaves value unchanged
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK_BTN)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_DOWN)
+    rc_can1 = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_LEFT)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_SUB_OK)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_DOWN)
+    rc_can2 = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_MENU_BACK)
+    check('PICKER_PAGE Left & MENU_BACK cancel without modifying value & return to ROOT_PAGE',
+          (rc_can1, rc_can2) == (mm.STAY_DEST, mm.STAY_DEST) and _rt_modes()[0] == 1,
+          f'modes={_rt_modes()}')
+
+    # Row 4 (cursor = screen 3 + scroll 1 = 4, Soft Focus): OK opens picker, Up wraps 0->3, OK commits 3
     redraw_calls.clear(); focus_calls.clear()
     sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 3, 1))
-    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
-    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
-    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_LEFT)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK_BTN)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_UP)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_OK)
     rt_cfg = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
-    check('ROUTE_FN uses screen+scroll cursor (row 4, Soft Focus), redraws CID 0x12D2 & persists WLC2 WL.CFG',
+    check('ROOT screen+scroll cursor opens Soft Focus picker, Up wraps 0->3, OK saves & focuses CID 0x12D2',
           _rt_modes() == (1, 0, 0, 0, 3, 0)
           and rt_cfg == struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 3, 0, 0, 0)
-          and redraw_calls == [(2, mm.ROOT_PAGE)] * 3
-          and focus_calls == [(rt_root, mm.ROW_CONTROL_IDS[4])] * 3,
+          and redraw_calls[-1] == (2, mm.ROOT_PAGE) and focus_calls[-1] == (rt_root, mm.ROW_CONTROL_IDS[4]),
           f'modes={_rt_modes()} cfg={rt_cfg.hex()}')
+
+    # Row 5 (色彩滤镜, 9 options): verify 8->9 scrolling flips to page 1 (8:夜景) and wraps back to 0 (关闭)
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 5, 0))
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_UP)  # wrap 0 -> 8 (scroll=8, screen=0)
+    lut_scr, lut_scrl = struct.unpack('<HH', sim_rt.uc.mem_read(rt_picker + 0x16, 4))
+    p1_lbl0 = pk_rendered.get(264)
+    p1_lbl1 = pk_rendered.get(265)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_DOWN)  # wrap 8 -> 0 (scroll=0, screen=0)
+    lut_scr0, lut_scrl0 = struct.unpack('<HH', sim_rt.uc.mem_read(rt_picker + 0x16, 4))
+    p0_lbl0 = pk_rendered.get(264)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_LEFT)
+    check('9-option LUT picker scrolls cleanly 0->8 (8:夜景, empty slots cleared) and wraps 8->0 (关闭)',
+          (lut_scr, lut_scrl) == (0, 8) and p1_lbl0 == '8:夜景' and p1_lbl1 == ''
+          and (lut_scr0, lut_scrl0) == (0, 0) and p0_lbl0 == '关闭',
+          f'p1=({lut_scr},{lut_scrl},{p1_lbl0!r},{p1_lbl1!r}) p0=({lut_scr0},{lut_scrl0},{p0_lbl0!r})')
+
+    # PAGE_GET serves PICKER_PAGE (2, 0x3B1)
+    pg_pk = sim_rt.call_thumb(ma.PAGE_GET, r0=2, r1=mm.PICKER_PAGE)
+    check('PAGE_GET(2, 0x3B1) returns shared PICKER_PAGE object', pg_pk == rt_picker, hex(pg_pk))
 
     # Stock passthrough on ROUTE_FN (non-root page AND Up event on root page)
     pass_hits = []
@@ -608,6 +632,8 @@ def main() -> int:
     sim_rt.stubs[mm.Z50_OPEN] = lambda: sim_rt._ret(0x04000001)  # simulate SD write error
     sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 0, 0))
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_RIGHT)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_DOWN)
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_OK)
     s_ok_fail = struct.unpack('<I', sim_rt.uc.mem_read(save_ok_rt, 4))[0]
     d_fail = struct.unpack('<I', sim_rt.uc.mem_read(dirty_rt, 4))[0]
     # Now SD recovers; EV_MENU_BACK retries save_cfg and passes event to stock ROUTE_RESUME
