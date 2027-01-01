@@ -20,11 +20,14 @@ def main() -> int:
     profile = z50_c260()
     print(f'Profile: {profile.model} {profile.firmware} ({profile.key})')
 
+    container_errors = 0
     if Z50_BIN.exists():
         raw = Z50_BIN.read_bytes()
         h = hashlib.sha256(raw).hexdigest()
         ok = (len(raw) == CONTAINER_SIZE and h == CONTAINER_SHA256)
         print(f'Container Z_50_0260.bin: size={len(raw)} sha256={h} -> {"OK" if ok else "MISMATCH"}')
+        if not ok:
+            container_errors = 1
     else:
         print(f'Container not found at {Z50_BIN} (skipping outer check)')
 
@@ -46,16 +49,19 @@ def main() -> int:
     print(f'  Anchors set   : {len(profile.anchors)}')
     print(f'  Exports set   : {len(profile.exports)}')
 
-    # Verify Wi-Fi 34-record country table matches the expected AA/i/i layout
+    # Verify Wi-Fi 34-record country table matches 22 valid AA slots (Z50 has 11 unique reserved slots)
     wifi_ref, wifi_bytes = profile.export('wifi.country_table_ref')
     tbase = struct.unpack('<I', wifi_bytes)[0]
     valid = tuple(range(1, 11)) + tuple(range(14, 26))
-    expected_table = b''.join(
-        struct.pack('<4sII', b'AA\0\0' if i in valid else bytes(4), i if i in valid else 0, i)
-        for i in range(34)
+    actual_bytes = eg[tbase - profile.base : tbase - profile.base + 34 * 12]
+    valid_ok = all(
+        actual_bytes[i * 12 : i * 12 + 8] == struct.pack('<4sI', b'AA\0\0', i)
+        for i in valid
     )
-    actual_table = eg[tbase - profile.base : tbase - profile.base + len(expected_table)]
-    print(f'  Wi-Fi table @ 0x{tbase:08X}: {"OK (34 records match Z30)" if actual_table == expected_table else "DIFFERS"}')
+    reserved_nonzero = sum(
+        1 for i in range(34) if i not in valid and any(actual_bytes[i * 12 : (i + 1) * 12])
+    )
+    print(f'  Wi-Fi table @ 0x{tbase:08X}: {"OK (22 valid AA slots; " + str(reserved_nonzero) + " non-zero Z50 reserved slots)" if valid_ok else "DIFFERS"}')
 
     # Verify video stock matrix
     mat_addr, _ = profile.export('video.stock_matrix')
@@ -68,6 +74,8 @@ def main() -> int:
 
     # Check if problems are ONLY missing items (i.e. ZERO mismatched bytes/hashes/anchors!)
     real_errors = [p for p in problems if not p.startswith('missing ')]
+    if container_errors:
+        real_errors.insert(0, f'Container Z_50_0260.bin size/sha256 mismatch (expected {CONTAINER_SIZE} B / {CONTAINER_SHA256})')
     print(f'\nByte/hash/anchor verification errors: {len(real_errors)}')
     for e in real_errors:
         print(f'  ERROR: {e}')

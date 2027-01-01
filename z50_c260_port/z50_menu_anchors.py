@@ -60,11 +60,21 @@ IMAGE_LOOKUP = 0x1046323A
 IMAGE_CLAMP = 0x10463170
 
 # --- Framework UI helpers ---
-ROW_RENDER = 0x1041B72C               # (page, ctrl, out_desc)
+ROW_RENDER = 0x1041B72C               # (page_obj, ctrl*, out_desc*, row_idx) @ call site 0x1041BA84 (NOT hooked in z50_menu_min.py)
 ROUTE_FN = 0x10384326
 TOUCH_PAGE_FN = 0x10386C88
 TEXT_ASCII_FN = 0x10413658
 TEXT_UTF16_FN = 0x104136B4
+TEXT_SLOTS_RAM = 0xC201D9C8           # 300 x 12 B table; +0xE10 = runtime style table
+STYLE_BASE_RAM = 0xC1823580           # ROM-seeded style table (16 B stride; style 0x75 = Unicode)
+UNICODE_STYLE = 0x75                  # 117: verified bytes 0f 24 02 64 (same layout as Z30 style 120)
+HANS_FONT = 2                         # 0x106F4123 (295,371 B, 847 glyphs, zh-Hans)
+FONT_TABLE_ROM = 0x10917394           # 24 hif font pointers followed by 24 sizes (ref @ 0x10411888)
+TITLE_WIDGET_ID = 0x944               # SETUP_PAGE layout[0]+28 >> 16 (verified @ 0x111D80E8)
+WIDGET_FIND = 0x1041298C              # (id, page->obj_c) -> widget* (tail @ 0x102ACB82)
+WIDGET_BIND = 0x10412E3E              # (widget*, slot, kind) -> 1/0 (tail @ 0x10461C2A; clear via kind=0)
+WIDGET_LAYER_GET = 0x104148D6         # (container, layer=1, row) -> label widget*
+WIDGET_VALUE_GET = 0x10414924         # (container, row, idx=0) -> value widget*
 
 
 def verify_against_stock(eg_path: Path) -> None:
@@ -98,6 +108,12 @@ def verify_against_stock(eg_path: Path) -> None:
     assert bar_id == 0x10002 and bar_parent == 0 and bar_meta == TAB_META_RAM, (
         hex(bar_id), hex(bar_parent), hex(bar_meta)
     )
+    assert u32(0x10411888) == FONT_TABLE_ROM
+    f2_addr = u32(FONT_TABLE_ROM + HANS_FONT * 4)
+    assert rd(f2_addr, 4) == b'hif\x01' and rd(f2_addr + 6, 1) == b'\x06'
+    style_rom = s0_src + (STYLE_BASE_RAM + UNICODE_STYLE * 16 - s0_dst)
+    assert rd(style_rom, 4) == bytes.fromhex('0f240264')
+    assert rd(WIDGET_BIND, 4) == bytes.fromhex('4ef0f4be')  # b.w 0x10461C2A
     print('[PASS] All Z50 C 2.60 menu-framework & 8th-tab anchors verified against stock EG!')
 
 

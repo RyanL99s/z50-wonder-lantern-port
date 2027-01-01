@@ -21,7 +21,7 @@ Z50 原厂自带的是 4×4 构图网格（3 条内分线，将原厂 `d8` 计�
 ### 已编写的通用实现
 * 源码：[mods/grid3x3/grid3x3.c](mods/grid3x3/grid3x3.c)
 * 特性：零硬编码机身地址，直接基于 Wonder Lantern Core API v6+ 的 `wl.camera`、`wl.draw` 与 `wl.menu`；支持**关闭 / 九宫格 / 九宫格+中心十字**三档切换并写入 `WL.CFG`。
-* 待补齐前置：Z50 侧的 `loader_cell`、`overlay_busy`、`osd_target`、`vg_blend`、`vg_blend_src` 确认后，编出 Z50 的 `WL.PATCH` 即可直接加载同一份 `.PAT`。
+* 实现说明：`loader_cell = 0xC19015F0` 已确定并单机验证启动；当前 `build_z50_card.py` **实际打包真机已验的原生 `d8` 6 字数据补丁**（`0x106627C2..0x1066280E`，`3→2`），未加载上述 Core API v6 `.PAT`（`overlay_busy`/`osd_target`/`vg_blend`/`vg_blend_src` 仍未确认）。
 
 ---
 
@@ -36,7 +36,7 @@ Z50 原厂自带的是 4×4 构图网格（3 条内分线，将原厂 `d8` 计�
 把 `.NP3` 放入存储卡 `NIKON/CUSTOMPC/` 即可在机内加载，**使用原厂自定义优化校准功能，不涉及本项目的固件修改流程**。局限是 `.NP3` 只支持基础参数 + 1D 亮度曲线，不含完整 3D LUT（无法做精细的逐通道偏色或色相旋转）。
 
 ### 路线 B：真 3D `.cube` LUT 直出/拍后套用（推荐的固件移植目标）
-与 Z30 `photo-lut` 相同，在拍摄 JPEG 编码前挂钩，对 NV16/NV12 YCbCr 平面做 Thumb-2 3D 三线性插值：
+与 Z30 `photo-lut` 相同，在拍摄 JPEG 编码前挂钩，对 NV16/NV12 YCbCr 平面做 **Thumb-2 3D 四面体（tetrahedral）插值**（注：离机转换脚本 `cube_to_z50_lut.py` 重采样至 17³ 时仍使用三线性插值）：
 
 | 项 | Z30 C 1.20 | Z50 C 2.60 | 验证状态 |
 | :--- | :--- | :--- | :--- |

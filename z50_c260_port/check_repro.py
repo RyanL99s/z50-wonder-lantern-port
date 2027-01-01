@@ -14,11 +14,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'output' / 'z50_card'
+MENU_OUT = ROOT / 'output' / 'z50_card_menu_test'
 
 EXPECTED_EG_SIZE = 31_409_130
 EXPECTED_EG_SHA256 = '22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0'
-EXPECTED_PATCH_SIZE = 8_220
-EXPECTED_PATCH_SHA256 = '6d103d8286780d89615f77791080d4e20b2ac6aae1a67228d258e7337654a7ed'
+EXPECTED_PATCH_SIZE = 17_968
+EXPECTED_PATCH_SHA256 = '541698bb392a86607647cc2e398857879661883046f4b0c73a72087f71403948'
+EXPECTED_MENU_PATCH_SIZE = 25_612
+EXPECTED_MENU_PATCH_SHA256 = 'b937561d07f717c1f5c46caa988afd8f7d425c09c9745cecd37b6a2ec3279bb1'
+EXPECTED_UPSTREAM_SHA256 = {
+    'assembly.py': 'dd92b97ba9b1136bbb9d2b46a6bc639e3edf7bf35d69f83e92aa205e52bb87d3',
+    'card.py': 'f140c4f446927715ba74eac18b24cdddedf90c193e1af0f0e14ec293b5d8e5f7',
+    'features/card/loader.py': '080558b677af3c0f4c3bc011f8a182d5469af6e6a8e164528f64fb9a8b9b0810',
+    'features/video/bitrate.py': '93426b847ffec8106052a02cb88bd27b4d7407291d3492ab3fb2acd08be24fb6',
+    'features/video/rotation.py': '5b1d0e2c309db78fb975fa9094dda9819ddb3a074df7e787fc976bae40d513ff',
+    'features/connect/mtp_fast.py': 'ed31f660dd890bde5e078c50fbb86dd745f848d34b91a8467fdbfffa53c7ed8c',
+    'platform/profile.py': 'e9f06f48f8a0955616da9a7ea718903145e4bb1537dc71e4a16eb9304713bf45',
+    'sound_wav.py': '85808efaad311f37be3a2837cba40b67f9c29d467f3161d55e1619c98f04a181',
+}
 EXPECTED_GRID_ADDRS = {
     '0x106627c2', '0x106627ce', '0x106627e2', '0x106627ee', '0x10662802', '0x1066280e',
 }
@@ -76,6 +89,30 @@ def check_outputs() -> int:
     _require(len(wp_bytes) == EXPECTED_PATCH_SIZE, f'WL.PATCH size {len(wp_bytes)} != {EXPECTED_PATCH_SIZE}')
     _require(wp_sha == EXPECTED_PATCH_SHA256, f'WL.PATCH sha256 {wp_sha} != {EXPECTED_PATCH_SHA256}')
     print(f'[PASS] Z50/WL.PATCH exact match ({len(wp_bytes):,} B, sha256={wp_sha[:16]}...)')
+
+    mp = MENU_OUT / 'Z50' / 'WL.PATCH'
+    mpm = MENU_OUT / 'Z50' / 'WL.PATCH.json'
+    if mp.exists() and mpm.exists():
+        mp_bytes = mp.read_bytes()
+        mp_sha = hashlib.sha256(mp_bytes).hexdigest()
+        _require(len(mp_bytes) == EXPECTED_MENU_PATCH_SIZE, f'Menu WL.PATCH size {len(mp_bytes)} != {EXPECTED_MENU_PATCH_SIZE}')
+        _require(mp_sha == EXPECTED_MENU_PATCH_SHA256, f'Menu WL.PATCH sha256 {mp_sha} != {EXPECTED_MENU_PATCH_SHA256}')
+        m_meta = json.loads(mpm.read_text(encoding='utf-8'))
+        _require(m_meta['relocation_3base_verified'] is True, 'Menu 3-base relocation check not verified')
+        print(f'[PASS] Menu Z50/WL.PATCH exact match ({len(mp_bytes):,} B, sha256={mp_sha[:16]}...)')
+    else:
+        print(f'[WARN] Menu output not found at {mp} (skipping menu hash check)')
+
+    upstream_dir = ROOT / 'wonder-lantern-z30-main' / 'src' / 'z30_extensions'
+    if upstream_dir.exists():
+        for rel, expected_h in EXPECTED_UPSTREAM_SHA256.items():
+            up = upstream_dir / rel
+            _require(up.exists(), f'Missing pinned upstream file: {rel}')
+            got_h = hashlib.sha256(up.read_bytes()).hexdigest()
+            _require(got_h == expected_h, f'Upstream {rel} sha256 mismatch: {got_h} != {expected_h}')
+        print(f'[PASS] Pinned upstream wonder-lantern-z30 ({len(EXPECTED_UPSTREAM_SHA256)} imported files exact SHA-256 match)')
+    else:
+        print(f'[WARN] Upstream dir not found at {upstream_dir} (skipping upstream pin check)')
 
     meta = json.loads(wpm.read_text(encoding='utf-8'))
     _require(meta['relocation_3base_verified'] is True, '3-base relocation check not verified')
