@@ -455,11 +455,16 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         tick_wrapper=hex(Z50_WRAP_ENTRY),
     )
 
-    # 6. red-night (DISP_SET_RGB_GAMMA @ 0x102684F8, LCD_MGR @ 0xC1809E48)
+    # 6. red-night (DISP_SET_RGB_GAMMA @ 0x102684F8, COMPUTE_LCD_GAMMA @ 0x1024B030, LCD_MGR @ 0xC1809E48)
+    # Dynamic MMIO base = 0x20141000 + [disp_ctx + 4]; OUT_TRG = base + 0x200; TBLCTL = base + 0x510
+    # (exact offsets confirmed inside Z50 0x102684FC..0x1026850E; zero hardcoded panel offset!).
     Z50_DISP_GAMMA = 0x102684F8
     Z50_DISP_GAMMA_STOCK = bytes.fromhex('2de9ff4f424a0d46')
+    Z50_COMPUTE_LCD_GAMMA = 0x1024B030
+    Z50_DISP_OUT_BASE = 0x20141000
     Z50_LCD_MGR = 0xC1809E48
-    rn_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1=256, 2=140, 3=72
+    rn_mode_addr = plan.alloc(struct.pack('<I', 0))     # 0=off, 1=256, 2=140, 3=72
+    rn_applied_addr = plan.alloc(struct.pack('<I', 0))  # 0=needs apply (boot/wake/menu change), 1=applied
     rn_scales_addr = plan.alloc(struct.pack('<4I', 0, 256, 140, 72))
     # 0x102684FC is `ldr r2, [pc, #0x108]` (=0x20141000) -> replay non-PC-relatively!
     # AAPCS: push {r0-r8, lr} = 40 B + sub sp #144 = 184 B (8-byte aligned).
@@ -501,10 +506,81 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r12', (Z50_DISP_GAMMA + 8) | 1)} bx r12;
     ''', plan.address, 256)
     rn_stub = plan.alloc(rn_wrap_code)
+    # rn_stock entry point for rn_apply (after rn_pass's pop) -> locate via rn_apply calling rn_stock_fn directly!
+    rn_stock_code = assemble(f'''
+        push.w {{r0-r11, lr}};
+        movw r2, #0x1000; movt r2, #0x2014;
+        mov r5, r1;
+        {c('r12', (Z50_DISP_GAMMA + 8) | 1)} bx r12;
+    ''', plan.address, 32)
+    rn_stock_fn = plan.alloc(rn_stock_code)
+    # rn_apply(r0=mode 0..3) -> r0 = 1 if applied, 0 if LCD off/not ready/error.
+    # Recomputes stock gamma via Z50 0x1024B030, scales R & zeroes G/B if mode 1..3, writes inactive
+    # bank via rn_stock_fn, and flips TBLCTL ([base+0x510]). AAPCS: push 24 B + sub sp 216 B = 240 B (8B aligned).
+    rn_apply_code = assemble(f'''
+        push {{r4-r8, lr}};
+        sub sp, #216;
+        mov r4, r0;
+        {c('r0', Z50_LCD_MGR)} ldr r6, [r0, #0x1c];
+        cmp r6, #0; beq rna_fail;
+        ldr r1, [r6, #4];
+        {c('r0', Z50_DISP_OUT_BASE)} add r8, r0, r1;
+        ldr.w r1, [r8, #0x200]; tst r1, #1; beq rna_fail;
+        add r0, sp, #8; add r1, sp, #76; add r2, sp, #144;
+        {c('r12', Z50_COMPUTE_LCD_GAMMA | 1)} blx r12;
+        cmp r4, #1; blo rna_wr;
+        cmp r4, #3; bhi rna_fail;
+        {c('r0', rn_scales_addr)} ldr r5, [r0, r4, lsl #2];
+        add r1, sp, #8; add r2, sp, #76; add r3, sp, #144;
+        movs r7, #0; movs r0, #0;
+        rna_xf:
+        ldrh r12, [r1, r7, lsl #1]; mul r12, r12, r5; lsrs r12, r12, #8; strh r12, [r1, r7, lsl #1];
+        strh r0, [r2, r7, lsl #1]; strh r0, [r3, r7, lsl #1];
+        adds r7, #1; cmp r7, #33; blo rna_xf;
+        rna_wr:
+        ldr.w r7, [r8, #0x510];
+        ubfx r5, r7, #16, #1; eor r5, r5, #1;
+        add r0, sp, #144; str r0, [sp, #0];
+        mov r0, r6; mov r1, r5; add r2, sp, #8; add r3, sp, #76;
+        {c('r12', rn_stock_fn | 1)} blx r12;
+        cmp r0, #0; bne rna_fail;
+        bic r7, r7, #4; lsl r1, r5, #2; orr r7, r7, r1; orr r7, r7, #2;
+        str.w r7, [r8, #0x510]; dsb sy;
+        movs r0, #1; add sp, #216; pop {{r4-r8, pc}};
+        rna_fail:
+        movs r0, #0; add sp, #216; pop {{r4-r8, pc}};
+    ''', plan.address, 256)
+    rn_apply_fn = plan.alloc(rn_apply_code)
+    # rn_keepalive(): called every overlay tick from pri_tick_slot.
+    # Clears rn_applied when mode==0 or LCD asleep (OUT_TRG&1==0); re-applies on wake/boot
+    # (rn_applied==0) or if TBLCTL bit 1 (gamma EN) was cleared by hardware reset.
+    rn_keepalive_code = assemble(f'''
+        push {{r4-r6, lr}};
+        {c('r4', rn_mode_addr)} ldr r5, [r4];
+        {c('r6', rn_applied_addr)}
+        cmp r5, #1; blo rnk_clr;
+        cmp r5, #3; bhi rnk_clr;
+        {c('r0', Z50_LCD_MGR)} ldr r0, [r0, #0x1c];
+        cmp r0, #0; beq rnk_clr;
+        ldr r1, [r0, #4];
+        {c('r0', Z50_DISP_OUT_BASE)} add r0, r0, r1;
+        ldr.w r1, [r0, #0x200]; tst r1, #1; beq rnk_clr;
+        ldr.w r1, [r0, #0x510]; tst r1, #2; beq rnk_do;
+        ldr r1, [r6]; cmp r1, #0; bne rnk_ret;
+        rnk_do:
+        mov r0, r5;
+        {c('r12', rn_apply_fn | 1)} blx r12;
+        str r0, [r6];
+        rnk_ret: pop {{r4-r6, pc}};
+        rnk_clr: movs r0, #0; str r0, [r6]; pop {{r4-r6, pc}};
+    ''', plan.address, 128)
+    rn_keepalive_fn = plan.alloc(rn_keepalive_code)
     plan.edit(Z50_DISP_GAMMA, jump(Z50_DISP_GAMMA, rn_stub, 8), 'red-night:disp_set_rgb_gamma', Z50_DISP_GAMMA_STOCK)
     info['red_night'] = dict(
         hook=hex(Z50_DISP_GAMMA), stub=hex(rn_stub), lcd_mgr=hex(Z50_LCD_MGR),
-        mode_word=hex(rn_mode_addr), scales=hex(rn_scales_addr), config='A:\\Z50\\REDNIGHT.ON',
+        mode_word=hex(rn_mode_addr), applied_word=hex(rn_applied_addr),
+        apply_fn=hex(rn_apply_fn), keepalive_fn=hex(rn_keepalive_fn),
+        scales=hex(rn_scales_addr), config='A:\\Z50\\REDNIGHT.ON',
     )
 
     # 7 & 8. soft-focus + photo-lut (17^3 WL3L 3D LUT) chained on jpeg_encode @ 0x100A9EBA
@@ -550,6 +626,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     # and prevents double-applied GRAIN/SOFT/LUT/STAMP.
     jp_dedup_tbl = plan.alloc(bytes(64))
     jp_dedup_idx = plan.alloc(bytes(4))
+    jp_busy_cell = plan.alloc(bytes(4))  # non-blocking ldrex/strex guard against concurrent burst jpeg_encode
     Z50_INFO_FIELD = 0x3AC
     Z50_DATE_OFFSET = 0x2538
     Z50_JP_MS_CLOCK = 0xC18FFFF0
@@ -678,8 +755,18 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r0, #0; beq jp_out;
         ldr r0, [r0];
         cmp r0, #0; beq jp_out;
+        // Re-entrancy guard: if another core/task is already inside jp_process, skip cleanly.
+        // Uses r5/r6/r1 so r0(desc), r2(soft), r3(lut), r4(ctx) stay untouched!
+        {c('r5', jp_busy_cell)}
+        ldrex r6, [r5]; cmp r6, #0; bne jp_busy_bail;
+        movs r6, #1; strex r1, r6, [r5]; cmp r1, #0; bne jp_out;
+        dmb ish;
         mov r1, r4;
         bl jp_process;
+        dmb ish;
+        {c('r5', jp_busy_cell)} movs r6, #0; str r6, [r5];
+        b jp_out;
+        jp_busy_bail: clrex;
         jp_out:
         pop {{r0-r6, lr}};
         push.w {{r4-r8, lr}}; movs r6, #1; mov r5, r0; movs r1, #0;
@@ -1857,6 +1944,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     # Populate pri_tick_slot (called from grid3x3 overlay wrapper + directly testable in Unicorn)
     pri_tick_src = _re.sub(r'//[^\n]*', '', f'''
         push {{r0-r12, lr}};
+        {c('r12', rn_keepalive_fn | 1)} blx r12;
         {c('r4', pri_state_addr)}
         ldr r0, [r4, #0]; ldr r1, [r4, #8]; orrs r0, r1; beq pt_done;
         {c('r0', Z50_MS_CLOCK)} ldr r5, [r0];

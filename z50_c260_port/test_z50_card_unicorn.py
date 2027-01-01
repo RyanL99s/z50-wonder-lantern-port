@@ -93,6 +93,7 @@ class Z50Sim:
         # Share the underlying writable RAM region for 0x10000000..0x10700000 via alias sync hook.
         self.uc.mem_map(ALIAS_BASE, ALIAS_SIZE)
         self.uc.mem_map(RAM_BASE, RAM_SIZE)
+        self.uc.mem_map(0x20140000, 0x10000)  # Mock DISP MMIO (OUT_TRG/TBLCTL for red-night keepalive)
 
         # Load EG163026.BIN at 0x10020000 and mirror 0x10000000..0x10700000 into ALIAS_BASE.
         self.uc.mem_write(BASE, eg)
@@ -1247,6 +1248,60 @@ def main() -> int:
     sim2.call_thumb(pri_tick2)
     check('net-priority (Aggressive) applies 25/25/29/27 in next window',
           ch_on == [('PTPSIC', 25), ('PCW_SEND', 25), ('PTPCCYC', 29), ('LSMAIN', 27)], str(ch_on))
+
+    # --- Test 21b: red-night rn_keepalive boot/sleep/wake auto-restore ---
+    rn_applied2 = int(fmeta['red_night']['applied_word'], 16) - 0x20000000 + tb2
+    rn_disp_ctx = 0xC6100000
+    sim2.uc.mem_write(0xC1809E48 + 0x1C, struct.pack('<I', rn_disp_ctx))
+    sim2.uc.mem_write(rn_disp_ctx + 4, struct.pack('<I', 0x4000))  # -> base 0x20145000
+    def _mock_compute_gamma():
+        rp = sim2.uc.reg_read(UC_ARM_REG_R0)
+        gp = sim2.uc.reg_read(UC_ARM_REG_R1)
+        bp = sim2.uc.reg_read(UC_ARM_REG_R2)
+        ramp = struct.pack('<33H', *(i * 8 for i in range(33)))
+        sim2.uc.mem_write(rp, ramp); sim2.uc.mem_write(gp, ramp); sim2.uc.mem_write(bp, ramp)
+        sim2._ret(0)
+    rn_ka_calls = []
+    def _mock_rn_resume_ka():
+        sp = sim2.uc.reg_read(UC_ARM_REG_SP)
+        regs = struct.unpack('<13I', sim2.uc.mem_read(sp, 52))
+        b_p = struct.unpack('<I', sim2.uc.mem_read(sp + 52, 4))[0]
+        rn_ka_calls.append((
+            regs[1],
+            struct.unpack('<33H', sim2.uc.mem_read(regs[2], 66)),
+            struct.unpack('<33H', sim2.uc.mem_read(regs[3], 66)),
+            struct.unpack('<33H', sim2.uc.mem_read(b_p, 66)),
+        ))
+        sim2.uc.reg_write(UC_ARM_REG_SP, sp + 52)
+        sim2.uc.reg_write(UC_ARM_REG_R0, 0)
+        sim2.uc.reg_write(UC_ARM_REG_PC, regs[12])
+    sim2.stubs[0x1024B030] = _mock_compute_gamma
+    sim2.stubs[0x10268500] = _mock_rn_resume_ka
+    sim2.uc.mem_write(rn_applied2, struct.pack('<I', 0))
+    sim2.uc.mem_write(0x20145200, struct.pack('<I', 1))           # LCD awake
+    sim2.uc.mem_write(0x20145510, struct.pack('<I', 0x00010002))  # active bank 1, EN=1
+    rn_ka_calls.clear()
+    sim2.call_thumb(pri_tick2)
+    tbl_after_boot = struct.unpack('<I', sim2.uc.mem_read(0x20145510, 4))[0]
+    exp_kr = tuple((i * 8 * 140) >> 8 for i in range(33))
+    exp_kz = tuple(0 for _ in range(33))
+    ok_boot = (len(rn_ka_calls) == 1 and rn_ka_calls[0] == (0, exp_kr, exp_kz, exp_kz)
+               and (tbl_after_boot & 6) == 2
+               and struct.unpack('<I', sim2.uc.mem_read(rn_applied2, 4))[0] == 1)
+    # Awake tick again -> ZERO extra gamma writes
+    sim2.call_thumb(pri_tick2)
+    ok_idle = len(rn_ka_calls) == 1
+    # Sleep (OUT_TRG=0) clears rn_applied; wake (OUT_TRG=1) re-applies red automatically!
+    sim2.uc.mem_write(0x20145200, struct.pack('<I', 0))
+    sim2.call_thumb(pri_tick2)
+    ok_sleep = struct.unpack('<I', sim2.uc.mem_read(rn_applied2, 4))[0] == 0
+    sim2.uc.mem_write(0x20145200, struct.pack('<I', 1))
+    sim2.call_thumb(pri_tick2)
+    ok_wake = (len(rn_ka_calls) == 2
+               and struct.unpack('<I', sim2.uc.mem_read(rn_applied2, 4))[0] == 1)
+    check('red-night keepalive applies on boot, idles awake, clears on sleep & re-applies on wake',
+          ok_boot and ok_idle and ok_sleep and ok_wake,
+          f'boot={ok_boot} idle={ok_idle} sleep={ok_sleep} wake={ok_wake} calls={len(rn_ka_calls)}')
 
     # --- Test 22: shutter-sound real Thumb-2 execution ---
     ss_meta = fmeta['shutter_sound']

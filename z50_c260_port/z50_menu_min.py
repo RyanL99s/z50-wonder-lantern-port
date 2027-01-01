@@ -224,6 +224,8 @@ def add_menu_min(plan, info: dict) -> dict:
 
     stamp_addr = int(info['date_stamp']['mode_word'], 16)
     rn_addr = int(info['red_night']['mode_word'], 16)
+    rn_applied_addr = int(info['red_night']['applied_word'], 16)
+    rn_apply_fn = int(info['red_night']['apply_fn'], 16)
     star_addr = int(info['starlight']['mode_word'], 16)
     grain_addr = int(info['film_grain']['mode_word'], 16)
     soft_addr = int(info['soft_focus']['mode_word'], 16)
@@ -435,7 +437,12 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr r0, [sp, #48]; cmp r0, #{CFG_SIZE}; bne lc_done;
         ldr r0, [sp, #52]; {constant("r1", CFG_MAGIC)} cmp r0, r1; bne lc_done;
         ldrb r0, [sp, #56]; cmp r0, #2; bhi lc_r1; {constant("r4", stamp_addr)} str r0, [r4];
-        lc_r1: ldrb r0, [sp, #57]; cmp r0, #3; bhi lc_r2; {constant("r4", rn_addr)} str r0, [r4];
+        lc_r1: ldrb r0, [sp, #57]; cmp r0, #3; bhi lc_r2;
+        {constant("r4", rn_addr)} str r0, [r4];
+        {constant("r4", rn_applied_addr)} movs r1, #0; str r1, [r4];
+        cmp r0, #0; beq lc_r2;
+        {constant("r12", rn_apply_fn | 1)} blx r12;
+        {constant("r4", rn_applied_addr)} str r0, [r4];
         lc_r2: ldrb r0, [sp, #58]; cmp r0, #3; bhi lc_r3; {constant("r4", star_addr)} str r0, [r4];
         lc_r3: ldrb r0, [sp, #59]; cmp r0, #3; bhi lc_r4; {constant("r4", grain_addr)} str r0, [r4];
         lc_r4: ldrb r0, [sp, #60]; cmp r0, #3; bhi lc_r5; {constant("r4", soft_addr)} str r0, [r4];
@@ -621,6 +628,11 @@ def add_menu_min(plan, info: dict) -> dict:
         cr_neg: cmp r0, #0; bge cr_hi; adds r0, r0, r3; b cr_neg;
         cr_hi: cmp r0, r3; blt cr_store; subs r0, r0, r3; b cr_hi;
         cr_store: str r0, [r6]; mov r4, r0;
+        cmp r7, #1; bne cr_no_rn;
+        {constant("r2", rn_applied_addr)} movs r1, #0; str r1, [r2];
+        {constant("r12", rn_apply_fn | 1)} blx r12;
+        {constant("r2", rn_applied_addr)} str r0, [r2];
+        cr_no_rn:
         cmp r7, #{LUT_ROW_IDX}; bne cr_no_lut;
         {constant("r12", load_lut_slot | 1)} blx r12;
         cr_no_lut:
