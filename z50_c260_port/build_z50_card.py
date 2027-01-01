@@ -584,6 +584,11 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     )
 
     # 7 & 8. soft-focus + photo-lut (17^3 WL3L 3D LUT) chained on jpeg_encode @ 0x100A9EBA
+    import z50_parallel
+    par_info = z50_parallel.build_par_for(plan)
+    par_for_addr = int(par_info['par_for'], 16) & ~1
+    info['photo_parallel'] = par_info
+
     Z50_JPEG = 0x100A9EBA
     Z50_JPEG_STOCK = bytes.fromhex('2de9f041012605460021')
     Z50_JPEG_CALLERS = (0x100B95C8, 0x100B971A, 0x100B995C, 0x100B9ACC, 0x100B9C66)
@@ -1042,13 +1047,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r0, [sp, #32]; cmp r0, #0; bne jp_lut_pass;
         b jp_stamp_pass;
 
-        // --- photo-lut (+ optional fused SIMD film-grain): 32^3 packed 9-bit delta-YUV + 32-byte bursts ---
-        // Each u32 entry at index (y>>3)|((cb>>3)<<5)|((cr>>3)<<10) packs signed 9-bit (dY, dCb, dCr)
-        // in bits [8:0], [17:9], [26:18] (range -256..+255 -> exact even for saturated channel swaps).
-        // Hoisting cbcr_base keeps both Y lookups in the same 128 B (2 cache-line) slice.
-        // Stack slots used: [sp+48]=grain_mask, [sp+52]=y_ptr, [sp+56]=c_ptr, [sp+60]=rng,
-        //   [sp+68]=grain_bias, [sp+72]=y_end, [sp+76]=y_idx, [sp+80]=y1_ptr (NV12), [sp+84]=burst_end.
-        // Never touches [sp+64] (cache_mask) or [sp+112] (dedup_active guard).
+        // --- photo-lut (+ optional fused SIMD film-grain): dual-core par_for + 32^3 delta-YUV9 + 32B bursts ---
+        // Dispatches jp_lut_chunk(arg, start, end, who) over both cores via Z30-ported par_for
+        // (16 rows/chunk for NV16, 8 row-pairs/chunk for NV12) on full-size images (h >= 512),
+        // or runs single-core on caller for small thumbnails.
         jp_lut_pass:
         ldr r11, [sp, #32];
         cmp r11, #0; beq jp_grain_pass;
@@ -1062,19 +1064,84 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_gf_m2:
         {c('r0', 0x0F0F0F0F)} {c('r1', 0x08080808)}
         lut_gr_set:
-        str r0, [sp, #48]; str r1, [sp, #68];
-        cbz r0, lut_rng_ok;
-        {c('r0', Z50_JP_MS_CLOCK)} ldr r0, [r0];
-        {c('r1', 0x6D2B79F5)} eors r0, r0, r1; it eq; moveq r0, r1;
-        str r0, [sp, #60];
+        mov r6, r0; mov r7, r1;
+        movs r8, #0;
+        cbz r6, lut_rng_ok;
+        {c('r0', Z50_JP_MS_CLOCK)} ldr r8, [r0];
+        {c('r1', 0x6D2B79F5)} eors r8, r8, r1; it eq; moveq r8, r1;
         lut_rng_ok:
-        movs r5, #0; str r5, [sp, #76];
-        ldr r0, [sp, #24]; cmp r0, #2; beq lut_nv12_row;
+        // Build 44-byte arg descriptor in fresh 48 B sub-frame (never overlaps cache_mask [64] / dedup [112]!).
+        sub sp, #48;
+        ldr r0, [sp, #48 + 0]; str r0, [sp, #0];
+        ldr r0, [sp, #48 + 4]; str r0, [sp, #4];
+        ldr r0, [sp, #48 + 8]; str r0, [sp, #8];
+        ldr r0, [sp, #48 + 12]; str r0, [sp, #12];
+        ldr r0, [sp, #48 + 16]; str r0, [sp, #16];
+        ldr r0, [sp, #48 + 20]; str r0, [sp, #20];
+        ldr r0, [sp, #48 + 24]; str r0, [sp, #24];
+        str r11, [sp, #28];
+        str r6, [sp, #32];
+        str r7, [sp, #36];
+        str r8, [sp, #40];
+        // count/step: NV16 -> (h, 16); NV12 -> ((h+1)>>1, 8)
+        ldr r2, [sp, #20];
+        movs r3, #16;
+        ldr r0, [sp, #24]; cmp r0, #2; bne lut_disp_chk;
+        adds r2, r2, #1; lsrs r2, r2, #1;
+        movs r3, #8;
+        lut_disp_chk:
+        ldr r0, [sp, #20]; cmp r0, #512; blo lut_disp_1c;
+        adr.w r0, jp_lut_chunk; adds r0, #1;
+        mov r1, sp;
+        {c('r12', par_for_addr | 1)} blx r12;
+        b lut_disp_done;
+        lut_disp_1c:
+        mov r0, sp; movs r1, #0; movs r3, #0;
+        bl jp_lut_chunk;
+        lut_disp_done:
+        add sp, #48;
+        b jp_stamp_pass;
 
-        // NV16 (fmt=1): row-pointer stepping + 32-byte ldmia/stmia burst (16 pairs / 32 px per burst).
+        // Re-entrant chunk worker: jp_lut_chunk(r0=arg, r1=start, r2=end, r3=who)
+        // AAPCS: push {{r4-r11, r12, lr}} (40 B) + sub sp, #120 (120 B) = 160 B (8-byte aligned).
+        // Stack slots: [0..24]=y_buf..fmt, [48]=grain_mask, [52]=y_ptr, [56]=c_ptr, [60]=rng,
+        //   [68]=grain_bias, [72]=y_end, [76]=y_idx, [80]=y1_ptr (NV12), [84]=burst_end, [104]=end_row.
+        jp_lut_chunk:
+        push {{r4-r11, r12, lr}};
+        sub sp, #120;
+        mov r4, r0; mov r5, r1; mov r6, r2;
+        ldr r0, [r4, #0]; str r0, [sp, #0];
+        ldr r0, [r4, #4]; str r0, [sp, #4];
+        ldr r0, [r4, #8]; str r0, [sp, #8];
+        ldr r0, [r4, #12]; str r0, [sp, #12];
+        ldr r0, [r4, #16]; str r0, [sp, #16];
+        ldr r7, [r4, #20]; str r7, [sp, #20];
+        ldr r8, [r4, #24]; str r8, [sp, #24];
+        ldr r11, [r4, #28];
+        ldr r0, [r4, #32]; str r0, [sp, #48];
+        ldr r1, [r4, #36]; str r1, [sp, #68];
+        // Per-chunk deterministic grain seed (thread-safe across both cores!)
+        cbz r0, jlc_seed_ok;
+        ldr r0, [r4, #40];
+        movw r1, #0x79B1; movt r1, #0x9E37;
+        mul r1, r1, r5; eors r0, r0, r1;
+        it eq; moveq r0, #1;
+        str r0, [sp, #60];
+        jlc_seed_ok:
+        cmp r8, #2; beq jlc_nv12_init;
+        cmp r6, r7; it hi; movhi r6, r7;
+        str r5, [sp, #76]; str r6, [sp, #104];
+        b lut_nv16_row;
+        jlc_nv12_init:
+        lsls r5, r5, #1; lsls r6, r6, #1;
+        cmp r6, r7; it hi; movhi r6, r7;
+        str r5, [sp, #76]; str r6, [sp, #104];
+        b lut_nv12_row;
+
+        // NV16 (fmt=1): row-pointer stepping + 32-byte ldmia/stmia burst + PLD prefetch.
         lut_nv16_row:
         ldr r5, [sp, #76];
-        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
+        ldr r0, [sp, #104]; cmp r5, r0; bhs jlc_done;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         str r6, [sp, #52];
         ldr r0, [sp, #16]; add r0, r6, r0; str r0, [sp, #72];
@@ -1092,8 +1159,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         sub sp, #64;
         mvn lr, #0;
         lut_nv16_b32_loop:
-        ldr r6, [sp, #64 + 52]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
-        ldr r7, [sp, #64 + 56]; ldmia r7, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
+        ldr r6, [sp, #64 + 52]; pld [r6, #64]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
+        ldr r7, [sp, #64 + 56]; pld [r7, #64]; ldmia r7, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
         {_lut_nv16_unrolled}
         // Optional fused SIMD grain on [sp+0..31] (all cached in stack, 0 DRAM!)
         ldr r10, [sp, #64 + 48]; cmp r10, #0; beq lut_nv16_wb;
@@ -1178,10 +1245,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r0, r0, r5; usat r0, #8, r0;
         lgs_ret: bx lr;
 
-        // NV12 (fmt=2): 2 rows per step + 32-byte ldmia/stmia burst (64 px per burst, cbcr_base hoisted per 4 px!).
+        // NV12 (fmt=2): 2 rows per step + 32-byte ldmia/stmia burst + PLD prefetch.
         lut_nv12_row:
         ldr r5, [sp, #76];
-        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
+        ldr r0, [sp, #104]; cmp r5, r0; bhs jlc_done;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         str r6, [sp, #52];
         ldr r2, [sp, #16]; add r2, r6, r2; str r2, [sp, #72];
@@ -1205,9 +1272,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r6, r4; bhs lut_nv12_tail;
         sub sp, #96;
         lut_nv12_b32_loop:
-        ldr r6, [sp, #96 + 52]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
-        ldr r6, [sp, #96 + 80]; ldmia r6, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
-        ldr r7, [sp, #96 + 56]; ldmia r7, {{r0-r7}}; add r8, sp, #64; stmia r8, {{r0-r7}};
+        ldr r6, [sp, #96 + 52]; pld [r6, #64]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
+        ldr r6, [sp, #96 + 80]; pld [r6, #64]; ldmia r6, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
+        ldr r7, [sp, #96 + 56]; pld [r7, #64]; ldmia r7, {{r0-r7}}; add r8, sp, #64; stmia r8, {{r0-r7}};
         str r11, [sp, #96 + 32];
         movs r10, #0;
         lut_nv12_bw:
@@ -1379,6 +1446,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r7, #2; str r7, [sp, #48 + 56];
         add sp, #16;
         pop {{r4-r10, pc}};
+
+        jlc_done:
+        add sp, #120;
+        pop {{r4-r11, r12, pc}};
 
         // --- film-grain: branchless 4-pixel ARMv7 SIMD (QADD8 + SSUB8 + USUB8 + SEL) ---
         // Uses 8-word (32 B = 32 px) ldmia/stmia bursts for uncached DRAM speed:
@@ -2669,7 +2740,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_yuv_ptr_word=hex(lut_yuv_ptr_addr),
         lut_expand_addr=hex(lut_expand_addr),
         lut_yuv_bytes=LUT_YUV32_BYTES,
-        format='WL3L v1 (17x17x17 u8 RGB, 14,747 B) -> 32^3 packed 9-bit delta-YUV (131,072 B)',
+        par_for=par_info['par_for'],
+        format='WL3L v1 (17x17x17 u8 RGB, 14,747 B) -> 32^3 packed 9-bit delta-YUV (131,072 B, dual-core par_for)',
         config='A:\\Z50\\LUT.BIN',
     )
     info['film_grain'] = dict(hook=hex(Z50_JPEG), mode_word=hex(grain_mode_addr), config='A:\\Z50\\GRAIN.ON')
