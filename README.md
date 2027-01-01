@@ -16,7 +16,7 @@
 
 ## Status Summary (16 / 37 Packaged + Experimental zh-Hans 8th-Tab Menu, 108 / 108 Card + 40 / 40 Menu Unicorn Tests)
 
-“Packaged” does not mean hardware-verified. Seven features passed on one camera (`bitrate-slowmo-uncap`, `video-rot`, `grid3x3`, `red-night`, `film-grain` Pass 5, `date-stamp` mode 1, `starlight` mode 2); others are partial, did not trigger, or are not yet tested on hardware.
+“Packaged” does not mean hardware-verified. Eight features passed on one camera (`bitrate-slowmo-uncap`, `video-rot`, `grid3x3`, `red-night`, `soft-focus` up to ~34% highlights, `film-grain` Pass 5, `date-stamp` mode 1, `starlight` mode 2); others are partial, did not trigger, or are not yet tested on hardware.
 
 | # | Feature | Control | Status |
 | :---: | :--- | :--- | :--- |
@@ -26,7 +26,7 @@
 | 4 | `mtp-fast` | Always on (`0x1053C0DC`) | Unicorn PASS (not yet HW tested) |
 | 5 | `grid3x3` | Native `d8` toggle (`0x106627C2..0x1066280E`, 6×u16 `3→2`) | **HW PASS** (native `d8` shows 3×3 grid) |
 | 6 | `red-night` | `Z50/REDNIGHT.ON` (`1`/`2`/`3`) | **HW PASS** (`2`: smooth & stable red screen) |
-| 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | **HW Partial (`737b9ff8`, dark/indoor `>160=1.4–3.1%` PASS: `0–2 s` solo, `2 s` single-shot fused with `grain=3`, `3–4 s` 0.87s burst)**: unrolled register-resident 32 B burst now drops bright insns/px to `7.25` solo / `10.74` fused (4096 px width); **bright-scene HW retest pending** |
+| 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | **HW PASS (`62bbc235`, 1 camera up to `33.7%` highlights)**: unrolled register-resident 32 B burst + fused `film-grain` (`DSC_1559` `31.4%` bright `2 s`; `DSC_1563..1565` 3-shot burst `135.6 MB` zero freeze, `~2–3 s/shot` SD-write cadence; `>50%` full-sky scene not yet tested) |
 | 8 | `photo-lut` | `Z50/LUT.BIN` (`WL3L` 17³ tetrahedral 3D LUT) | Unicorn PASS (fixed dedup guard `[sp,#112]`, `LUT.BIN` leak on error, odd NV12 chroma, `.cube` domain scaling; **retest on HW**) |
 | 9 | `film-grain` | `Z50/GRAIN.ON` (`1`/`2`/`3`) | **HW PASS (Pass 5)** (`GRAIN.ON=3 + STAMP.ON=1`: `5,352 ms → 739 ms`, **7.24×** via 4-slot dedup + 32 B `ldmia`/`stmia` bursts + SIMD; seed now mixes `0xC18FFFF0` ms clock — **retest on HW**) |
 | 10 | `date-stamp` | `Z50/STAMP.ON` (`1`/`2`) | **HW PASS** (`1`: orange date stamp, fast & stable; `STAMP=2` dedup guard `[sp,#112]` & hour/min bounds fixed — **retest `2` on HW**) |
