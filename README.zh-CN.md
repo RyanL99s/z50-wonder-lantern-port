@@ -60,7 +60,7 @@
 1. **`ex1630_021000.bi` 不是固件更新器**：该文件（`524,290 B`，Cortex-M 向量表位于 `0x08000000`）中对 `EG1630`、`BIN`、`CRC`、`Z_50`、`UPDATE`、`FLASH` 均为 **0 命中**，是副/电源 MCU 固件。真正的更新器位于 **`EG` (`eg1630_026000.bi`) 内部**：分发表 `0x11368550`（16 B 步长）为 `EX1630??.BIN` → `0x101B7EA7`、`EG1630??.BIN` → `0x101B7EA3`、`Z_50_???.BIN` → `0x0`（空指针）、`_TPT01??.BIN` → `0x101B7EAB`；三个非空回调均为 `movs r0, #1; bx lr`。
 2. **`loader_cell` 已迁至 `0xC19015F0` 并加固校验（详见 [HOOK_AND_LOADER_CELL_AUDIT.md](z50_c260_port/HOOK_AND_LOADER_CELL_AUDIT.md)）**：
    - 从 `bodyvr + 0x3F0`（`0xC19019F0`）迁入 `th_brk` 与 `bodyvr` 之间 `0xD8` B 全零对齐空白区 `0xC1901528..0xC19015FF`（`0` 静态引用，低于 `scatter[11]` ZI 起点 `0xC1901A00` 共 `0x410` B；注意静态无引用本身不能单独证明运行期绝对空闲）。
-   - 按 `@RealCaCl2` 在 `wonder-lantern-z30#154` 的审阅建议：`build_z50_card.py` 已将 `assert` 替换为显式 `ValueError`（`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES`，`python -O` 下仍生效），保留旧哈希对照表，并补齐负向测试与 `0x5e0aec7f` ↔ `0x5710151b` 双向 `S=05` 错配拒绝测试（当时 `python -O` 下 `94/94` PASS；当前已扩展至 **`112/112` 主补丁 + `43/43` 菜单 PASS**）。
+   - 按 `@RealCaCl2` 在 `wonder-lantern-z30#154` 的审阅建议：`build_z50_card.py` 已将 `assert` 替换为显式 `ValueError`（`validate_loader_cell` + `Z50_KNOWN_OCCUPIED_RANGES`，`python -O` 下仍生效），保留旧哈希对照表，并补齐负向测试与 `0x5e0aec7f` ↔ `0x5710151b` 双向 `S=05` 错配拒绝测试（当时 `python -O` 下 `94/94` PASS；当前已扩展至 **`112/112` 主补丁 + `47/47` 菜单 PASS**）。
    - 同时修复致命常量 **`Z50_FS_OK`: `0x04370080` → `0x04390080`**（Z50 中 `130` 处命中）及真机捕获的 **`jpeg_encode @ 0x100A9EBA` 漏解引用 `[r0]`**（`r0` 为 `desc**`）。
 3. **IMU 触发钩子（`0x101B0190`）与 Z30 同构**：Z50 `fff781fc 0128 c7d1` vs Z30 `0x1021C360` `fff76afc 0128 c7d1`。
 4. **容量边界**：输出 `EG163026.BIN` 为 `31,409,130 B`（`0x1DF43EA`），距 `0x1E00000`（30 MiB）仍有约 **47 KiB** 余量，距 32 MiB 仍有约 **2.05 MiB** 余量。
@@ -86,8 +86,8 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`17,968 B`，`tail=16,972 B`，`relocs=67`，`edits=27`，`body_crc32=0xf8d53cda`，`resident_id=0x5e0aec7f`） | `541698bb392a86607647cc2e398857879661883046f4b0c73a72087f71403948` | 本机 `check_repro.py`（**112/112** Unicorn，`python -O`；`red-night` 开机/唤醒自动恢复已真机 PASS；含 `jp_busy` 守卫） |
-| 实验版菜单 `Z50/WL.PATCH`（`25,612 B`，`tail=23,732 B`，`relocs=230`，`edits=36`，`init=2`，`body_crc32=0xe0addbb3`，简体中文路线 1，6 行） | `b937561d07f717c1f5c46caa988afd8f7d425c09c9745cecd37b6a2ec3279bb1` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**43/43** Unicorn；**`red-night` 纯暗红 + 开机/唤醒自动恢复**、`STAMP=2`、颗粒种子、`SOFT=3` 亮场、**6 行 Setup/回放串字重查**与 **LUT 切槽色彩变化**均已真机 PASS；含 `load_lut_slot` `dmb ish` 防竞态修复） |
+| `Z50/WL.PATCH`（`19,520 B`，`tail=18,508 B`，`relocs=71`，`edits=27`，`init=1`，`body_crc32=0x0c5b5c17`，`resident_id=0x5e0aec7f`） | `66c9be5584c98fc4930e052f18d49d64e4347a4ac280f62037e50632f84336e2` | 本机 `check_repro.py`（**112/112** Unicorn，`python -O`；双核 `par_for` `step=32` / `PLD #128` 加速 `photo-lut` 与独立 `film-grain`；含 `red-night` 开机/唤醒自动恢复与 `jp_busy` 守卫） |
+| 实验版菜单 `Z50/WL.PATCH`（`27,472 B`，`tail=25,536 B`，`relocs=244`，`edits=36`，`init=2`，`body_crc32=0x551a0476`，简体中文路线 1，6 行） | `914d83ab10e4c41cda94dd8c436d3d81362949ec89c195d5d59650ce27a8173c` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**47/47** Unicorn；**双核 `par_for` 提速真机 PASS**；**冷启动 `lut_keepalive` 免开菜单自动生效真机 PASS**；`red-night` 纯暗红 + 开机/唤醒自动恢复、`STAMP=2`、颗粒种子、`SOFT=3` 亮场、6 行 Setup/回放串字重查与 LUT 切槽色彩变化均已真机 PASS） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -96,7 +96,7 @@
 
 ## 四、本地构建与 Unicorn 仿真复现
 
-> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`112/112` 主补丁 + `43/43` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
+> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`112/112` 主补丁 + `47/47` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
 
 环境依赖：Python 3.11+（`pip install -r requirements.txt`），同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
 - `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`
