@@ -396,7 +396,7 @@ def add_menu_min(plan, info: dict) -> dict:
     format_row = plan.alloc(bytes(112))
     open_root = plan.alloc(bytes(192))
     page_get_stub = plan.alloc(bytes(80))
-    route_stub = plan.alloc(bytes(512))
+    route_stub = plan.alloc(bytes(576))
     store_clamp = plan.alloc(bytes(64))
     restore_after = plan.alloc(bytes(192))
     restore_wrap = plan.alloc(bytes(48))
@@ -984,7 +984,8 @@ def add_menu_min(plan, info: dict) -> dict:
         rt_open_pk:
         ldrh r0, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r0, r0, r2;
         {constant("r12", picker_open | 1)} blx r12;
-        b rt_ret;
+        add sp, #4; pop {{r1-r6, lr}};
+        {constant("r0", PICKER_PAGE)} bx lr;
         rt_back:
         {constant("r2", cfg_dirty_cell)} ldr r0, [r2]; cmp r0, #0; beq rt_stock;
         {constant("r12", save_cfg | 1)} blx r12;
@@ -1007,13 +1008,15 @@ def add_menu_min(plan, info: dict) -> dict:
         b rt_ret;
         pk_cancel:
         {constant("r12", picker_close | 1)} blx r12;
-        b rt_ret;
+        add sp, #4; pop {{r1-r6, lr}};
+        {constant("r0", ROOT_PAGE)} bx lr;
         pk_ok:
         ldrh r1, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r1, r1, r2;
         {constant("r0", picker_state)} ldr r0, [r0, #0];
         {constant("r12", set_row_value | 1)} blx r12;
         {constant("r12", picker_close | 1)} blx r12;
-        b rt_ret;
+        add sp, #4; pop {{r1-r6, lr}};
+        {constant("r0", ROOT_PAGE)} bx lr;
         pk_up: movs r5, #0; subs r5, #1; b pk_move;
         pk_down: movs r5, #1;
         pk_move:
@@ -1039,7 +1042,7 @@ def add_menu_min(plan, info: dict) -> dict:
         pop {{r0-r6, lr}};
         push.w {{r4-r8, sb, sl, lr}}; movs r5, r0; mov r6, r1; movw sb, #{STAY_DEST};
         ldr.w pc, ={ROUTE_RESUME | 1};
-    ''', route_stub, 512))
+    ''', route_stub, 576))
 
     plan.put(store_clamp, assemble(f'''
         ldrh r1, [r0, #0x18]; ldrh r0, [r0, #0x16]; add r1, r0;

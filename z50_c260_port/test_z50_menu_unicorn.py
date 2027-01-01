@@ -492,7 +492,7 @@ def main() -> int:
     cfg_after_ok = bytes(sim_rt.vfs.get('A:\\Z50\\WL.CFG', b''))
     expected_cfg1 = struct.pack('<IBBBBBBBB', mm.CFG_MAGIC, 1, 0, 0, 0, 0, 0, 0, 0)
     check('ROOT Right/OK opens PICKER_PAGE with * mark; Down+OK commits, saves WLC2 WL.CFG & returns to ROOT_PAGE',
-          (rc_open, rc_dn, rc_ok) == (mm.STAY_DEST,) * 3
+          (rc_open, rc_dn, rc_ok) == (mm.PICKER_PAGE, mm.STAY_DEST, mm.ROOT_PAGE)
           and (pk_scr, pk_scrl) == (0, 0)
           and pk_rendered.get(263) == '日期水印'
           and pk_rendered.get(264) == '关闭' and pk_rendered.get(272) == '*'
@@ -508,7 +508,7 @@ def main() -> int:
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_DOWN)
     rc_can2 = sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_MENU_BACK)
     check('PICKER_PAGE Left & MENU_BACK cancel without modifying value & return to ROOT_PAGE',
-          (rc_can1, rc_can2) == (mm.STAY_DEST, mm.STAY_DEST) and _rt_modes()[0] == 1,
+          (rc_can1, rc_can2) == (mm.ROOT_PAGE, mm.ROOT_PAGE) and _rt_modes()[0] == 1,
           f'modes={_rt_modes()}')
 
     # Row 4 (cursor = screen 3 + scroll 1 = 4, Soft Focus): OK opens picker, Up wraps 0->3, OK commits 3
