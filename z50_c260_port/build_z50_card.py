@@ -434,15 +434,153 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     # state words: +0 net_mode (0/1/2), +4 net_last_win, +8 af_mode (0/1), +12 af_applied (0/1)
     pri_state_addr = plan.alloc(struct.pack('<4I', 0, 0xFFFFFFFF, 0, 0))
     pri_tick_slot = plan.alloc(bytes(320))
+    # 5b. battery-percent (ported from Z30 features/photo/battery_percent.py)
+    # Verified Z50 C 2.60 anchors:
+    #   IMAGE = 0x1045D710 (24B exact), RECT = 0x1045CEB0 (32B exact), CLEAR = 0x1045D3F2 (24B exact)
+    #   VOLTAGE = 0xC2357E60 (BatteryCheckService.c block 0xC2357E44 + 0x1C, 1-of-1 match to Z30 0xC236CE44)
+    Z50_VG_CLEAR = 0x1045D3F2
+    Z50_BATT_VOLTAGE = 0xC2357E44 + 0x1C  # 0xC2357E60
+    BATT_VOLT_MIN, BATT_VOLT_MAX = 5000, 9500
+    BATT_CURVE = (
+        (8480, 100), (8380, 95), (8300, 90), (8240, 85), (8120, 80), (8040, 75), (7980, 70),
+        (7900, 65), (7820, 60), (7780, 55), (7760, 50), (7720, 45), (7680, 40), (7660, 35),
+        (7620, 30), (7580, 25), (7540, 20), (7500, 15), (7460, 10), (7300, 5), (6620, 0),
+    )
+    BATT_GLYPHS = (0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF, 0x52A5)
+    def _batt_runs():
+        tbl = []
+        for bits in range(8):
+            found, k = [], 0
+            while k < 3:
+                if bits & (4 >> k):
+                    ln = 1
+                    while k + ln < 3 and bits & (4 >> (k + ln)):
+                        ln += 1
+                    found.append((k, ln)); k += ln
+                else:
+                    k += 1
+            found += [(0, 0)] * (2 - len(found))
+            tbl.append(struct.pack('4B', found[0][0], found[0][1], found[1][0], found[1][1]))
+        return b''.join(tbl)
+    batt_glyphs_addr = plan.alloc(struct.pack('<11H', *BATT_GLYPHS))
+    batt_runs_addr = plan.alloc(_batt_runs())
+    batt_curve_addr = plan.alloc(b''.join(struct.pack('<2H', mv, pct) for mv, pct in BATT_CURVE))
+    # batt_draw(r0=img_desc) -> r0=1 if battery icon replaced, 0 to draw stock image.
+    # AAPCS: push {r4-r11, lr} (36 B) + sub sp, #12 = 48 B (8-byte aligned).
+    batt_draw_code = assemble(f'''
+        push {{r4-r11, lr}}; sub sp, #12;
+        mov r4, r0;
+        ldrh r1, [r4, #0x14]; cmp r1, #60; bne bp_stock;
+        ldrh r1, [r4, #0x16]; cmp r1, #32; bne bp_stock;
+        ldrsh r6, [r4, #0x18]; ldrsh r7, [r4, #0x1a];
+        cmp r6, #80; bhs bp_stock;
+        sub r1, r7, #392; cmp r1, #38; bhs bp_stock;
+        bl bp_est; cmp r5, #100; bhi bp_stock;
+        {c('r8', Z50_VG_CLEAR | 1)} mov.w r10, #0;
+        mov r0, r6; mov r1, r7; movs r2, #60; movs r3, #32; bl bp_rect;
+        {c('r8', Z50_VG_RECT | 1)}
+        {c('r10', 0xFFFFFFFF)} cmp r5, #20; bhi bp_col; {c('r10', 0xE62E2EFF)}
+        bp_col:
+        mov r9, r10;
+        mov.w r10, #0x80; adds r0, r6, #2; adds r1, r7, #4; movs r2, #52; movs r3, #24; bl bp_rect;
+        mov r10, r9;
+        mov r0, r6; adds r1, r7, #2; movs r2, #56; movs r3, #2; bl bp_rect;
+        mov r0, r6; adds r1, r7, #28; movs r2, #56; movs r3, #2; bl bp_rect;
+        mov r0, r6; adds r1, r7, #4; movs r2, #2; movs r3, #24; bl bp_rect;
+        adds r0, r6, #54; adds r1, r7, #4; movs r2, #2; movs r3, #24; bl bp_rect;
+        adds r0, r6, #56; adds r1, r7, #11; movs r2, #4; movs r3, #10; bl bp_rect;
+        cmp r5, #100; blo bp_two;
+        movs r0, #1; strb r0, [sp]; movs r0, #0; strb r0, [sp, #1]; strb r0, [sp, #2]; movs r1, #3; b bp_pct;
+        bp_two:
+        movs r0, #10; udiv r1, r5, r0; mls r2, r1, r0, r5; movs r3, #0;
+        cmp r1, #0; beq bp_ones; strb r1, [sp]; movs r3, #1;
+        bp_ones:
+        add r0, sp, r3; strb r2, [r0]; adds r3, #1; mov r1, r3;
+        bp_pct:
+        add r0, sp, r1; movs r2, #10; strb r2, [r0]; adds r1, #1;
+        mov r9, r1;
+        movs r0, #12; mul r0, r0, r1; subs r0, #3; lsrs r0, r0, #1; rsb r0, r0, #28; add r11, r6, r0;
+        movs r4, #0;
+        bp_next:
+        cmp r4, r9; bhs bp_done;
+        add r1, sp, r4; ldrb r0, [r1];
+        {c('r1', batt_glyphs_addr)} ldrh r0, [r1, r0, lsl #1];
+        mov r1, r11; bl bp_glyph;
+        add.w r11, r11, #12; adds r4, #1; b bp_next;
+        bp_done:
+        movs r0, #1; add sp, #12; pop {{r4-r11, pc}};
+        bp_stock:
+        movs r0, #0; add sp, #12; pop {{r4-r11, pc}};
+
+        bp_est:
+        {c('r0', Z50_BATT_VOLTAGE)} ldr r0, [r0];
+        movw r1, #{BATT_VOLT_MIN}; cmp r0, r1; blo bp_bad;
+        movw r1, #{BATT_VOLT_MAX}; cmp r0, r1; bhi bp_bad;
+        {c('r1', batt_curve_addr)} ldrh r2, [r1]; cmp r0, r2; bhs bp_full;
+        movs r3, #1;
+        bp_scan:
+        add.w r12, r1, r3, lsl #2; ldrh r2, [r12]; cmp r0, r2; bhs bp_fnd;
+        adds r3, #1; cmp r3, #{len(BATT_CURVE)}; blo bp_scan;
+        movs r5, #0; bx lr;
+        bp_fnd:
+        ldrh r5, [r12, #2]; ldrh r3, [r12, #-4]; ldrh r12, [r12, #-2];
+        subs r0, r0, r2; sub.w r12, r12, r5; mul r0, r0, r12; subs r3, r3, r2; udiv r0, r0, r3; adds r5, r5, r0; bx lr;
+        bp_full: movs r5, #100; bx lr;
+        bp_bad: movs r5, #101; bx lr;
+
+        bp_rect:
+        push {{lr}}; sub sp, #28;
+        str r0, [sp];
+        mov.w r12, #480; sub.w r12, r12, r1; sub.w r12, r12, r3; str r12, [sp, #4];
+        str r2, [sp, #8]; str r3, [sp, #12]; str r10, [sp, #16];
+        movs r0, #0; str r0, [sp, #20]; str r0, [sp, #24];
+        mov r0, sp; blx r8;
+        add sp, #28; pop {{pc}};
+
+        bp_glyph:
+        push {{r4-r6, r11, lr}}; sub sp, #4;
+        mov r5, r0; mov r11, r1; movs r4, #0;
+        bp_row:
+        rsb r0, r4, #4; add.w r0, r0, r0, lsl #1; lsr.w r0, r5, r0; and r0, r0, #7;
+        {c('r1', batt_runs_addr)} ldr r6, [r1, r0, lsl #2];
+        ubfx r2, r6, #8, #8; cmp r2, #0; beq bp_sec;
+        ubfx r0, r6, #0, #8; add.w r0, r0, r0, lsl #1; add r0, r11;
+        add.w r1, r4, r4, lsl #1; add r1, r7; adds r1, #8;
+        add.w r2, r2, r2, lsl #1; movs r3, #3; bl bp_rect;
+        bp_sec:
+        ubfx r2, r6, #24, #8; cmp r2, #0; beq bp_nr;
+        ubfx r0, r6, #16, #8; add.w r0, r0, r0, lsl #1; add r0, r11;
+        add.w r1, r4, r4, lsl #1; add r1, r7; adds r1, #8;
+        add.w r2, r2, r2, lsl #1; movs r3, #3; bl bp_rect;
+        bp_nr:
+        adds r4, #1; cmp r4, #5; blo bp_row;
+        add sp, #4; pop {{r4-r6, r11, pc}};
+    ''', plan.address, 896)
+    batt_draw_addr = plan.alloc(batt_draw_code)
     grid_draw_code = assemble(f'''
-        {n(Z50_VG_IMAGE)}
         push {{r4,r5}};
+        mov r4,r0;
+        {c('r12', batt_draw_addr | 1)} blx r12;
+        cmp r0,#0; bne after_img;
+        mov r0,r4;
+        {n(Z50_VG_IMAGE)}
+        after_img:
         {c('r0', Z50_UI_PHASE)} ldrb r0,[r0]; cmp r0,#1; beq ok_phase; cmp r0,#2; bne done;
         ok_phase:
         {c('r12', pri_tick_slot | 1)} blx r12;
         done: pop {{r4,r5}};
         add sp,#0x5c; pop {{pc}};
-    ''', plan.address, 64)
+    ''', plan.address, 80)
+    info['battery_percent'] = dict(
+        site=hex(Z50_WRAP_SITE),
+        entry=hex(batt_draw_addr | 1),
+        voltage_address=hex(Z50_BATT_VOLTAGE),
+        battery_block=hex(0xC2357E44),
+        voltage_range_mv=[BATT_VOLT_MIN, BATT_VOLT_MAX],
+        low_percent=20,
+        entries=dict(image=hex(Z50_VG_IMAGE), rect=hex(Z50_VG_RECT), clear=hex(Z50_VG_CLEAR)),
+        always_on=True,
+    )
     grid_draw = plan.alloc(grid_draw_code)
     after = grid_entry + len(prologue)
     jlen = 8 if after % 4 == 0 else 10
