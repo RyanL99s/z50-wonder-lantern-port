@@ -552,8 +552,8 @@ def main() -> int:
     other_ctx = 0xC6100100
     sim2.uc.mem_write(0xC1809E48 + 0x1C, struct.pack('<I', lcd_ctx))
     r_in = [i * 32 for i in range(33)]
-    g_in = [i * 32 for i in range(33)]
-    b_in = [i * 32 for i in range(33)]
+    g_in = [i * 24 for i in range(33)]
+    b_in = [i * 16 for i in range(33)]
     r_buf, g_buf, b_buf = 0xC6101000, 0xC6101100, 0xC6101200
     sim2.uc.mem_write(r_buf, struct.pack('<33H', *r_in))
     sim2.uc.mem_write(g_buf, struct.pack('<33H', *g_in))

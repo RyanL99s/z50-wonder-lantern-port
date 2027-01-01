@@ -463,7 +463,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     rn_scales_addr = plan.alloc(struct.pack('<4I', 0, 256, 140, 72))
     # 0x102684FC is `ldr r2, [pc, #0x108]` (=0x20141000) -> replay non-PC-relatively!
     # AAPCS: push {r0-r8, lr} = 40 B + sub sp #144 = 184 B (8-byte aligned).
-    # Stack after sub sp,#144: [sp+144]=saved r0, [sp+148]=saved r1, [sp+184]=caller b_buf.
+    # Stack after sub sp,#144: [sp+144]=saved r0, [sp+148]=saved r1, [sp+152]=saved r2 (r_buf), [sp+184]=caller b_buf.
     rn_wrap_code = assemble(f'''
         push {{r0-r8, lr}};
         {c('r4', Z50_LCD_MGR)} ldr r4, [r4, #0x1c];
@@ -475,7 +475,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         cmp r5, #3; bhi rn_pass;
         {c('r0', rn_scales_addr)} ldr r5, [r0, r5, lsl #2];
         sub sp, #144;
-        ldr r6, [sp, #184];
+        ldr r6, [sp, #152];
         add r1, sp, #8;
         add r2, sp, #76;
         movs r3, #0; movs r7, #0;
