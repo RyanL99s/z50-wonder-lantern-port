@@ -27,7 +27,7 @@
 | 5 | `grid3x3` | Native `d8` toggle (`0x106627C2..0x1066280E`, 6×u16 `3→2`) | **HW PASS** (native `d8` shows 3×3 grid) |
 | 6 | `red-night` | `Z50/REDNIGHT.ON` (`1`/`2`/`3`) | **HW PASS (`2`, prior build)**; fixed `rn_wrap_code` `[sp,#184]→[sp,#152]` (`saved r2` = `r_buf`, verified with distinct R/G/B tables in Unicorn) — **retest on HW** |
 | 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | **HW PASS (`62bbc235`, 1 camera up to `33.7%` highlights)**: unrolled register-resident 32 B burst + fused `film-grain` (`DSC_1559` `31.4%` bright `2 s`; `DSC_1563..1565` 3-shot burst `135.6 MB` zero freeze, `~2–3 s/shot` SD-write cadence; `>50%` full-sky scene not yet tested) |
-| 8 | `photo-lut` | `Z50/LUT.BIN` or menu Row 5 (`LUT01..08.BIN`, `WL3L` 17³) | Unicorn PASS (**rebuilt fast engine**: `lut_expand_yuv32` expands once into 128 KiB `32³` packed 9-bit delta-YUV in `pool[0]` 16 MiB `"General"` pool + 32 B `ldmia`/`stmia` burst `jp_lut_pass` + fused SIMD grain; `LUT06` benchmark **`128.0 → 18.6 insns/px` NV16**, **`129.5 → 19.5 insns/px` NV12**, 12× fewer LUT reads, **pending HW retest**; prior scalar build hung/reset camera on real HW) |
+| 8 | `photo-lut` | `Z50/LUT.BIN` or menu Row 5 (`LUT01..08.BIN`, `WL3L` 17³) | **HW Partial (`3ed266de`, `LUT02.BIN`)**: pre-expanded 128 KiB `32³` packed 9-bit delta-YUV (`pool[0]` `"General"` 16 MiB) + 32 B `ldmia`/`stmia` bursts + fused SIMD grain (`LUT06` benchmark `128.0 → 18.6` NV16 / `129.5 → 19.5` NV12 insns/px); **saves with color, no freeze/black-screen reset, `~3–4 s` to playback** (further speedup & other slots pending HW) |
 | 9 | `film-grain` | `Z50/GRAIN.ON` (`1`/`2`/`3`) | **HW PASS (Pass 5)** (`GRAIN.ON=3 + STAMP.ON=1`: `5,352 ms → 739 ms`, **7.24×** via 4-slot dedup + 32 B `ldmia`/`stmia` bursts + SIMD; seed now mixes `0xC18FFFF0` ms clock — **retest on HW**) |
 | 10 | `date-stamp` | `Z50/STAMP.ON` (`1`/`2`) | **HW PASS** (`1`: orange date stamp, fast & stable; `STAMP=2` dedup guard `[sp,#112]` & hour/min bounds fixed — **retest `2` on HW**) |
 | 11 | `iso-double-click` | `Z50/ISODBL.ON` (`1`) | **HW Did Not Trigger** (`(1, 0x20000000)` key mask unverified on Z50) |
@@ -36,7 +36,7 @@
 | 14 | `af-priority` | `Z50/AFPRI.ON` (`1`) | Unicorn PASS (not yet HW tested) |
 | 15 | `shutter-sound` | `Z50/SHUTTER.ON` (`1`–`6`) + `Z50/SHUTTER.WAV` | Unicorn PASS (not yet HW tested; Z30 silent key `0x188C` absent on Z50) |
 | 16 | `track-recover` | `Z50/TRKREC.ON` (`1`) | Unicorn PASS (not yet HW tested) |
-| + | `menu-min` (experimental) | `z50_menu_min.py` (`output/z50_card_menu_test/`, 6 rows, Simplified Chinese Route 1, `WLC2` 12 B `WL.CFG`) | **HW PASS (5-row core UX + text-bleed check)**: zh-Hans displays, wake-red gone, physical `OK` (`key=0x1B -> 0x270`) saves `WL.CFG` without cycling, Setup & Playback text-bleed check **PASS** (maintainer confirmed `#8278329677`); **Row 5 `色彩滤镜` (fast `32³` delta-YUV burst `LUT01..08.BIN`, `43/43` Unicorn) pending HW retest** |
+| + | `menu-min` (experimental) | `z50_menu_min.py` (`output/z50_card_menu_test/`, 6 rows, Simplified Chinese Route 1, `WLC2` 12 B `WL.CFG`) | **HW PASS (5-row core UX + text-bleed check) + Row 5 Partial**: zh-Hans displays, wake-red gone, physical `OK` (`key=0x1B -> 0x270`) saves `WL.CFG` without cycling, Setup & Playback text-bleed check **PASS** (`#8278329677`); Row 5 `色彩滤镜` (`2:正片`, `3ed266de`) **saves with color, no reset, `~3–4 s` to playback** |
 
 ### Recent Critical Fixes (2026-12-29 – 2026-12-31)
 - **`jp_process` dedup guard clobber (`review` #2)**: Expanded frame `sub sp, #112` → `sub sp, #120` (160 B total with 40 B push, 8-byte aligned) and moved the dedup-active guard from `[sp,#60]` (overwritten by LUT PRNG and 15 B `STAMP=2` text) to **`[sp,#112]`**; added LUT+grain and `STAMP=2` dedup regression tests.
@@ -114,6 +114,6 @@ python z50_c260_port/cube_to_z50_lut.py your_look.cube output/z50_card/Z50/LUT.B
 
 ## 中文简要说明
 
-- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0`、`jpeg_encode [r0]` 解引用、去重守卫 `[sp,#60]→[sp,#112]`（解决 LUT 与 `STAMP=2` 双重叠加）、`STAMP=2` 时/分越界校验、全量 AAPCS 8 字节栈对齐、`LUT.BIN` 错误路径释放、NV12 奇数边界色度与 `.cube` 域缩放；实验性第 8 标签菜单已按**路线 1** 升级为简体中文（纯 SD 卡 `WL.PATCH`、复用原厂 `font[2]` 847 字、不重刷 `EG163026.BIN`）；本地通过 **`106/106` 主补丁 + `39/39` 菜单 Unicorn 仿真（含 `python -O`）**。`GRAIN.ON=3 + STAMP.ON=1` Pass 5 真机实测 `5,352 ms → 739 ms`（**7.24x**），早期英文菜单 `0ab13223` 已真机验证可进入并调整；最新 `review` 补丁待上机复测。**仍属早期 WIP，不能保证 0% 变砖风险。**
+- **状态**：已修复 `Z50_FS_OK=0x04390080`、`loader_cell=0xC19015F0`、`jpeg_encode [r0]` 解引用、去重守卫 `[sp,#60]→[sp,#112]`、`STAMP=2` 时/分越界校验、全量 AAPCS 8 字节栈对齐、`red-night` `[sp,#184]→[sp,#152]`、`photo-lut` 预展开 `32³` delta-YUV9 + 32 B 突发引擎；实验性第 8 标签菜单已按**路线 1** 升级为简体中文（6 行，复用原厂 `font[2]` 847 字、不重刷 `EG163026.BIN`）；本地通过 **`111/111` 主补丁 + `43/43` 菜单 Unicorn 仿真（含 `python -O`）**。`GRAIN.ON=3 + STAMP.ON=1` Pass 5 真机 `739 ms`（**7.24x**），柔焦 `62bbc235` 亮场 `2 s` / 3 连拍零卡死，中文菜单 Setup/回放无串字，**高速 `photo-lut`（`3ed266de`，`2:正片`）真机正常出彩落盘、无黑屏重启，回放等待约 `3–4 s`**（待继续优化）。**仍属早期 WIP，不能保证 0% 变砖风险。**
 - **版权说明**：本仓库**不包含任何尼康原厂固件或二进制补丁**，请使用从尼康官网自行获取的 `Z_50_0260.bin` 在本地构建。
-- **后续计划**：上机复测本轮 `review` 构建（菜单首次空白与重启 `WL.CFG` 刷新、LUT 与 `STAMP=2` 去重、动态 `grain` 种子），并继续排查 `ISODBL.ON` 键掩码。
+- **后续计划**：进一步优化 `photo-lut`（压低 `3–4 s` 出图延迟）、真机复测 `red-night` `[sp,#152]` 与 `STAMP=2`，并继续排查 `ISODBL.ON` 键掩码。
