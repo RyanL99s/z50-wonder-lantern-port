@@ -115,6 +115,7 @@ Z50_FD_WRITE = 0x102924FA
 Z50_POOL_ALLOC = 0x10172348
 WL3L_MAGIC = 0x4C334C57
 WL3L_FILE_BYTES = 8 + 17 * 17 * 17 * 3
+LUT_YUV32_BYTES = 32 * 32 * 32 * 4
 LUT_SLOT_COUNT = 8
 LUT_ROW_IDX = 5
 
@@ -228,13 +229,16 @@ def add_menu_min(plan, info: dict) -> dict:
     soft_addr = int(info['soft_focus']['mode_word'], 16)
     lut_mode_addr = int(info['photo_lut']['lut_mode_word'], 16)
     lut_ptr_addr = int(info['photo_lut']['lut_ptr_word'], 16)
+    lut_yuv_ptr_addr = int(info['photo_lut']['lut_yuv_ptr_word'], 16)
+    lut_expand_addr = int(info['photo_lut']['lut_expand_addr'], 16)
 
     # --- 1. Persistent state cells & UTF-16LE string table ---
     last_tab_cell = plan.alloc(bytes(4))           # u16: 1 if last exited on 8th tab
     cfg_loaded_cell = plan.alloc(bytes(4))         # u32: 0=untried/missing at boot, 1=loaded or edited, 2=retried once on MENU open (missing)
     save_ok_cell = plan.alloc(struct.pack('<I', 1))# u32: result of most recent save_cfg (1=ok, 0=fail)
     cfg_dirty_cell = plan.alloc(bytes(4))          # u32: 1 if last save_cfg failed and should retry on EV_MENU_BACK
-    lut_buf_cell = plan.alloc(bytes(4))            # u32: cached single 14,747 B pool buffer (reused across slots 1..8)
+    lut_buf_cell = plan.alloc(bytes(4))            # u32: cached single 14,747 B WL3L pool buffer (reused across slots 1..8)
+    lut_yuv_buf_cell = plan.alloc(bytes(4))        # u32: cached single 131,072 B 32^3 delta-YUV pool buffer (reused!)
     cfg_path_ptr = plan.alloc(CFG_PATH)
     lut_legacy_ptr = plan.alloc(LUT_LEGACY_PATH)
     lut_slot_ptrs = [plan.alloc(p) for p in LUT_SLOT_PATHS]
@@ -315,7 +319,7 @@ def add_menu_min(plan, info: dict) -> dict:
     ))
 
     # Reserve code stubs (NO ROW_RENDER hook — root_cb[0] binds ROOT_PAGE widgets to UTF-16 kind 3!)
-    load_lut_slot = plan.alloc(bytes(416))
+    load_lut_slot = plan.alloc(bytes(640))
     load_cfg = plan.alloc(bytes(384))
     save_cfg = plan.alloc(bytes(320))
     put_u16 = plan.alloc(bytes(64))
@@ -336,9 +340,10 @@ def add_menu_min(plan, info: dict) -> dict:
     struct.pack_into('<I', root_cb_bytes, 0, root_cb0_wrap | 1)
     plan.put(root_cb, bytes(root_cb_bytes))
 
-    # --- 3b. load_lut_slot(r0=slot 0..8) -> r0 = 1 if loaded, 0 if off/missing/invalid ---
-    # Reuses ONE 14,747 B pool buffer (cached in lut_buf_cell, also adopting any legacy LUT.BIN
-    # buffer loaded by base init[0]). Slot 1 falls back to legacy A:\Z50\LUT.BIN if LUT01.BIN is absent.
+    # --- 3b. load_lut_slot(r0=slot 0..8) -> r0 = 1 if loaded, 0 if off/missing/invalid/OOM ---
+    # Reuses ONE 14,747 B WL3L buffer (lut_buf_cell) and ONE 131,072 B 32^3 delta-YUV buffer
+    # (lut_yuv_buf_cell), adopting any legacy LUT.BIN buffers loaded by base init[0].
+    # Slot 1 falls back to legacy A:\Z50\LUT.BIN if LUT01.BIN is absent.
     # AAPCS: push {r4-r7, lr} (20 B) + sub sp, #68 = 88 B (8-byte aligned).
     plan.put(load_lut_slot, assemble(f'''
         push {{r4-r7, lr}}; sub sp, #68;
@@ -348,6 +353,11 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r0", lut_ptr_addr)} ldr r0, [r0]; cmp r0, #0; beq ll_buf_ok;
         subs r5, r0, #8; str r5, [r4];
         ll_buf_ok:
+        {constant("r4", lut_yuv_buf_cell)} ldr r5, [r4];
+        cmp r5, #0; bne ll_yuv_ok;
+        {constant("r0", lut_yuv_ptr_addr)} ldr r0, [r0]; cmp r0, #0; beq ll_yuv_ok;
+        str r0, [r4];
+        ll_yuv_ok:
         cmp r7, #0; beq ll_off;
         cmp r7, #{LUT_SLOT_COUNT}; bhi ll_off;
         subs r1, r7, #1;
@@ -385,15 +395,26 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, sp; {_n(Z50_CLOSE)}
         ldr r0, [r5, #0]; {constant("r1", WL3L_MAGIC)} cmp r0, r1; bne ll_off;
         ldrh r0, [r5, #4]; cmp r0, #17; bne ll_off;
+        {constant("r4", lut_yuv_buf_cell)} ldr r6, [r4];
+        cmp r6, #0; bne ll_exp;
+        {constant("r0", LUT_YUV32_BYTES)} movs r1, #0; {_n(Z50_POOL_ALLOC)}
+        cmp r0, #0; beq ll_off;
+        mov r6, r0; str r6, [r4];
+        ll_exp:
+        adds r0, r5, #8; mov r1, r6;
+        {constant("r12", lut_expand_addr | 1)} blx r12;
+        cmp r0, #1; bne ll_off;
         adds r0, r5, #8; {constant("r1", lut_ptr_addr)} str r0, [r1];
+        {constant("r1", lut_yuv_ptr_addr)} str r6, [r1];
         movs r0, #1; b ll_ret;
         ll_close_off:
         mov r0, sp; {_n(Z50_CLOSE)}
         ll_off:
         {constant("r1", lut_ptr_addr)} movs r0, #0; str r0, [r1];
+        {constant("r1", lut_yuv_ptr_addr)} str r0, [r1];
         ll_ret:
         add sp, #68; pop {{r4-r7, pc}};
-    ''', load_lut_slot, 416))
+    ''', load_lut_slot, 640))
 
     # --- 4. Assemble WL.CFG load/save (WLC2, 12 B) ---
     # load_cfg() -> r0 = 1 (never blocks boot even if file missing or corrupt)
@@ -865,7 +886,10 @@ def add_menu_min(plan, info: dict) -> dict:
         rows=[lbl for lbl, _, _ in ROW_SPECS],
         mode_addrs=[hex(stamp_addr), hex(rn_addr), hex(star_addr), hex(grain_addr), hex(soft_addr), hex(lut_mode_addr)],
         lut_ptr_word=hex(lut_ptr_addr),
+        lut_yuv_ptr_word=hex(lut_yuv_ptr_addr),
+        lut_expand_addr=hex(lut_expand_addr),
         lut_buf_cell=hex(lut_buf_cell),
+        lut_yuv_buf_cell=hex(lut_yuv_buf_cell),
         new_geometry=hex(new_geometry),
         new_controls=hex(new_controls),
         new_dispatch=hex(new_dispatch),

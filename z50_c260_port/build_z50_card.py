@@ -523,7 +523,9 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
 
     soft_mode_addr = plan.alloc(struct.pack('<I', 0))   # 0=off, 1..3 glow strength
     lut_mode_addr = plan.alloc(struct.pack('<I', 0))    # 0=off, 1..8 slot (legacy LUT.BIN sets 1)
-    lut_ptr_addr = plan.alloc(struct.pack('<I', 0))     # pointer to 17^3*3 u8 RGB payload (0=off)
+    lut_ptr_addr = plan.alloc(struct.pack('<I', 0))     # pointer to raw 17^3*3 u8 RGB payload (0=off)
+    lut_yuv_ptr_addr = plan.alloc(struct.pack('<I', 0)) # pointer to expanded 32^3*4 B delta-YUV9 table (0=off)
+    LUT_YUV32_BYTES = 32 * 32 * 32 * 4                  # 131,072 B (128 KiB; 0.78% of 16 MiB pool[0] General)
     grain_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1..3 grain strength
     stamp_mode_addr = plan.alloc(struct.pack('<I', 0))  # 0=off, 1='YY MM DD, 2='YY MM DD HH:MM
     FONT_5X7 = bytes([
@@ -542,15 +544,6 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         0x00,0x04,0x04,0x00,0x04,0x04,0x00,  # : (12)
     ])
     font_addr = plan.alloc(FONT_5X7)
-    # 256-byte branchless film-grain weight LUT: 0 for Y=0 and Y=255, else 128 - |Y - 128|.
-    GRAIN_W = bytes([0] + [128 - abs(y - 128) for y in range(1, 255)] + [0])
-    # Pre-multiplied u16 tables for modes 1..3: GRAIN_KW[m-1][y] = (m * 6 * GRAIN_W[y]) (1,536 B total).
-    # Eliminates 1 multiply per pixel in fused LUT+grain (le_grain); standalone jp_grain_pass uses branchless SIMD since Pass 3.
-    GRAIN_KW = b''.join(
-        struct.pack('<256H', *(m * 6 * w for w in GRAIN_W))
-        for m in (1, 2, 3)
-    )
-    grain_kw_addr = plan.alloc(GRAIN_KW)
     # 4-slot circular (y_buf, w|h<<16, done_ms, active) dedup cache.
     # Real Z50 C 2.60 hardware invokes jpeg_encode twice back-to-back on identical buffers
     # (5568x3712, 1620x1080, 640x424); skipping duplicates within 500 ms cuts total time ~2x
@@ -616,7 +609,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         b jp_out;
         jp_hit:
         {c('r0', soft_mode_addr)} ldr r2, [r0];
-        {c('r0', lut_ptr_addr)} ldr r3, [r0];
+        {c('r0', lut_yuv_ptr_addr)} ldr r3, [r0];
         {c('r0', grain_mode_addr)} ldr r1, [r0];
         orrs r0, r2, r3; orrs r0, r0, r1;
         {c('r1', stamp_mode_addr)} ldr r1, [r1]; orrs r0, r0, r1;
@@ -902,233 +895,360 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         ldr r0, [sp, #32]; cmp r0, #0; bne jp_lut_pass;
         b jp_stamp_pass;
 
-        // --- photo-lut (+ optional fused film-grain): tetrahedral 17^3 + inline YCbCr + lazy chroma offsets ---
-        // Stack slots used: [sp+48]=grain_kw_ptr, [sp+52]=y_ptr, [sp+56]=c_ptr, [sp+60]=rng,
-        //   [sp+68]=cache_key, [sp+72]=cache_val, [sp+76]=cb_acc, [sp+80]=cr_acc,
-        //   [sp+84..92]=R/G/B_off (R_off=0x80000000 lazy sentinel), [sp+96]=cbcr_key,
-        //   [sp+100]=packed (cb,cr), [sp+104]=y_end, [sp+108]=y_idx (NV16) or y_ptr1 (NV12; 0 if odd last row).
+        // --- photo-lut (+ optional fused SIMD film-grain): 32^3 packed 9-bit delta-YUV + 32-byte bursts ---
+        // Each u32 entry at index (y>>3)|((cb>>3)<<5)|((cr>>3)<<10) packs signed 9-bit (dY, dCb, dCr)
+        // in bits [8:0], [17:9], [26:18] (range -256..+255 -> exact even for saturated channel swaps).
+        // Hoisting cbcr_base keeps both Y lookups in the same 128 B (2 cache-line) slice.
+        // Stack slots used: [sp+48]=grain_mask, [sp+52]=y_ptr, [sp+56]=c_ptr, [sp+60]=rng,
+        //   [sp+68]=grain_bias, [sp+72]=y_end, [sp+76]=y_idx, [sp+80]=y1_ptr (NV12), [sp+84]=burst_end.
+        // Never touches [sp+64] (cache_mask) or [sp+112] (dedup_active guard).
         jp_lut_pass:
         ldr r11, [sp, #32];
         cmp r11, #0; beq jp_grain_pass;
-        movs r1, #0;
-        ldr r0, [sp, #40];
-        cbz r0, lut_gr_set;
-        cmp r0, #3; bls lut_gr_ok; movs r0, #3;
-        lut_gr_ok: subs r0, #1; lsls r0, r0, #9;
-        {c('r1', grain_kw_addr)} add r1, r1, r0;
-        lut_gr_set: str r1, [sp, #48];
+        movs r0, #0; movs r1, #0;
+        ldr r2, [sp, #40]; cbz r2, lut_gr_set;
+        cmp r2, #1; beq lut_gf_m1;
+        cmp r2, #2; beq lut_gf_m2;
+        {c('r0', 0x1F1F1F1F)} {c('r1', 0x10101010)} b lut_gr_set;
+        lut_gf_m1:
+        {c('r0', 0x07070707)} {c('r1', 0x04040404)} b lut_gr_set;
+        lut_gf_m2:
+        {c('r0', 0x0F0F0F0F)} {c('r1', 0x08080808)}
+        lut_gr_set:
+        str r0, [sp, #48]; str r1, [sp, #68];
+        cbz r0, lut_rng_ok;
         {c('r0', Z50_JP_MS_CLOCK)} ldr r0, [r0];
         {c('r1', 0x6D2B79F5)} eors r0, r0, r1; it eq; moveq r0, r1;
         str r0, [sp, #60];
-        mvn r0, #0; str r0, [sp, #68];  // invalid 24-bit cache key
-        movs r5, #0; str r5, [sp, #108];
+        lut_rng_ok:
+        movs r5, #0; str r5, [sp, #76];
         ldr r0, [sp, #24]; cmp r0, #2; beq lut_nv12_row;
 
-        // NV16 (fmt=1): row-pointer stepping (0 mla inside x-loop!), horizontal pairs share (Cb, Cr) & lazy RGB offsets.
+        // NV16 (fmt=1): row-pointer stepping + 32-byte ldmia/stmia burst (16 pairs / 32 px per burst).
         lut_nv16_row:
-        ldr r5, [sp, #108];
+        ldr r5, [sp, #76];
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         str r6, [sp, #52];
-        ldr r0, [sp, #16]; add r0, r6, r0; str r0, [sp, #104];
+        ldr r0, [sp, #16]; add r0, r6, r0; str r0, [sp, #72];
         ldr r0, [sp, #4]; ldr r1, [sp, #12]; mla r7, r5, r1, r0;
         str r7, [sp, #56];
-        lut_nv16_x:
-        ldr r6, [sp, #52]; ldr r3, [sp, #104]; cmp r6, r3; bhs lut_nv16_next_y;
-        ldr r7, [sp, #56];
-        ldrb r2, [r7, #0]; ldrb r3, [r7, #1];
-        lsls r0, r2, #8; orr r0, r0, r3, lsl #16; str r0, [sp, #96];
-        subs r2, #128; subs r3, #128;
-        uxth r0, r2; orr r0, r0, r3, lsl #16; str r0, [sp, #100];
-        mov r0, #0x80000000; str r0, [sp, #84];
-        // Even pixel
-        ldrb r0, [r6, #0];
-        bl lut_eval_one;
-        str r1, [sp, #76]; str r2, [sp, #80];
-        ldr r6, [sp, #52]; strb r0, [r6, #0];
-        // Odd pixel (if in bounds)
-        add r3, r6, #1; ldr r4, [sp, #104]; cmp r3, r4; bhs lut_nv16_st_c;
-        ldrb r0, [r6, #1];
-        bl lut_eval_one;
-        ldr r6, [sp, #52]; strb r0, [r6, #1];
-        lut_nv16_st_c:
-        ldr r7, [sp, #56];
-        ldr r1, [sp, #76]; ldr r2, [sp, #80];
-        strb r1, [r7, #0]; strb r2, [r7, #1];
-        adds r6, #2; str r6, [sp, #52];
-        adds r7, #2; str r7, [sp, #56];
-        b lut_nv16_x;
-        lut_nv16_next_y:
-        ldr r5, [sp, #108]; adds r5, #1; str r5, [sp, #108]; b lut_nv16_row;
-
-        // NV12 (fmt=2): row-pointer stepping (0 mla inside x-loop!), 2x2 blocks share (Cb, Cr) & lazy RGB offsets.
-        lut_nv12_row:
+        lut_nv16_lead:
+        ldr r6, [sp, #52]; ldr r7, [sp, #56]; ldr r3, [sp, #72];
+        adds r0, r6, #2; cmp r0, r3; bhi lut_nv16_tail;
+        orr r0, r6, r7; tst r0, #3; beq lut_nv16_b32_init;
+        bl lut_nv16_pair;
+        b lut_nv16_lead;
+        lut_nv16_b32_init:
+        subs r4, r3, #31; str r4, [sp, #84];
+        cmp r6, r4; bhs lut_nv16_tail;
+        sub sp, #64;
+        lut_nv16_b32_loop:
+        ldr r6, [sp, #64 + 52]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
+        ldr r7, [sp, #64 + 56]; ldmia r7, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
+        movs r10, #0;
+        lut_nv16_bw:
+        ldr r0, [sp, r10];
+        add r8, sp, #32; ldr r1, [r8, r10];
+        // Pair 0 (y0, y1, cb0, cr0)
+        ubfx r2, r1, #3, #5; ubfx r3, r1, #11, #5;
+        orr r2, r2, r3, lsl #5; add r2, r11, r2, lsl #7;
+        ubfx r3, r0, #3, #5; ldr r4, [r2, r3, lsl #2];
+        ubfx r3, r0, #11, #5; ldr r5, [r2, r3, lsl #2];
+        uxtb r3, r0; sbfx r6, r4, #0, #9; adds r3, r3, r6; usat r3, #8, r3;
+        ubfx r6, r0, #8, #8; sbfx r7, r5, #0, #9; adds r6, r6, r7; usat r6, #8, r6;
+        orr r8, r3, r6, lsl #8;
+        uxtb r3, r1; sbfx r6, r4, #9, #9; sbfx r7, r5, #9, #9; add r6, r6, r7; add r3, r3, r6, asr #1; usat r3, #8, r3;
+        ubfx r6, r1, #8, #8; sbfx r7, r4, #18, #9; sbfx r4, r5, #18, #9; add r7, r7, r4; add r6, r6, r7, asr #1; usat r6, #8, r6;
+        orr r9, r3, r6, lsl #8;
+        // Pair 1 (y2, y3, cb1, cr1)
+        ubfx r2, r1, #19, #5; ubfx r3, r1, #27, #5;
+        orr r2, r2, r3, lsl #5; add r2, r11, r2, lsl #7;
+        ubfx r3, r0, #19, #5; ldr r4, [r2, r3, lsl #2];
+        lsrs r3, r0, #27; ldr r5, [r2, r3, lsl #2];
+        ubfx r3, r0, #16, #8; sbfx r6, r4, #0, #9; adds r3, r3, r6; usat r3, #8, r3;
+        lsrs r6, r0, #24; sbfx r7, r5, #0, #9; adds r6, r6, r7; usat r6, #8, r6;
+        orr r8, r8, r3, lsl #16; orr r8, r8, r6, lsl #24;
+        ubfx r3, r1, #16, #8; sbfx r6, r4, #9, #9; sbfx r7, r5, #9, #9; add r6, r6, r7; add r3, r3, r6, asr #1; usat r3, #8, r3;
+        lsrs r6, r1, #24; sbfx r7, r4, #18, #9; sbfx r4, r5, #18, #9; add r7, r7, r4; add r6, r6, r7, asr #1; usat r6, #8, r6;
+        orr r9, r9, r3, lsl #16; orr r9, r9, r6, lsl #24;
+        str r8, [sp, r10];
+        add r8, sp, #32; str r9, [r8, r10];
+        adds r10, #4; cmp r10, #32; blo lut_nv16_bw;
+        // Optional fused SIMD grain on [sp+0..31] (all cached in stack, 0 DRAM!)
+        ldr r10, [sp, #64 + 48]; cmp r10, #0; beq lut_nv16_wb;
+        str r11, [sp, #64 + 32];
+        ldr r9, [sp, #64 + 60]; ldr r11, [sp, #64 + 68];
+        {c('r8', 0x80808080)} {c('r12', 0x10101010)} {c('r3', 0xEFEFEFEF)}
         movs r5, #0;
+        lut_nv16_gr:
+        ldr r0, [sp, r5];
+        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
+        and r1, r9, r10; ssub8 r1, r1, r11;
+        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
+        usub8 r1, r0, r12; sel r2, r2, r0;
+        usub8 r1, r3, r0; sel r0, r2, r0;
+        str r0, [sp, r5];
+        adds r5, #4; cmp r5, #32; blo lut_nv16_gr;
+        str r9, [sp, #64 + 60];
+        ldr r11, [sp, #64 + 32];
+        lut_nv16_wb:
+        ldmia sp, {{r0-r7}}; ldr r8, [sp, #64 + 52]; stmia r8!, {{r0-r7}}; str r8, [sp, #64 + 52];
+        add r9, sp, #32; ldmia r9, {{r0-r7}}; ldr r9, [sp, #64 + 56]; stmia r9!, {{r0-r7}}; str r9, [sp, #64 + 56];
+        ldr r4, [sp, #64 + 84]; cmp r8, r4; blo lut_nv16_b32_loop;
+        add sp, #64;
+        lut_nv16_tail:
+        ldr r6, [sp, #52]; ldr r3, [sp, #72];
+        adds r0, r6, #2; cmp r0, r3; bhi lut_nv16_odd1;
+        bl lut_nv16_pair;
+        b lut_nv16_tail;
+        lut_nv16_odd1:
+        cmp r6, r3; bhs lut_nv16_next_y;
+        ldr r7, [sp, #56];
+        ldrb r0, [r6, #0]; ldrb r2, [r7, #0]; ldrb r3, [r7, #1];
+        ubfx r1, r2, #3, #5; ubfx r4, r3, #3, #5;
+        orr r1, r1, r4, lsl #5; add r1, r11, r1, lsl #7;
+        lsrs r4, r0, #3; ldr r4, [r1, r4, lsl #2];
+        sbfx r5, r4, #0, #9; adds r0, r0, r5; usat r0, #8, r0;
+        sbfx r5, r4, #9, #9; adds r2, r2, r5; usat r2, #8, r2;
+        sbfx r5, r4, #18, #9; adds r3, r3, r5; usat r3, #8, r3;
+        bl lut_grain_scalar;
+        strb r0, [r6, #0]; strb r2, [r7, #0]; strb r3, [r7, #1];
+        lut_nv16_next_y:
+        ldr r5, [sp, #76]; adds r5, #1; str r5, [sp, #76]; b lut_nv16_row;
+
+        // Scalar helper for 1 NV16 pair (2 px); reads/advances [sp+52]=y_ptr, [sp+56]=c_ptr; preserves r11.
+        lut_nv16_pair:
+        push {{r4-r9, lr}};
+        ldr r6, [sp, #28 + 52]; ldr r7, [sp, #28 + 56];
+        ldrb r0, [r6, #0]; ldrb r1, [r6, #1];
+        ldrb r2, [r7, #0]; ldrb r3, [r7, #1];
+        ubfx r4, r2, #3, #5; ubfx r5, r3, #3, #5;
+        orr r4, r4, r5, lsl #5; add r4, r11, r4, lsl #7;
+        lsrs r5, r0, #3; ldr r8, [r4, r5, lsl #2];
+        lsrs r5, r1, #3; ldr r9, [r4, r5, lsl #2];
+        sbfx r5, r8, #0, #9; adds r0, r0, r5; usat r0, #8, r0;
+        sbfx r5, r9, #0, #9; adds r1, r1, r5; usat r1, #8, r1;
+        sbfx r4, r8, #9, #9; sbfx r5, r9, #9, #9; add r4, r4, r5; add r2, r2, r4, asr #1; usat r2, #8, r2;
+        sbfx r4, r8, #18, #9; sbfx r5, r9, #18, #9; add r4, r4, r5; add r3, r3, r4, asr #1; usat r3, #8, r3;
+        strb r2, [r7, #0]; strb r3, [r7, #1];
+        ldr r4, [sp, #28 + 48]; cbz r4, lnp_st;
+        // Apply scalar grain to r0 then r1 using stack slots offset +28
+        cmp r0, #16; blo lnp_g1; cmp r0, #239; bhi lnp_g1;
+        ldr r5, [sp, #28 + 60];
+        eor r5, r5, r5, lsl #13; eor r5, r5, r5, lsr #17; eor r5, r5, r5, lsl #5;
+        str r5, [sp, #28 + 60];
+        ldr r8, [sp, #28 + 68];
+        and r5, r5, r4; uxtb r5, r5; uxtb r8, r8; subs r5, r5, r8;
+        adds r0, r0, r5; usat r0, #8, r0;
+        lnp_g1:
+        cmp r1, #16; blo lnp_st; cmp r1, #239; bhi lnp_st;
+        ldr r5, [sp, #28 + 60];
+        eor r5, r5, r5, lsl #13; eor r5, r5, r5, lsr #17; eor r5, r5, r5, lsl #5;
+        str r5, [sp, #28 + 60];
+        ldr r8, [sp, #28 + 68];
+        and r5, r5, r4; uxtb r5, r5; uxtb r8, r8; subs r5, r5, r8;
+        adds r1, r1, r5; usat r1, #8, r1;
+        lnp_st:
+        strb r0, [r6, #0]; strb r1, [r6, #1];
+        adds r6, #2; str r6, [sp, #28 + 52];
+        adds r7, #2; str r7, [sp, #28 + 56];
+        pop {{r4-r9, pc}};
+
+        // Scalar grain on single byte r0 (called directly from jp_lut_pass frame)
+        lut_grain_scalar:
+        ldr r4, [sp, #48]; cbz r4, lgs_ret;
+        cmp r0, #16; blo lgs_ret; cmp r0, #239; bhi lgs_ret;
+        ldr r5, [sp, #60];
+        eor r5, r5, r5, lsl #13; eor r5, r5, r5, lsr #17; eor r5, r5, r5, lsl #5;
+        str r5, [sp, #60];
+        ldr r1, [sp, #68];
+        and r5, r5, r4; uxtb r5, r5; uxtb r1, r1; subs r5, r5, r1;
+        adds r0, r0, r5; usat r0, #8, r0;
+        lgs_ret: bx lr;
+
+        // NV12 (fmt=2): 2 rows per step + 32-byte ldmia/stmia burst (64 px per burst, cbcr_base hoisted per 4 px!).
+        lut_nv12_row:
+        ldr r5, [sp, #76];
         ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
         ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
         str r6, [sp, #52];
-        ldr r2, [sp, #16]; add r2, r6, r2; str r2, [sp, #104];
+        ldr r2, [sp, #16]; add r2, r6, r2; str r2, [sp, #72];
         adds r3, r5, #1; ldr r0, [sp, #20]; cmp r3, r0; blo lut_nv12_has_r1;
         movs r1, #0; b lut_nv12_set_r1;
         lut_nv12_has_r1: add r1, r6, r1;
-        lut_nv12_set_r1: str r1, [sp, #108];
+        lut_nv12_set_r1: str r1, [sp, #80];
         lsrs r1, r5, #1;
         ldr r0, [sp, #4]; ldr r2, [sp, #12]; mla r7, r1, r2, r0;
         str r7, [sp, #56];
-        lut_nv12_x:
-        ldr r6, [sp, #52]; ldr r3, [sp, #104]; cmp r6, r3; bhs lut_nv12_next_y;
-        ldr r7, [sp, #56];
+        // If odd last row (y1_ptr == 0), reuse NV16 single-row scalar path directly!
+        ldr r0, [sp, #80]; cmp r0, #0; beq lut_nv12_odd_row;
+        lut_nv12_lead:
+        ldr r6, [sp, #52]; ldr r7, [sp, #56]; ldr r8, [sp, #80]; ldr r3, [sp, #72];
+        adds r0, r6, #2; cmp r0, r3; bhi lut_nv12_tail;
+        orr r0, r6, r7; orr r0, r0, r8; tst r0, #3; beq lut_nv12_b32_init;
+        bl lut_nv12_block;
+        b lut_nv12_lead;
+        lut_nv12_b32_init:
+        subs r4, r3, #31; str r4, [sp, #84];
+        cmp r6, r4; bhs lut_nv12_tail;
+        sub sp, #96;
+        lut_nv12_b32_loop:
+        ldr r6, [sp, #96 + 52]; ldmia r6, {{r0-r7}}; stmia sp, {{r0-r7}};
+        ldr r6, [sp, #96 + 80]; ldmia r6, {{r0-r7}}; add r8, sp, #32; stmia r8, {{r0-r7}};
+        ldr r7, [sp, #96 + 56]; ldmia r7, {{r0-r7}}; add r8, sp, #64; stmia r8, {{r0-r7}};
+        str r11, [sp, #96 + 32];
+        movs r10, #0;
+        lut_nv12_bw:
+        str r10, [sp, #96 + 88];
+        ldr r11, [sp, #96 + 32];
+        ldr r0, [sp, r10];
+        add r8, sp, #32; ldr r1, [r8, r10];
+        add r8, sp, #64; ldr r2, [r8, r10];
+        // Store Y0->[96+92], Y1->[96+96], C->[96+100]; build Y0_out/Y1_out/C_out in [104..108]? Even cleaner: save 2-half pairs!
+        str r0, [sp, #96 + 92]; str r1, [sp, #96 + 96]; str r2, [sp, #96 + 100];
+        movs r9, #0;
+        lut_nv12_bh:
+        ldr r0, [sp, #96 + 92]; ldr r1, [sp, #96 + 96]; ldr r2, [sp, #96 + 100];
+        lsl r3, r9, #4; lsrs r0, r0, r3; lsrs r1, r1, r3; lsrs r2, r2, r3;
+        ubfx r3, r2, #3, #5; ubfx r4, r2, #11, #5;
+        orr r3, r3, r4, lsl #5; add r3, r11, r3, lsl #7;
+        // Look up 4 pixels (y00, y10, y01, y11) in the same 128 B slice!
+        ubfx r4, r0, #3, #5; ldr r4, [r3, r4, lsl #2];
+        ubfx r5, r0, #11, #5; ldr r5, [r3, r5, lsl #2];
+        ubfx r6, r1, #3, #5; ldr r6, [r3, r6, lsl #2];
+        ubfx r7, r1, #11, #5; ldr r7, [r3, r7, lsl #2];
+        // Update 4 Y bytes
+        uxtb r8, r0; sbfx r12, r4, #0, #9; adds r8, r8, r12; usat r8, #8, r8;
+        ubfx r0, r0, #8, #8; sbfx r12, r5, #0, #9; adds r0, r0, r12; usat r0, #8, r0;
+        orr r0, r8, r0, lsl #8;
+        uxtb r8, r1; sbfx r12, r6, #0, #9; adds r8, r8, r12; usat r8, #8, r8;
+        ubfx r1, r1, #8, #8; sbfx r12, r7, #0, #9; adds r1, r1, r12; usat r1, #8, r1;
+        orr r1, r8, r1, lsl #8;
+        // Average dCb and dCr over all 4 pixels
+        sbfx r8, r4, #9, #9; sbfx r12, r5, #9, #9; add r8, r8, r12;
+        sbfx r12, r6, #9, #9; add r8, r8, r12; sbfx r12, r7, #9, #9; add r8, r8, r12;
+        uxtb r3, r2; add r3, r3, r8, asr #2; usat r3, #8, r3;
+        sbfx r8, r4, #18, #9; sbfx r12, r5, #18, #9; add r8, r8, r12;
+        sbfx r12, r6, #18, #9; add r8, r8, r12; sbfx r12, r7, #18, #9; add r8, r8, r12;
+        ubfx r2, r2, #8, #8; add r2, r2, r8, asr #2; usat r2, #8, r2;
+        orr r2, r3, r2, lsl #8;
+        // Store halfwords back into stack word!
+        ldr r10, [sp, #96 + 88]; add r10, r10, r9, lsl #1;
+        strh r0, [sp, r10];
+        add r8, sp, #32; strh r1, [r8, r10];
+        add r8, sp, #64; strh r2, [r8, r10];
+        adds r9, #1; cmp r9, #2; blo lut_nv12_bh;
+        ldr r10, [sp, #96 + 88]; adds r10, #4; cmp r10, #32; blo lut_nv12_bw;
+        ldr r11, [sp, #96 + 32];
+        // Optional fused SIMD grain on Y0 ([sp+0..31]) and Y1 ([sp+32..63])
+        ldr r10, [sp, #96 + 48]; cmp r10, #0; beq lut_nv12_wb;
+        ldr r9, [sp, #96 + 60]; ldr r11, [sp, #96 + 68];
+        {c('r8', 0x80808080)} {c('r12', 0x10101010)} {c('r3', 0xEFEFEFEF)}
+        movs r5, #0;
+        lut_nv12_gr:
+        ldr r0, [sp, r5];
+        eor r9, r9, r9, lsl #13; eor r9, r9, r9, lsr #17; eor r9, r9, r9, lsl #5;
+        and r1, r9, r10; ssub8 r1, r1, r11;
+        eor r2, r0, r8; qadd8 r2, r2, r1; eor r2, r2, r8;
+        usub8 r1, r0, r12; sel r2, r2, r0;
+        usub8 r1, r3, r0; sel r0, r2, r0;
+        str r0, [sp, r5];
+        adds r5, #4; cmp r5, #64; blo lut_nv12_gr;
+        str r9, [sp, #96 + 60];
+        ldr r11, [sp, #96 + 32];
+        lut_nv12_wb:
+        ldmia sp, {{r0-r7}}; ldr r8, [sp, #96 + 52]; stmia r8!, {{r0-r7}}; str r8, [sp, #96 + 52];
+        add r9, sp, #32; ldmia r9, {{r0-r7}}; ldr r9, [sp, #96 + 80]; stmia r9!, {{r0-r7}}; str r9, [sp, #96 + 80];
+        add r9, sp, #64; ldmia r9, {{r0-r7}}; ldr r9, [sp, #96 + 56]; stmia r9!, {{r0-r7}}; str r9, [sp, #96 + 56];
+        ldr r4, [sp, #96 + 84]; cmp r8, r4; blo lut_nv12_b32_loop;
+        add sp, #96;
+        lut_nv12_tail:
+        ldr r6, [sp, #52]; ldr r3, [sp, #72];
+        adds r0, r6, #2; cmp r0, r3; bhi lut_nv12_odd1;
+        bl lut_nv12_block;
+        b lut_nv12_tail;
+        lut_nv12_odd1:
+        cmp r6, r3; bhs lut_nv12_next_y;
+        // 1x2 column at right edge (divide dCb/dCr by 2)
+        ldr r7, [sp, #56]; ldr r8, [sp, #80];
+        ldrb r0, [r6, #0]; ldrb r1, [r8, #0];
         ldrb r2, [r7, #0]; ldrb r3, [r7, #1];
-        lsls r0, r2, #8; orr r0, r0, r3, lsl #16; str r0, [sp, #96];
-        subs r2, #128; subs r3, #128;
-        uxth r0, r2; orr r0, r0, r3, lsl #16; str r0, [sp, #100];
-        mov r0, #0x80000000; str r0, [sp, #84];
-        movs r0, #0; str r0, [sp, #76]; str r0, [sp, #80];
-        // Pixel (0, 0)
-        ldrb r0, [r6, #0];
-        bl lut_eval_one;
-        ldr r3, [sp, #76]; adds r3, r1; str r3, [sp, #76];
-        ldr r3, [sp, #80]; adds r3, r2; str r3, [sp, #80];
-        ldr r6, [sp, #52]; strb r0, [r6, #0];
-        // Pixel (1, 0)
-        add r3, r6, #1; ldr r4, [sp, #104]; cmp r3, r4; bhs lut_nv12_r1;
-        ldrb r0, [r6, #1];
-        bl lut_eval_one;
-        ldr r3, [sp, #76]; adds r3, r1; str r3, [sp, #76];
-        ldr r3, [sp, #80]; adds r3, r2; str r3, [sp, #80];
-        ldr r6, [sp, #52]; strb r0, [r6, #1];
-        // Row y+1
-        lut_nv12_r1:
-        ldr r6, [sp, #108]; cmp r6, #0; beq lut_nv12_st_c;
-        ldrb r0, [r6, #0];
-        bl lut_eval_one;
-        ldr r3, [sp, #76]; adds r3, r1; str r3, [sp, #76];
-        ldr r3, [sp, #80]; adds r3, r2; str r3, [sp, #80];
-        ldr r6, [sp, #108]; strb r0, [r6, #0];
-        // Pixel (1, 1)
-        ldr r3, [sp, #52]; add r3, r3, #1; ldr r4, [sp, #104]; cmp r3, r4; bhs lut_nv12_st_c;
-        ldrb r0, [r6, #1];
-        bl lut_eval_one;
-        ldr r3, [sp, #76]; adds r3, r1; str r3, [sp, #76];
-        ldr r3, [sp, #80]; adds r3, r2; str r3, [sp, #80];
-        ldr r6, [sp, #108]; strb r0, [r6, #1];
-        lut_nv12_st_c:
-        movs r0, #0;
-        ldr r6, [sp, #52]; add r3, r6, #1; ldr r4, [sp, #104]; cmp r3, r4; it lo; addlo r0, r0, #1;
-        ldr r4, [sp, #108]; cmp r4, #0; it ne; addne r0, r0, #1;
+        ubfx r4, r2, #3, #5; ubfx r5, r3, #3, #5;
+        orr r4, r4, r5, lsl #5; add r4, r11, r4, lsl #7;
+        lsrs r5, r0, #3; ldr r9, [r4, r5, lsl #2];
+        lsrs r5, r1, #3; ldr r10, [r4, r5, lsl #2];
+        sbfx r5, r9, #0, #9; adds r0, r0, r5; usat r0, #8, r0;
+        sbfx r5, r10, #0, #9; adds r1, r1, r5; usat r1, #8, r1;
+        sbfx r4, r9, #9, #9; sbfx r5, r10, #9, #9; add r4, r4, r5; add r2, r2, r4, asr #1; usat r2, #8, r2;
+        sbfx r4, r9, #18, #9; sbfx r5, r10, #18, #9; add r4, r4, r5; add r3, r3, r4, asr #1; usat r3, #8, r3;
+        strb r2, [r7, #0]; strb r3, [r7, #1];
+        mov r9, r1; bl lut_grain_scalar; strb r0, [r6, #0];
+        mov r0, r9; bl lut_grain_scalar; ldr r8, [sp, #80]; strb r0, [r8, #0];
+        b lut_nv12_next_y;
+        lut_nv12_odd_row:
+        ldr r6, [sp, #52]; ldr r3, [sp, #72];
+        adds r0, r6, #2; cmp r0, r3; bhi lut_nv12_or1;
+        bl lut_nv16_pair;
+        b lut_nv12_odd_row;
+        lut_nv12_or1:
+        cmp r6, r3; bhs lut_nv12_next_y;
         ldr r7, [sp, #56];
-        ldr r1, [sp, #76]; ldr r2, [sp, #80];
-        cmp r0, #2; bne lut_nv12_div12;
-        lsrs r1, r1, #2; lsrs r2, r2, #2; b lut_nv12_wr_c;
-        lut_nv12_div12:
-        cmp r0, #1; bne lut_nv12_wr_c;
-        lsrs r1, r1, #1; lsrs r2, r2, #1;
-        lut_nv12_wr_c:
-        strb r1, [r7, #0]; strb r2, [r7, #1];
-        adds r7, #2; str r7, [sp, #56];
-        ldr r6, [sp, #52]; adds r6, #2; str r6, [sp, #52];
-        ldr r6, [sp, #108]; cmp r6, #0; beq lut_nv12_x;
-        adds r6, #2; str r6, [sp, #108];
-        b lut_nv12_x;
+        ldrb r0, [r6, #0]; ldrb r2, [r7, #0]; ldrb r3, [r7, #1];
+        ubfx r1, r2, #3, #5; ubfx r4, r3, #3, #5;
+        orr r1, r1, r4, lsl #5; add r1, r11, r1, lsl #7;
+        lsrs r4, r0, #3; ldr r4, [r1, r4, lsl #2];
+        sbfx r5, r4, #0, #9; adds r0, r0, r5; usat r0, #8, r0;
+        sbfx r5, r4, #9, #9; adds r2, r2, r5; usat r2, #8, r2;
+        sbfx r5, r4, #18, #9; adds r3, r3, r5; usat r3, #8, r3;
+        bl lut_grain_scalar;
+        strb r0, [r6, #0]; strb r2, [r7, #0]; strb r3, [r7, #1];
         lut_nv12_next_y:
-        // Reconstruct y_idx cleanly: (y_end - width - y_buf) / y_stride + 2? Better: store y_idx in [sp+112]!
-        ldr r5, [sp, #104]; ldr r0, [sp, #16]; subs r5, r5, r0; ldr r0, [sp, #0]; subs r5, r5, r0;
-        ldr r0, [sp, #8]; udiv r5, r5, r0; adds r5, #2;
-        ldr r0, [sp, #20]; cmp r5, r0; bhs jp_stamp_pass;
-        ldr r0, [sp, #0]; ldr r1, [sp, #8]; mla r6, r5, r1, r0;
-        str r6, [sp, #52];
-        ldr r2, [sp, #16]; add r2, r6, r2; str r2, [sp, #104];
-        adds r3, r5, #1; ldr r0, [sp, #20]; cmp r3, r0; blo lut_nv12_has_r1b;
-        movs r1, #0; b lut_nv12_set_r1b;
-        lut_nv12_has_r1b: add r1, r6, r1;
-        lut_nv12_set_r1b: str r1, [sp, #108];
-        lsrs r1, r5, #1;
-        ldr r0, [sp, #4]; ldr r2, [sp, #12]; mla r7, r1, r2, r0;
-        str r7, [sp, #56];
-        b lut_nv12_x;
+        ldr r5, [sp, #76]; adds r5, #2; str r5, [sp, #76]; b lut_nv12_row;
 
-        // Zero push/pop leaf evaluator: tetrahedral 17^3 WL3L + inline BT.601 YCbCr + optional GRAIN_KW.
-        // Preserves r11=lut_ptr, lr, sp. Input: r0=Y. Output: r0=Y'(+grain), r1=Cb', r2=Cr'.
-        lut_eval_one:
-        ldr r1, [sp, #96]; orr r1, r0, r1;
-        ldr r2, [sp, #68]; cmp r1, r2; bne le_miss;
-        ldr r2, [sp, #72];
-        ubfx r0, r2, #0, #8; ubfx r1, r2, #8, #8; ubfx r2, r2, #16, #8;
-        b le_grain;
-        le_miss:
-        str r1, [sp, #68];
-        ldr r1, [sp, #84]; cmp r1, #0x80000000; bne le_rgb_ok;
-        ldr r2, [sp, #100]; sxth r10, r2; asrs r12, r2, #16;
-        movw r1, #359; mul r1, r12, r1; asrs r1, r1, #8; str r1, [sp, #84];
-        movs r2, #88; mul r2, r10, r2; movs r3, #183; mla r2, r12, r3, r2; asrs r2, r2, #8; str r2, [sp, #88];
-        movw r3, #454; mul r3, r10, r3; asrs r3, r3, #8; str r3, [sp, #92];
-        b le_have_off;
-        le_rgb_ok:
-        ldr r2, [sp, #88]; ldr r3, [sp, #92];
-        le_have_off:
-        adds r1, r0, r1; usat r1, #8, r1;
-        subs r2, r0, r2; usat r2, #8, r2;
-        adds r3, r0, r3; usat r3, #8, r3;
-        // For u8 RGB in 0..255, (v >> 4) is always in 0..15 and (v & 15) in 0..15.
-        lsrs r4, r1, #4; and r5, r1, #15;
-        lsrs r6, r2, #4; and r7, r2, #15;
-        lsrs r8, r3, #4; and r9, r3, #15;
-        movs r0, #3; mla r10, r4, r0, r11;
-        movs r0, #51; mla r10, r6, r0, r10;
-        movw r0, #867; mla r10, r8, r0, r10;
-        // 6-case tetrahedral sort -> r4=p_a, r6=p_b, r0..r3=weights (sum=16, all >=0)
-        cmp r5, r7; blo le_g_gt_r;
-        cmp r7, r9; blo le_rge_g_blt;
-        adds r4, r10, #3; adds r6, r10, #54;
-        rsb r0, r5, #16; subs r1, r5, r7; subs r2, r7, r9; mov r3, r9; b le_tetra;
-        le_rge_g_blt:
-        cmp r5, r9; blo le_b_r_g;
-        adds r4, r10, #3; addw r6, r10, #870;
-        rsb r0, r5, #16; subs r1, r5, r9; subs r2, r9, r7; mov r3, r7; b le_tetra;
-        le_b_r_g:
-        addw r4, r10, #867; addw r6, r10, #870;
-        rsb r0, r9, #16; subs r1, r9, r5; subs r2, r5, r7; mov r3, r7; b le_tetra;
-        le_g_gt_r:
-        cmp r5, r9; blo le_ggt_blt;
-        adds r4, r10, #51; adds r6, r10, #54;
-        rsb r0, r7, #16; subs r1, r7, r5; subs r2, r5, r9; mov r3, r9; b le_tetra;
-        le_ggt_blt:
-        cmp r7, r9; blo le_b_g_r;
-        adds r4, r10, #51; addw r6, r10, #918;
-        rsb r0, r7, #16; subs r1, r7, r9; subs r2, r9, r5; mov r3, r5; b le_tetra;
-        le_b_g_r:
-        addw r4, r10, #867; addw r6, r10, #918;
-        rsb r0, r9, #16; subs r1, r9, r7; subs r2, r7, r5; mov r3, r5;
-        le_tetra:
-        addw r8, r10, #921;
-        // R' -> r5 (4 corners, 12 byte loads total, guaranteed in 0..255!)
-        ldrb r5, [r10, #0]; ldrb r12, [r4, #0]; mul r5, r5, r0; mla r5, r12, r1, r5;
-        ldrb r12, [r6, #0]; mla r5, r12, r2, r5; ldrb r12, [r8, #0]; mla r5, r12, r3, r5; lsrs r5, r5, #4;
-        // G' -> r7
-        ldrb r7, [r10, #1]; ldrb r12, [r4, #1]; mul r7, r7, r0; mla r7, r12, r1, r7;
-        ldrb r12, [r6, #1]; mla r7, r12, r2, r7; ldrb r12, [r8, #1]; mla r7, r12, r3, r7; lsrs r7, r7, #4;
-        // B' -> r9
-        ldrb r9, [r10, #2]; ldrb r12, [r4, #2]; mul r9, r9, r0; mla r9, r12, r1, r9;
-        ldrb r12, [r6, #2]; mla r9, r12, r2, r9; ldrb r12, [r8, #2]; mla r9, r12, r3, r9; lsrs r9, r9, #4;
-        // BT.601 RGB' -> (Y', Cb', Cr') using mls
-        movs r3, #77; mul r0, r5, r3; movs r3, #150; mla r0, r7, r3, r0; movs r3, #29; mla r0, r9, r3, r0;
-        lsrs r0, r0, #8; usat r0, #8, r0;
-        lsls r1, r9, #7; movs r3, #43; mls r1, r5, r3, r1; movs r3, #85; mls r1, r7, r3, r1;
-        asrs r1, r1, #8; adds r1, #128; usat r1, #8, r1;
-        lsls r2, r5, #7; movs r3, #107; mls r2, r7, r3, r2; movs r3, #21; mls r2, r9, r3, r2;
-        asrs r2, r2, #8; adds r2, #128; usat r2, #8, r2;
-        orr r3, r0, r1, lsl #8; orr r3, r3, r2, lsl #16; str r3, [sp, #72];
-        le_grain:
-        ldr r3, [sp, #48]; cbz r3, le_ret;
-        ldr r4, [sp, #60];
-        eor r4, r4, r4, lsl #13;
-        eor r4, r4, r4, lsr #17;
-        eor r4, r4, r4, lsl #5;
-        str r4, [sp, #60];
-        ldrh r3, [r3, r0, lsl #1];
-        eor r4, r4, #0x80; sxtb r4, r4;
-        mul r4, r4, r3; adds r0, r0, r4, asr #14; usat r0, #8, r0;
-        le_ret: bx lr;
+        // Scalar helper for 1 NV12 2x2 block; advances [sp+52], [sp+80], [sp+56]; preserves r11.
+        lut_nv12_block:
+        push {{r4-r10, lr}};
+        sub sp, #16;
+        ldr r6, [sp, #48 + 52]; ldr r7, [sp, #48 + 56]; ldr r8, [sp, #48 + 80];
+        ldrb r0, [r7, #0]; ldrb r1, [r7, #1];
+        ubfx r2, r0, #3, #5; ubfx r3, r1, #3, #5;
+        orr r2, r2, r3, lsl #5; add r2, r11, r2, lsl #7;
+        ldrb r4, [r6, #0]; lsrs r3, r4, #3; ldr r9, [r2, r3, lsl #2]; sbfx r3, r9, #0, #9; adds r4, r4, r3; usat r4, #8, r4; str r4, [sp, #0];
+        ldrb r4, [r6, #1]; lsrs r3, r4, #3; ldr r10, [r2, r3, lsl #2]; sbfx r3, r10, #0, #9; adds r4, r4, r3; usat r4, #8, r4; str r4, [sp, #4];
+        ldrb r4, [r8, #0]; lsrs r3, r4, #3; ldr r5, [r2, r3, lsl #2]; sbfx r3, r5, #0, #9; adds r4, r4, r3; usat r4, #8, r4; str r4, [sp, #8];
+        ldrb r4, [r8, #1]; lsrs r3, r4, #3; ldr r12, [r2, r3, lsl #2]; sbfx r3, r12, #0, #9; adds r4, r4, r3; usat r4, #8, r4; str r4, [sp, #12];
+        sbfx r2, r9, #9, #9; sbfx r3, r10, #9, #9; add r2, r2, r3;
+        sbfx r3, r5, #9, #9; add r2, r2, r3; sbfx r3, r12, #9, #9; add r2, r2, r3;
+        add r0, r0, r2, asr #2; usat r0, #8, r0;
+        sbfx r2, r9, #18, #9; sbfx r3, r10, #18, #9; add r2, r2, r3;
+        sbfx r3, r5, #18, #9; add r2, r2, r3; sbfx r3, r12, #18, #9; add r2, r2, r3;
+        add r1, r1, r2, asr #2; usat r1, #8, r1;
+        strb r0, [r7, #0]; strb r1, [r7, #1];
+        ldr r4, [sp, #48 + 48];
+        movs r9, #0;
+        lnb_wr:
+        ldr r0, [sp, r9];
+        cbz r4, lnb_st;
+        cmp r0, #16; blo lnb_st; cmp r0, #239; bhi lnb_st;
+        ldr r5, [sp, #48 + 60];
+        eor r5, r5, r5, lsl #13; eor r5, r5, r5, lsr #17; eor r5, r5, r5, lsl #5;
+        str r5, [sp, #48 + 60];
+        ldr r3, [sp, #48 + 68];
+        and r5, r5, r4; uxtb r5, r5; uxtb r3, r3; subs r5, r5, r3;
+        adds r0, r0, r5; usat r0, #8, r0;
+        lnb_st:
+        cmp r9, #8; bhs lnb_r1;
+        lsrs r1, r9, #2; strb r0, [r6, r1]; b lnb_nxt;
+        lnb_r1:
+        subs r1, r9, #8; lsrs r1, r1, #2; strb r0, [r8, r1];
+        lnb_nxt:
+        adds r9, #4; cmp r9, #16; blo lnb_wr;
+        adds r6, #2; str r6, [sp, #48 + 52];
+        adds r8, #2; str r8, [sp, #48 + 80];
+        adds r7, #2; str r7, [sp, #48 + 56];
+        add sp, #16;
+        pop {{r4-r10, pc}};
 
         // --- film-grain: branchless 4-pixel ARMv7 SIMD (QADD8 + SSUB8 + USUB8 + SEL) ---
         // Uses 8-word (32 B = 32 px) ldmia/stmia bursts for uncached DRAM speed:
@@ -1442,9 +1562,98 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         adds r5, #1; b jcbc_loop;
         jcbc_done: pop {{r4-r8, pc}};
     ''')
-    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 6656)
+    jpeg_pipe_code = assemble(jpeg_asm_src, plan.address, 8192)
     jpeg_stub = plan.alloc(jpeg_pipe_code)
     plan.edit(Z50_JPEG, jump(Z50_JPEG, jpeg_stub, 10), 'photo-lut+soft-focus+grain+stamp:jpeg_encode', Z50_JPEG_STOCK)
+
+    # Standalone pre-expander: lut_expand_yuv32(r0=wl3l_17x17x17_rgb, r1=yuv32_delta9_out) -> r0=1 (0 if NULL).
+    # Expands 17^3 WL3L RGB table ONCE (on boot or menu slot switch, ~5 ms) into 32^3 packed 9-bit
+    # signed (dY, dCb, dCr) entries (131,072 B, sequential writes), eliminating tetrahedral math from capture!
+    # AAPCS: push {r4-r11, lr} (36 B) + sub sp, #28 = 64 B (8-byte aligned).
+    lut_expand_src = _re.sub(r'//[^\n]*', '', '''
+        push {r4-r11, lr};
+        sub sp, #28;
+        cmp r0, #0; beq lx_fail;
+        cmp r1, #0; beq lx_fail;
+        mov r11, r0;
+        str r1, [sp, #0];
+        movs r4, #0;
+        lx_cr:
+        str r4, [sp, #4];
+        lsls r0, r4, #3; adds r0, #4; subs r12, r0, #128;
+        movw r1, #359; mul r1, r12, r1; asrs r1, r1, #8; str r1, [sp, #16];
+        movs r5, #0;
+        lx_cb:
+        str r5, [sp, #8];
+        ldr r4, [sp, #4]; lsls r0, r4, #3; adds r0, #4; subs r12, r0, #128;
+        lsls r0, r5, #3; adds r0, #4; subs r10, r0, #128;
+        movs r2, #88; mul r2, r10, r2; movs r3, #183; mla r2, r12, r3, r2; asrs r2, r2, #8; str r2, [sp, #20];
+        movw r3, #454; mul r3, r10, r3; asrs r3, r3, #8; str r3, [sp, #24];
+        movs r6, #0;
+        lx_y:
+        str r6, [sp, #12];
+        lsls r0, r6, #3; adds r0, #4;
+        ldr r1, [sp, #16]; ldr r2, [sp, #20]; ldr r3, [sp, #24];
+        adds r1, r0, r1; usat r1, #8, r1;
+        subs r2, r0, r2; usat r2, #8, r2;
+        adds r3, r0, r3; usat r3, #8, r3;
+        lsrs r4, r1, #4; and r5, r1, #15;
+        lsrs r6, r2, #4; and r7, r2, #15;
+        lsrs r8, r3, #4; and r9, r3, #15;
+        movs r0, #3; mla r10, r4, r0, r11;
+        movs r0, #51; mla r10, r6, r0, r10;
+        movw r0, #867; mla r10, r8, r0, r10;
+        cmp r5, r7; blo lx_g_gt_r;
+        cmp r7, r9; blo lx_rge_g_blt;
+        adds r4, r10, #3; adds r6, r10, #54;
+        rsb r0, r5, #16; subs r1, r5, r7; subs r2, r7, r9; mov r3, r9; b lx_tetra;
+        lx_rge_g_blt:
+        cmp r5, r9; blo lx_b_r_g;
+        adds r4, r10, #3; addw r6, r10, #870;
+        rsb r0, r5, #16; subs r1, r5, r9; subs r2, r9, r7; mov r3, r7; b lx_tetra;
+        lx_b_r_g:
+        addw r4, r10, #867; addw r6, r10, #870;
+        rsb r0, r9, #16; subs r1, r9, r5; subs r2, r5, r7; mov r3, r7; b lx_tetra;
+        lx_g_gt_r:
+        cmp r5, r9; blo lx_ggt_blt;
+        adds r4, r10, #51; adds r6, r10, #54;
+        rsb r0, r7, #16; subs r1, r7, r5; subs r2, r5, r9; mov r3, r9; b lx_tetra;
+        lx_ggt_blt:
+        cmp r7, r9; blo lx_b_g_r;
+        adds r4, r10, #51; addw r6, r10, #918;
+        rsb r0, r7, #16; subs r1, r7, r9; subs r2, r9, r5; mov r3, r5; b lx_tetra;
+        lx_b_g_r:
+        addw r4, r10, #867; addw r6, r10, #918;
+        rsb r0, r9, #16; subs r1, r9, r7; subs r2, r7, r5; mov r3, r5;
+        lx_tetra:
+        addw r8, r10, #921;
+        ldrb r5, [r10, #0]; ldrb r12, [r4, #0]; mul r5, r5, r0; mla r5, r12, r1, r5;
+        ldrb r12, [r6, #0]; mla r5, r12, r2, r5; ldrb r12, [r8, #0]; mla r5, r12, r3, r5; lsrs r5, r5, #4;
+        ldrb r7, [r10, #1]; ldrb r12, [r4, #1]; mul r7, r7, r0; mla r7, r12, r1, r7;
+        ldrb r12, [r6, #1]; mla r7, r12, r2, r7; ldrb r12, [r8, #1]; mla r7, r12, r3, r7; lsrs r7, r7, #4;
+        ldrb r9, [r10, #2]; ldrb r12, [r4, #2]; mul r9, r9, r0; mla r9, r12, r1, r9;
+        ldrb r12, [r6, #2]; mla r9, r12, r2, r9; ldrb r12, [r8, #2]; mla r9, r12, r3, r9; lsrs r9, r9, #4;
+        movs r3, #77; mul r0, r5, r3; movs r3, #150; mla r0, r7, r3, r0; movs r3, #29; mla r0, r9, r3, r0;
+        lsrs r0, r0, #8; usat r0, #8, r0;
+        lsls r1, r9, #7; movs r3, #43; mls r1, r5, r3, r1; movs r3, #85; mls r1, r7, r3, r1;
+        asrs r1, r1, #8; adds r1, #128; usat r1, #8, r1;
+        lsls r2, r5, #7; movs r3, #107; mls r2, r7, r3, r2; movs r3, #21; mls r2, r9, r3, r2;
+        asrs r2, r2, #8; adds r2, #128; usat r2, #8, r2;
+        ldr r6, [sp, #12]; lsls r3, r6, #3; adds r3, #4; subs r0, r0, r3;
+        ldr r5, [sp, #8]; lsls r3, r5, #3; adds r3, #4; subs r1, r1, r3;
+        ldr r4, [sp, #4]; lsls r3, r4, #3; adds r3, #4; subs r2, r2, r3;
+        ubfx r0, r0, #0, #9;
+        ubfx r1, r1, #0, #9; orr r0, r0, r1, lsl #9;
+        ubfx r2, r2, #0, #9; orr r0, r0, r2, lsl #18;
+        ldr r3, [sp, #0]; str r0, [r3], #4; str r3, [sp, #0];
+        adds r6, #1; cmp r6, #32; blo lx_y;
+        adds r5, #1; cmp r5, #32; blo lx_cb;
+        adds r4, #1; cmp r4, #32; blo lx_cr;
+        movs r0, #1; add sp, #28; pop {r4-r11, pc};
+        lx_fail:
+        movs r0, #0; add sp, #28; pop {r4-r11, pc};
+    ''')
+    lut_expand_addr = plan.alloc(assemble(lut_expand_src, plan.address, 1024))
 
     # 11. iso-double-click (Auto ISO toggle on double-press of ISO button @ DEQUEUE 0x102EFF4E)
     #     Scoped strictly to verified Photo Auto ISO (0x509) on shooting screen (UI_STATE == 0).
@@ -2278,9 +2487,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         lut_hdr:
         ldr r0, [r4, #0]; {c('r1', WL3L_MAGIC)} cmp r0, r1; bne lut_free_close;
         ldrh r0, [r4, #4]; cmp r0, #17; bne lut_free_close;
+        {c('r0', LUT_YUV32_BYTES)} movs r1, #0; {n(Z50_POOL_ALLOC)}
+        cmp r0, #0; beq lut_free_close;
+        mov r6, r0;
+        adds r0, r4, #8; mov r1, r6; {c('r12', lut_expand_addr | 1)} blx r12;
+        cmp r0, #1; bne lut_free_both;
         adds r0, r4, #8; {c('r1', lut_ptr_addr)} str r0, [r1];
+        {c('r1', lut_yuv_ptr_addr)} str r6, [r1];
         movs r0, #1; {c('r1', lut_mode_addr)} str r0, [r1];
         b lut_close;
+        lut_free_both:
+        mov r0, r6; {n(Z50_POOL_FREE)}
         lut_free_close:
         mov r0, r4; {n(Z50_POOL_FREE)}
         lut_close:
@@ -2310,14 +2527,18 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         r1b_close_fail: mov r0, sp; {n(Z50_CLOSE)}
         r1b_fail: movs r0, #0; add sp, #64; pop {{r4, pc}};
     ''')
-    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1344))
+    init_fn = plan.alloc(assemble(init_asm_src, plan.address, 1536))
     plan.init_offsets = [init_fn - plan.tail_base]
 
     info['soft_focus'] = dict(hook=hex(Z50_JPEG), mode_word=hex(soft_mode_addr), config='A:\\Z50\\SOFT.ON')
     info['photo_lut'] = dict(
         hook=hex(Z50_JPEG), callers=[hex(x) for x in Z50_JPEG_CALLERS],
         lut_mode_word=hex(lut_mode_addr),
-        lut_ptr_word=hex(lut_ptr_addr), format='WL3L v1 (17x17x17 u8 RGB, 14,747 B)',
+        lut_ptr_word=hex(lut_ptr_addr),
+        lut_yuv_ptr_word=hex(lut_yuv_ptr_addr),
+        lut_expand_addr=hex(lut_expand_addr),
+        lut_yuv_bytes=LUT_YUV32_BYTES,
+        format='WL3L v1 (17x17x17 u8 RGB, 14,747 B) -> 32^3 packed 9-bit delta-YUV (131,072 B)',
         config='A:\\Z50\\LUT.BIN',
     )
     info['film_grain'] = dict(hook=hex(Z50_JPEG), mode_word=hex(grain_mode_addr), config='A:\\Z50\\GRAIN.ON')

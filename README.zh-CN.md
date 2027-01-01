@@ -16,13 +16,13 @@
 
 沿用 Wonder Lantern Z30 的常驻加载器 v2.5 架构：
 - **常驻 `EG163026.BIN`**：仅在原厂固件末尾增加 **`+5,040 B`** 加载器底座（保留原厂字库，`31,409,130 B` / `0x1DF43EA`，CRC-16 OK），不含任何功能补丁。
-- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `14,076 B` / `tail=13,116 B` / `relocs=58` / `edits=27`，实验性中文菜单版 `21,440 B` / `tail=19,648 B` / `relocs=208` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
+- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `14,264 B` / `tail=13,300 B` / `relocs=59` / `edits=27`，实验性中文菜单版 `21,880 B` / `tail=20,060 B` / `relocs=215` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
 - **拔卡 / 安全模式还原**：拔掉 SD 卡，或放入空文件 `Z50/WL.SKIP`，重启即恢复原厂逻辑；内置 CRC (`S=07`)、`resident_id` (`S=05`)、原厂字节比对 (`S=09`) 三道保护，异常时零写入退出。
 - **说明**：尼康 Z30 / Z50 目前没有已知的“完全零刷机纯 SD 卡冷启动（autoboot）”入口，因此必须先刷一次 5 KB 常驻加载器底座；**全部变砖风险也集中在首次刷入 `EG163026.BIN` 这一步**。
 
 ---
 
-## 二、当前状态总览（16 / 37 已打包 + 实验性中文第 8 标签菜单，108 / 108 主补丁 + 43 / 43 菜单 Unicorn PASS）
+## 二、当前状态总览（16 / 37 已打包 + 实验性中文第 8 标签菜单，111 / 111 主补丁 + 43 / 43 菜单 Unicorn PASS）
 
 “已打包”不等于真机通过：8 项在单机上通过（高码率、视频自动方向、九宫格、星空红光、柔焦最高约 34% 亮区、胶片颗粒 Pass 5、日期水印 `1` 档、星光 `2` 档），其余为部分成功、未触发或尚未实测。
 
@@ -35,7 +35,7 @@
 | 5 | 九宫格 3×3 (`grid3x3`) | 原生 `d8` 开关（6 字节 `0x106627C2..0x1066280E`） | **真机 PASS**（原生 `d8` 显示 3×3 九宫格） |
 | 6 | 星空红光 (`red-night`) | `Z50/REDNIGHT.ON`（`1`/`2`/`3`） | **真机 PASS (`2` 档，旧版)**；已修复 `rn_wrap_code` `[sp,#184]→[sp,#152]`（保存的 `r2`=`r_buf`，Unicorn 已用不同 R/G/B 表验证）— **待复测** |
 | 7 | 柔焦 (`soft-focus`) | `Z50/SOFT.ON`（`1`/`2`/`3`） | **真机 PASS (`62bbc235`，单机最高 `33.7%` 亮区)**：寄存器常驻 + 8 字展开 32B 突发并融合 `film-grain`（`DSC_1559` `31.4%` 亮场 `2 s`、`DSC_1563..1565` 三连拍 `135.6 MB` 零卡死、每张落盘约 `2–3 s`，`>50%` 纯天空待补测） |
-| 8 | 真 3D LUT 直出 JPEG (`photo-lut`) | `Z50/LUT.BIN` 或菜单第 6 行（`LUT01..08.BIN`，`WL3L` 17³） | Unicorn PASS（已接入菜单 8 槽热切，复用单个 `14,747 B` 缓冲区，槽 1 兼容回退旧 `LUT.BIN`，持久化于 `WLC2` 第 9 字节；**待上机测**） |
+| 8 | 真 3D LUT 直出 JPEG (`photo-lut`) | `Z50/LUT.BIN` 或菜单第 6 行（`LUT01..08.BIN`，`WL3L` 17³） | Unicorn PASS（**已重写高速引擎**：加载时由 `lut_expand_yuv32` 一次性展开为 `128 KiB` `32³` 9-bit 打包 delta-YUV 表，分配在已确认的 `pool[0]` 16 MiB `"General"` 池中，拍摄时 32B `ldmia`/`stmia` 突发并融合 SIMD 颗粒；`LUT06` 基准从 **`128.0 → 18.6 insns/px` (NV16)**、**`129.5 → 19.5 insns/px` (NV12)**、LUT 读取减少 12×，**待上机复测**；旧版标量版真机触发卡死/黑屏重启） |
 | 9 | 胶片颗粒 (`film-grain`) | `Z50/GRAIN.ON`（`1`/`2`/`3`） | **真机 PASS (Pass 5)**（`GRAIN.ON=3 + STAMP.ON=1`：`5,352 ms → 739 ms`，**7.24x**，4 槽去重 + 32 B 突发 + SIMD；种子已混入 `0xC18FFFF0` 毫秒时钟，待复测） |
 | 10 | 日期水印 (`date-stamp`) | `Z50/STAMP.ON`（`1`/`2`） | **真机 PASS**（`1` 档橙色水印快且稳；已修复 `STAMP=2` 去重守卫 `[sp,#112]` 与时/分越界校验，待复测 `2` 档） |
 | 11 | 双击 ISO 切换自动 ISO (`iso-double-click`) | `Z50/ISODBL.ON`（`1`） | **真机未触发**（掩码 `(1, 0x20000000)` 待真机抓键） |
@@ -44,7 +44,7 @@
 | 14 | AF 优先级 (`af-priority`) | `Z50/AFPRI.ON`（`1`） | Unicorn PASS（待真机测） |
 | 15 | 自定义快门声音 (`shutter-sound`) | `Z50/SHUTTER.ON`（`1`–`6`）+ `Z50/SHUTTER.WAV` | Unicorn PASS（待真机测；Z30 静音键 `0x188C` 在 Z50 不存在） |
 | 16 | 跟踪找回 / 遮挡防跳 (`track-recover`) | `Z50/TRKREC.ON`（`1`） | Unicorn PASS（待真机测） |
-| + | 第 8 标签机内菜单 (`menu-min`，实验版) | `z50_menu_min.py`（`output/z50_card_menu_test/`，6 行，路线 1 简体中文，`WLC2` 12 B `WL.CFG`） | **真机 PASS (5 行核心交互 + 串字检查)**：简体中文正常显示、唤醒变红未再复现、实体 `OK`（`key=0x1B -> 0x270`）保存 `WL.CFG` 不切换，切回 Setup 与回放无串字 **PASS**（维护者确认 `#8278329677`）；**第 6 行 `色彩滤镜`（`LUT01..08.BIN`，`43/43` Unicorn）待上机测** |
+| + | 第 8 标签机内菜单 (`menu-min`，实验版) | `z50_menu_min.py`（`output/z50_card_menu_test/`，6 行，路线 1 简体中文，`WLC2` 12 B `WL.CFG`） | **真机 PASS (5 行核心交互 + 串字检查)**：简体中文正常显示、唤醒变红未再复现、实体 `OK`（`key=0x1B -> 0x270`）保存 `WL.CFG` 不切换，切回 Setup 与回放无串字 **PASS**（维护者确认 `#8278329677`）；**第 6 行 `色彩滤镜`（高速 `32³` delta-YUV 突发 `LUT01..08.BIN`，`43/43` Unicorn）待上机复测** |
 
 ### 暂未打包的功能（坚持零猜地址原则）
 - **已找到部分核心锚点，待补单位/数据或重编译 C 载荷**：`af-jump-confirm`（`SITE=0x10196BC0`、`DECISION=0xC1890318`、`TO_STEPS=0x101B14A5`、`LENS_FACTORS=0xC21A49C0` 已确认，待补 `AF_MODE` 与 `HALF_PRESS`）、`battery-percent`（4/4 绘制钩子含 `CLEAR 0x1045D3F2` + `BatteryCheckService` `0xC23582F0`/`0xC23582F4` 已定位，待真机确认电压单位）、`focus-lock`（命令 `0x48` 构建器 `0x1010244C`、`BUFFER 0x100CE68C` 与 `LensInfo_c` `0x101633CC..0x10163B1E` 已定位，待补 `DIST`/`POS`/`SERIAL` 并重编译 C 载荷）、`nef-compression`（仅 1/6 命中 `0x101D0210`）、`iso-double-click` 录像子项 `0xC08` 与锁检查。
@@ -84,8 +84,8 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`14,076 B`，`tail=13,116 B`，`relocs=58`，`edits=27`，`resident_id=0x5e0aec7f`） | `94b4f2abcc9cc84777d93c6bd7491674802ce1534c314c3595214be88039df3c` | 本机 `check_repro.py`（**108/108** Unicorn，`python -O`；`red-night` `[sp,#152]` 修复待复测） |
-| 实验版菜单 `Z50/WL.PATCH`（`21,440 B`，`tail=19,648 B`，`relocs=208`，`edits=36`，`init=2`，`body_crc32=0x58679a22`，简体中文路线 1，6 行） | `e1f22f70f9f02ada626eefc64c5c50a8b07afec4b7d734a338bf964867a125d2` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**43/43** Unicorn；Setup/回放串字检查 PASS `#8278329677`；第 6 行 LUT 与 `red-night` `[sp,#152]` 待复测） |
+| `Z50/WL.PATCH`（`14,264 B`，`tail=13,300 B`，`relocs=59`，`edits=27`，`body_crc32=0x9eb81071`，`resident_id=0x5e0aec7f`） | `8b2b217eae0a50a852cf2ad2b10be53a3d611ff4e4b636601efa628b12643496` | 本机 `check_repro.py`（**111/111** Unicorn，`python -O`；高速 `32³` delta-YUV 突发 `photo-lut` 与 `red-night` `[sp,#152]` 修复待复测） |
+| 实验版菜单 `Z50/WL.PATCH`（`21,880 B`，`tail=20,060 B`，`relocs=215`，`edits=36`，`init=2`，`body_crc32=0xb960e31b`，简体中文路线 1，6 行） | `c91d2ed98a287f36e8c652ecbdcc3ba51417d31dddc2420c3729c430c844bac4` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**43/43** Unicorn；Setup/回放串字检查 PASS `#8278329677`；高速 `32³` delta-YUV 突发第 6 行 LUT 与 `red-night` `[sp,#152]` 待复测） |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -94,7 +94,7 @@
 
 ## 四、本地构建与 Unicorn 仿真复现
 
-> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`108/108` 主补丁 + `43/43` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
+> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`111/111` 主补丁 + `43/43` 菜单）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
 
 环境依赖：Python 3.11+（`pip install -r requirements.txt`），同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
 - `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`

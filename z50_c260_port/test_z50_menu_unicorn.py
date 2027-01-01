@@ -675,7 +675,9 @@ def main() -> int:
     cell_l, _ = sim_lut.run_loader_ticks(12)
     d_l = ((cell_l >> 16) << 16) - link_base
     lut_ptr_l = int(minfo['lut_ptr_word'], 16) + d_l
+    lut_yuv_ptr_l = int(minfo['lut_yuv_ptr_word'], 16) + d_l
     lut_buf_l = int(minfo['lut_buf_cell'], 16) + d_l
+    lut_yuv_buf_l = int(minfo['lut_yuv_buf_cell'], 16) + d_l
     lut_mode_l = int(minfo['mode_addrs'][5], 16) + d_l
     cyc_l = int(minfo['functions']['cycle_row'], 16) + d_l
     _init_text_slots(sim_lut)
@@ -685,40 +687,51 @@ def main() -> int:
         sim_lut._ret(0),
     )[1]
     alloc_before = len([s for s in sim_lut.pool_allocs.values() if s == mm.WL3L_FILE_BYTES])
+    yuv_alloc_before = len([s for s in sim_lut.pool_allocs.values() if s == mm.LUT_YUV32_BYTES])
     # Slot 0 -> 1 (LUT01.BIN)
     sim_lut.call_thumb(cyc_l, r0=5, r1=1)
     ptr1 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    yptr1 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_ptr_l, 4))[0]
     buf1 = struct.unpack('<I', sim_lut.uc.mem_read(lut_buf_l, 4))[0]
+    ybuf1 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_buf_l, 4))[0]
     cfg1 = bytes(sim_lut.vfs.get('A:\\Z50\\WL.CFG', b''))
-    ok_s1 = (ptr1 == buf1 + 8 and buf1 != 0
+    ok_s1 = (ptr1 == buf1 + 8 and buf1 != 0 and yptr1 == ybuf1 and ybuf1 != 0
              and sim_lut.uc.mem_read(ptr1, 1)[0] == 0x11
              and cfg1[9] == 1 and (292, '1:负片') in lut_txt)
-    # Slot 1 -> 2 (LUT02.BIN, MUST reuse exact same pool buffer!)
+    # Slot 1 -> 2 (LUT02.BIN, MUST reuse exact same raw AND 128 KiB delta-YUV pool buffers!)
     lut_txt.clear()
     sim_lut.call_thumb(cyc_l, r0=5, r1=1)
     ptr2 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    yptr2 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_ptr_l, 4))[0]
     buf2 = struct.unpack('<I', sim_lut.uc.mem_read(lut_buf_l, 4))[0]
+    ybuf2 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_buf_l, 4))[0]
     alloc_after = len([s for s in sim_lut.pool_allocs.values() if s == mm.WL3L_FILE_BYTES])
-    ok_s2 = (buf2 == buf1 and ptr2 == buf1 + 8
+    yuv_alloc_after = len([s for s in sim_lut.pool_allocs.values() if s == mm.LUT_YUV32_BYTES])
+    ok_s2 = (buf2 == buf1 and ptr2 == buf1 + 8 and ybuf2 == ybuf1 and yptr2 == ybuf1
              and sim_lut.uc.mem_read(ptr2, 1)[0] == 0x22
-             and alloc_after - alloc_before == 1 and (292, '2:正片') in lut_txt)
-    # Slot 2 -> 3 (missing LUT03.BIN -> lut_ptr cleared safely)
+             and alloc_after - alloc_before == 1 and yuv_alloc_after - yuv_alloc_before == 1
+             and (292, '2:正片') in lut_txt)
+    # Slot 2 -> 3 (missing LUT03.BIN -> both lut_ptr and lut_yuv_ptr cleared safely)
     sim_lut.call_thumb(cyc_l, r0=5, r1=1)
     ptr3 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
-    # Slot 3 -> 4 (corrupt magic LUT04.BIN -> lut_ptr cleared safely)
+    yptr3 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_ptr_l, 4))[0]
+    # Slot 3 -> 4 (corrupt magic LUT04.BIN -> both pointers cleared safely)
     sim_lut.call_thumb(cyc_l, r0=5, r1=1)
     ptr4 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
-    # Wrap to 0 (关闭) -> lut_ptr=0, WL.CFG[9]=0
+    yptr4 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_ptr_l, 4))[0]
+    # Wrap to 0 (关闭) -> both pointers 0, WL.CFG[9]=0
     for _ in range(5):
         sim_lut.call_thumb(cyc_l, r0=5, r1=1)
     ptr0 = struct.unpack('<I', sim_lut.uc.mem_read(lut_ptr_l, 4))[0]
+    yptr0 = struct.unpack('<I', sim_lut.uc.mem_read(lut_yuv_ptr_l, 4))[0]
     mode0 = struct.unpack('<I', sim_lut.uc.mem_read(lut_mode_l, 4))[0]
     cfg0 = bytes(sim_lut.vfs.get('A:\\Z50\\WL.CFG', b''))
-    check('Photo LUT row 5 loads LUT01/02 reusing 1 buffer, handles missing/corrupt safely & wraps to off',
-          ok_s1 and ok_s2 and ptr3 == 0 and ptr4 == 0 and ptr0 == 0 and mode0 == 0 and cfg0[9] == 0,
-          f's1={ok_s1} s2={ok_s2} p3={ptr3} p4={ptr4} p0={ptr0} m0={mode0}')
+    check('Photo LUT row 5 loads LUT01/02 reusing 1 raw + 1 delta-YUV buffer, handles missing/corrupt & wraps to off',
+          ok_s1 and ok_s2 and ptr3 == 0 and yptr3 == 0 and ptr4 == 0 and yptr4 == 0
+          and ptr0 == 0 and yptr0 == 0 and mode0 == 0 and cfg0[9] == 0,
+          f's1={ok_s1} s2={ok_s2} p3={ptr3}/{yptr3} p4={ptr4}/{yptr4} p0={ptr0}/{yptr0} m0={mode0}')
 
-    # Boot reload with WL.CFG[9]=2 loads LUT02.BIN automatically
+    # Boot reload with WL.CFG[9]=2 loads LUT02.BIN automatically & expands delta-YUV
     sim_lboot = tbase.Z50Sim(eg, report, {
         'A:\\Z50\\WL.PATCH': patch,
         'A:\\Z50\\LUT02.BIN': lut2,
@@ -727,10 +740,11 @@ def main() -> int:
     cell_lb, _ = sim_lboot.run_loader_ticks(12)
     d_lb = ((cell_lb >> 16) << 16) - link_base
     lb_ptr = struct.unpack('<I', sim_lboot.uc.mem_read(int(minfo['lut_ptr_word'], 16) + d_lb, 4))[0]
+    lb_yptr = struct.unpack('<I', sim_lboot.uc.mem_read(int(minfo['lut_yuv_ptr_word'], 16) + d_lb, 4))[0]
     lb_mode = struct.unpack('<I', sim_lboot.uc.mem_read(int(minfo['mode_addrs'][5], 16) + d_lb, 4))[0]
-    check('Boot reload with WL.CFG[9]=2 automatically loads LUT02.BIN',
-          lb_mode == 2 and lb_ptr != 0 and sim_lboot.uc.mem_read(lb_ptr, 1)[0] == 0x22,
-          f'mode={lb_mode} ptr={lb_ptr:#x}')
+    check('Boot reload with WL.CFG[9]=2 automatically loads & expands LUT02.BIN',
+          lb_mode == 2 and lb_ptr != 0 and lb_yptr != 0 and sim_lboot.uc.mem_read(lb_ptr, 1)[0] == 0x22,
+          f'mode={lb_mode} ptr={lb_ptr:#x} yptr={lb_yptr:#x}')
 
     # Slot 1 fallback to legacy A:\Z50\LUT.BIN when LUT01.BIN is absent, and WL.CFG[9]=0 overrides it to off
     sim_lleg = tbase.Z50Sim(eg, report, {
@@ -741,14 +755,18 @@ def main() -> int:
     cell_ll, _ = sim_lleg.run_loader_ticks(12)
     d_ll = ((cell_ll >> 16) << 16) - link_base
     ll_ptr_a = int(minfo['lut_ptr_word'], 16) + d_ll
+    ll_yptr_a = int(minfo['lut_yuv_ptr_word'], 16) + d_ll
     ll_ptr0 = struct.unpack('<I', sim_lleg.uc.mem_read(ll_ptr_a, 4))[0]
+    ll_yptr0 = struct.unpack('<I', sim_lleg.uc.mem_read(ll_yptr_a, 4))[0]
     _init_text_slots(sim_lleg)
     sim_lleg.stubs[ma.TEXT_UTF16_FN] = lambda: sim_lleg._ret(0)
     sim_lleg.call_thumb(int(minfo['functions']['cycle_row'], 16) + d_ll, r0=5, r1=1)
     ll_ptr1 = struct.unpack('<I', sim_lleg.uc.mem_read(ll_ptr_a, 4))[0]
+    ll_yptr1 = struct.unpack('<I', sim_lleg.uc.mem_read(ll_yptr_a, 4))[0]
     check('WL.CFG[9]=0 turns off legacy LUT.BIN at boot; selecting slot 1 falls back to LUT.BIN',
-          ll_ptr0 == 0 and ll_ptr1 != 0 and sim_lleg.uc.mem_read(ll_ptr1, 1)[0] == 0x55,
-          f'ptr0={ll_ptr0:#x} ptr1={ll_ptr1:#x}')
+          ll_ptr0 == 0 and ll_yptr0 == 0 and ll_ptr1 != 0 and ll_yptr1 != 0
+          and sim_lleg.uc.mem_read(ll_ptr1, 1)[0] == 0x55,
+          f'ptr0={ll_ptr0:#x}/{ll_yptr0:#x} ptr1={ll_ptr1:#x}/{ll_yptr1:#x}')
 
     print(f'\nALL {passed} MENU-MIN UNICORN SIMULATION TESTS PASSED!')
     return 0

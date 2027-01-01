@@ -281,7 +281,7 @@ class Z50Sim:
     def _accel_read(self):
         self._ret(1)
 
-    def call_thumb(self, addr: int, r0=0, r1=0, r2=0, r3=0, r4=0, max_insns=2_000_000):
+    def call_thumb(self, addr: int, r0=0, r1=0, r2=0, r3=0, r4=0, max_insns=10_000_000):
         self.uc.reg_write(UC_ARM_REG_SP, STACK_BASE + STACK_SIZE - 0x100)
         self.uc.reg_write(UC_ARM_REG_LR, STOP_ADDR | 1)
         self.uc.reg_write(UC_ARM_REG_R0, r0)
@@ -528,6 +528,8 @@ def main() -> int:
     rn2 = int(fmeta['red_night']['mode_word'], 16) - 0x20000000 + tb2
     sf2 = int(fmeta['soft_focus']['mode_word'], 16) - 0x20000000 + tb2
     lp2 = int(fmeta['photo_lut']['lut_ptr_word'], 16) - 0x20000000 + tb2
+    lpy2 = int(fmeta['photo_lut']['lut_yuv_ptr_word'], 16) - 0x20000000 + tb2
+    lx2 = int(fmeta['photo_lut']['lut_expand_addr'], 16) - 0x20000000 + tb2
     gr2 = int(fmeta['film_grain']['mode_word'], 16) - 0x20000000 + tb2
     st2 = int(fmeta['date_stamp']['mode_word'], 16) - 0x20000000 + tb2
     id2 = int(fmeta['iso_double_click']['state_addr'], 16) - 0x20000000 + tb2
@@ -535,6 +537,7 @@ def main() -> int:
     pri2 = int(fmeta['net_priority']['state_addr'], 16) - 0x20000000 + tb2
     pri_tick2 = int(fmeta['net_priority']['tick_addr'], 16) - 0x20000000 + tb2
     lut_ptr_val = struct.unpack('<I', sim2.uc.mem_read(lp2, 4))[0]
+    lut_yuv_val = struct.unpack('<I', sim2.uc.mem_read(lpy2, 4))[0]
     check('INIT loads REDNIGHT=2, SOFT=2, GRAIN=2, STAMP=1, ISODBL=1, STAR=2, NETPR=1, AFPRI=1, LUT.BIN',
           'S=01' in log2
           and struct.unpack('<I', sim2.uc.mem_read(rn2, 4))[0] == 2
@@ -545,7 +548,7 @@ def main() -> int:
           and struct.unpack('<I', sim2.uc.mem_read(sl2, 4))[0] == 2
           and struct.unpack('<I', sim2.uc.mem_read(pri2, 4))[0] == 1
           and struct.unpack('<I', sim2.uc.mem_read(pri2 + 8, 4))[0] == 1
-          and lut_ptr_val != 0, log2)
+          and lut_ptr_val != 0 and lut_yuv_val != 0, log2)
 
     # --- Test 14: red-night real Thumb-2 execution ---
     lcd_ctx = 0xC6100000
@@ -631,7 +634,7 @@ def main() -> int:
         return bytes(sim2.uc.mem_read(yb_a, len(yb_init))), bytes(sim2.uc.mem_read(cb_a, len(cb_init)))
 
     # 15a: soft-focus only (disable LUT, grain, stamp temporarily)
-    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(st2, struct.pack('<I', 0))
     y_sf_in = [220, 220, 220, 220, 80, 80, 80, 80]
@@ -718,58 +721,74 @@ def main() -> int:
     y_nc, _ = _run_jpeg(y_sf_in, c_sf_in, 4, 2, 1, STOP_ADDR | 1)
     check('jpeg_encode non-capture caller untouched', list(y_nc) == y_sf_in)
 
-    # 16: TRUE 3D WL3L LUT (disable soft-focus, grain; enable channel-swap LUT R'=B, G'=R, B'=G!)
+    # 16: TRUE 3D WL3L LUT -> 32^3 packed 9-bit delta-YUV burst engine (R'=B, G'=R, B'=G!)
     sim2.uc.mem_write(sf2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
-    sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', lut_yuv_val))
     # Pure RED pixel (BT.601: R=255, G=0, B=0 -> Y=76, Cb=85, Cr=255)
     # Channel-swap (R'=B, G'=R, B'=G) turns pure RED into pure GREEN (R'=0, G'=255, B'=0)!
-    # Exact BT.601 GREEN: Y~150, Cb~43, Cr~21!
-    y_red = [76, 76, 76, 76]
-    c_red = [85, 255, 85, 255]
-    y_out, c_out = _run_jpeg(y_red, c_red, 4, 1, 1, 0x100B971A + 5)
-    check('photo-lut 3D WL3L swaps ALL pixels RED -> GREEN (NV16, even+odd!)',
-          all(abs(v - 150) <= 3 for v in y_out)
-          and abs(c_out[0] - 43) <= 3 and abs(c_out[1] - 21) <= 3
-          and abs(c_out[2] - 43) <= 3 and abs(c_out[3] - 21) <= 3,
-          f'Y={list(y_out)} C={list(c_out)}')
-    # Also test NV12 (fmt=2, 4x2)!
-    y_nv12, c_nv12 = _run_jpeg([76]*8, [85, 255, 85, 255], 4, 2, 2, 0x100B995C + 5)
-    check('photo-lut 3D WL3L swaps ALL pixels RED -> GREEN (NV12, 2x2!)',
-          all(abs(v - 150) <= 3 for v in y_nv12)
-          and abs(c_nv12[0] - 43) <= 3 and abs(c_nv12[1] - 21) <= 3
-          and abs(c_nv12[2] - 43) <= 3 and abs(c_nv12[3] - 21) <= 3,
-          f'Y={list(y_nv12)} C={list(c_nv12)}')
+    # Exact BT.601 GREEN: Y~150, Cb~43, Cr~21! (dCr = -234 exercises full 9-bit signed delta!)
+    # Use width=40 to exercise BOTH 32-byte burst loop (32 px) AND scalar tail (8 px)!
+    y_red = [76] * 40
+    c_red = [85, 255] * 20
+    y_out, c_out = _run_jpeg(y_red, c_red, 40, 1, 1, 0x100B971A + 5)
+    check('photo-lut 3D WL3L swaps ALL pixels RED -> GREEN (NV16 32B burst + tail!)',
+          all(abs(v - 150) <= 6 for v in y_out)
+          and all(abs(c_out[i] - 43) <= 6 and abs(c_out[i + 1] - 21) <= 6 for i in range(0, 40, 2)),
+          f'Y=[{min(y_out)}..{max(y_out)}] C0={list(c_out[:4])}')
+    # Also test NV12 (fmt=2, 40x2) exercising 32B burst + tail!
+    y_nv12, c_nv12 = _run_jpeg([76] * 80, [85, 255] * 20, 40, 2, 2, 0x100B995C + 5)
+    check('photo-lut 3D WL3L swaps ALL pixels RED -> GREEN (NV12 32B burst + tail!)',
+          all(abs(v - 150) <= 6 for v in y_nv12)
+          and all(abs(c_nv12[i] - 43) <= 6 and abs(c_nv12[i + 1] - 21) <= 6 for i in range(0, 40, 2)),
+          f'Y=[{min(y_nv12)}..{max(y_nv12)}] C0={list(c_nv12[:4])}')
     # Odd-sized NV12 (3x3, c_stride=4): verifies 2x1, 1x2 and 1x1 edge blocks divide by exact pixel count (2/2/1), not 4!
     y_nv12_odd, c_nv12_odd = _run_jpeg([76]*9, [85, 255]*4, 3, 3, 2, 0x100B995C + 5, c_stride=4)
     check('photo-lut 3D WL3L handles odd NV12 (3x3) edge chroma without /4 darkening',
-          all(abs(v - 150) <= 3 for v in y_nv12_odd)
-          and all(abs(c_nv12_odd[i] - 43) <= 3 and abs(c_nv12_odd[i + 1] - 21) <= 3 for i in (0, 2, 4, 6)),
+          all(abs(v - 150) <= 6 for v in y_nv12_odd)
+          and all(abs(c_nv12_odd[i] - 43) <= 6 and abs(c_nv12_odd[i + 1] - 21) <= 6 for i in (0, 2, 4, 6)),
           f'Y={list(y_nv12_odd)} C={list(c_nv12_odd)}')
     # Corrupt/bad-magic LUT.BIN must free its 14,747 B pool allocation (no heap leak!).
     bad_lut = b'BAD!' + bytes(len(lut_bin) - 4)
     sim_bl = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch, 'A:\\Z50\\LUT.BIN': bad_lut})
     cell_bl, _ = sim_bl.run_loader_ticks(12)
     lp_bl = int(fmeta['photo_lut']['lut_ptr_word'], 16) - 0x20000000 + ((cell_bl >> 16) << 16)
+    lpy_bl = int(fmeta['photo_lut']['lut_yuv_ptr_word'], 16) - 0x20000000 + ((cell_bl >> 16) << 16)
     check('INIT frees 14,747 B pool buffer on corrupt LUT.BIN (no leak)',
           struct.unpack('<I', sim_bl.uc.mem_read(lp_bl, 4))[0] == 0
+          and struct.unpack('<I', sim_bl.uc.mem_read(lpy_bl, 4))[0] == 0
           and any(sim_bl.pool_allocs.get(a) == len(lut_bin) for a in sim_bl.freed),
           f'freed={[(hex(a), sim_bl.pool_allocs.get(a)) for a in sim_bl.freed]}')
-    # Also test FUSED photo-lut + film-grain (single Y pass!) on both NV16 & NV12!
+    # OOM on 131,072 B 32^3 table must free raw 14,747 B buffer & leave both pointers 0 (no slow fallback!).
+    sim_oom = Z50Sim(eg, report, {'A:\\Z50\\WL.PATCH': patch, 'A:\\Z50\\LUT.BIN': lut_bin})
+    _orig_pa = sim_oom._pool_alloc
+    def _oom_pa():
+        if sim_oom.uc.reg_read(UC_ARM_REG_R0) == 131072:
+            sim_oom._ret(0)
+            return
+        _orig_pa()
+    sim_oom.stubs[0x10172348] = _oom_pa
+    cell_oom, _ = sim_oom.run_loader_ticks(12)
+    tb_oom = (cell_oom >> 16) << 16
+    lp_oom = struct.unpack('<I', sim_oom.uc.mem_read(int(fmeta['photo_lut']['lut_ptr_word'], 16) - 0x20000000 + tb_oom, 4))[0]
+    lpy_oom = struct.unpack('<I', sim_oom.uc.mem_read(int(fmeta['photo_lut']['lut_yuv_ptr_word'], 16) - 0x20000000 + tb_oom, 4))[0]
+    check('INIT OOM on 131,072 B delta-YUV buffer frees WL3L buffer & disables LUT safely',
+          lp_oom == 0 and lpy_oom == 0 and any(sim_oom.pool_allocs.get(a) == len(lut_bin) for a in sim_oom.freed))
+    # Also test FUSED photo-lut + SIMD film-grain (single Y pass!) on both NV16 & NV12 (40px burst + tail)!
     sim2.uc.mem_write(gr2, struct.pack('<I', 2))
-    y_fg16, c_fg16 = _run_jpeg([76]*16, [85, 255]*8, 16, 1, 1, 0x100B971A + 5)
-    check('fused photo-lut + film-grain (NV16 single-pass, no odd-col bug)',
-          all(abs(v - 148) <= 15 for v in y_fg16) and len(set(y_fg16)) > 1
-          and c_fg16[0] == 43 and c_fg16[1] == 22,
+    y_fg16, c_fg16 = _run_jpeg([76]*40, [85, 255]*20, 40, 1, 1, 0x100B971A + 5)
+    check('fused photo-lut + SIMD film-grain (NV16 32B burst + tail)',
+          all(abs(v - 150) <= 15 for v in y_fg16) and len(set(y_fg16)) > 1
+          and all(abs(c_fg16[i] - 43) <= 6 and abs(c_fg16[i + 1] - 21) <= 6 for i in range(0, 40, 2)),
           f'Y=[{min(y_fg16)}..{max(y_fg16)}] Cb={c_fg16[0]} Cr={c_fg16[1]}')
-    y_fg12, c_fg12 = _run_jpeg([76]*32, [85, 255]*8, 16, 2, 2, 0x100B995C + 5)
-    check('fused photo-lut + film-grain (NV12 single-pass)',
-          all(abs(v - 148) <= 15 for v in y_fg12) and len(set(y_fg12)) > 1
-          and c_fg12[0] == 43 and c_fg12[1] == 22,
+    y_fg12, c_fg12 = _run_jpeg([76]*80, [85, 255]*20, 40, 2, 2, 0x100B995C + 5)
+    check('fused photo-lut + SIMD film-grain (NV12 32B burst + tail)',
+          all(abs(v - 150) <= 15 for v in y_fg12) and len(set(y_fg12)) > 1
+          and all(abs(c_fg12[i] - 43) <= 6 and abs(c_fg12[i + 1] - 21) <= 6 for i in range(0, 40, 2)),
           f'Y=[{min(y_fg12)}..{max(y_fg12)}] Cb={c_fg12[0]} Cr={c_fg12[1]}')
 
     # --- Test 17: film-grain real Thumb-2 execution ---
-    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 2))
     # Row 0: pure black (0), Row 1: midtone (128), Row 2: pure white (255)
     w_g = 32
@@ -827,7 +846,7 @@ def main() -> int:
     # Restore valid year for stamp-only cache test
     sim2.uc.mem_write(info_a + 0x2538, struct.pack('<HBBBB', 2026, 12, 30, 15, 45))
     sim2.uc.mem_write(sf2, struct.pack('<I', 0))
-    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(st2, struct.pack('<I', 1))
     _cc[0] = 0
@@ -853,7 +872,7 @@ def main() -> int:
     sim2.uc.mem_write(st2, struct.pack('<I', 0))
     # Odd-width (15x5, stride 16) LUT NV16 & NV12: last column x=14 converts, stride pad x=15 untouched
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
-    sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', lut_yuv_val))
     def _run_jpeg_strided(yb_init, cb_init, w, h, st_y, st_c, fmt, dt_ms=1000):
         _jp_ms[0] += dt_ms
         sim2.uc.mem_write(0xC18FFFF0, struct.pack('<I', _jp_ms[0]))
@@ -880,8 +899,8 @@ def main() -> int:
     cb_odd12 = [85, 255] * (8 * 3)
     yo12, _ = _run_jpeg_strided(yb_odd12, cb_odd12, 15, 5, 16, 16, 2)
     check('odd-dim (15x5, stride 16) LUT NV16 & NV12 grade col 14, preserve pad col 15',
-          all(yo16[y * 16 + 14] == 148 and yo16[y * 16 + 15] == 0xA5 for y in range(5))
-          and all(yo12[y * 16 + 14] == 148 and yo12[y * 16 + 15] == 0xA5 for y in range(5)))
+          all(abs(yo16[y * 16 + 14] - 150) <= 6 and yo16[y * 16 + 15] == 0xA5 for y in range(5))
+          and all(abs(yo12[y * 16 + 14] - 150) <= 6 and yo12[y * 16 + 15] == 0xA5 for y in range(5)))
     # Nonlinear 17^3 WL3L LUT testing all 6 tetrahedral branches against Python reference
     def _nl(r, g, b):
         return (
@@ -895,6 +914,9 @@ def main() -> int:
             for ri in range(17):
                 nl_tbl.extend(_nl(ri / 16.0, gi / 16.0, bi / 16.0))
     sim2.uc.mem_write(lut_ptr_val, bytes(nl_tbl))
+    # Expand nonlinear WL3L table into 32^3 packed 9-bit delta-YUV via real Thumb-2 lut_expand_yuv32
+    rc_lx = sim2.call_thumb(lx2, r0=lut_ptr_val, r1=lut_yuv_val, max_insns=10_000_000)
+    check('lut_expand_yuv32 returns 1 on valid buffers', rc_lx == 1)
     # 6 YCbCr pairs hitting all 6 sort orders of (dr, dg, db) inside [0..15]
     # Use neutral Cb=Cr=128 first plus varied chroma so R,G,B fractional parts cover all 6 orders
     test_px = [
@@ -958,17 +980,36 @@ def main() -> int:
     y_nl_in = [p[0] for p in test_px for _ in range(2)]
     c_nl_in = [x for p in test_px for x in (p[1], p[2])]
     y_nl_out, c_nl_out = _run_jpeg(y_nl_in, c_nl_in, len(y_nl_in), 1, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a)
+    # Verify ALL 6 tetrahedral branches EXACTLY (0 LSB) on expanded 32^3 cell centers!
+    raw_yuv32 = struct.unpack('<32768I', sim2.uc.mem_read(lut_yuv_val, 131072))
+    def _s9(v):
+        v &= 0x1FF
+        return v - 512 if v & 0x100 else v
+    max_cell_err = 0
+    for yq in range(0, 32, 3):
+        cy = (yq << 3) + 4
+        for cbq in range(0, 32, 3):
+            ccb = (cbq << 3) + 4
+            for crq in range(0, 32, 3):
+                ccr = (crq << 3) + 4
+                ey, ecb, ecr, ord_i = _ref_tetra(cy, ccb, ccr)
+                orders_seen.add(ord_i)
+                ent = raw_yuv32[yq | (cbq << 5) | (crq << 10)]
+                gy, gcb, gcr = _usat8(cy + _s9(ent)), _usat8(ccb + _s9(ent >> 9)), _usat8(ccr + _s9(ent >> 18))
+                max_cell_err = max(max_cell_err, abs(gy - ey), abs(gcb - ecb), abs(gcr - ecr))
+    check('lut_expand_yuv32 matches Python tetrahedral ref (0 LSB, all 6 tetrahedra)',
+          max_cell_err == 0 and len(orders_seen) == 6,
+          f'max_cell_err={max_cell_err} orders={sorted(orders_seen)}')
+    # Check end-to-end jp_lut_pass output stays within 32^3 bin quantization tolerance on arbitrary pixels
     max_err = 0
     for i, (y0, cb0, cr0) in enumerate(test_px):
-        ey, ecb, ecr, ord_i = _ref_tetra(y0, cb0, cr0)
-        orders_seen.add(ord_i)
+        ey, ecb, ecr, _ = _ref_tetra(y0, cb0, cr0)
         max_err = max(max_err, abs(y_nl_out[2 * i] - ey), abs(y_nl_out[2 * i + 1] - ey),
                       abs(c_nl_out[2 * i] - ecb), abs(c_nl_out[2 * i + 1] - ecr))
-    check('tetrahedral 17^3 LUT matches Python ref (0 LSB, all 6 tetrahedra)',
-          max_err == 0 and len(orders_seen) == 6,
-          f'max_err={max_err} orders={sorted(orders_seen)}')
+    check('jp_lut_pass 32^3 delta-YUV end-to-end tracks nonlinear LUT within quantization bound',
+          max_err <= 8, f'max_err={max_err}')
     # Dedup check: identical (y_buf, w, h) within 500 ms is skipped (prevents 2x grading & saves ~50% time!)
-    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 3))
     sim2.uc.mem_write(st2, struct.pack('<I', 0))
     y_dd1, _ = _run_jpeg([128] * (96 * 4), [128] * (96 * 4), 96, 4, 1, 0x100B95C8 + 5, r4_ctx=cap_ctx_a, dt_ms=1000)
@@ -982,7 +1023,7 @@ def main() -> int:
     check('film-grain PRNG seed mixes ms_clock (different timestamps yield distinct grain)',
           y_gs1 != y_gs2)
     # LUT dedup regression (guard [sp,#112] must NOT be clobbered by LUT PRNG [sp,#60]!):
-    sim2.uc.mem_write(lp2, struct.pack('<I', lut_ptr_val))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', lut_yuv_val))
     sim2.uc.mem_write(gr2, struct.pack('<I', 2))
     sim2.uc.mem_write(st2, struct.pack('<I', 0))
     _lut_inv_cnt = [0]
@@ -996,7 +1037,7 @@ def main() -> int:
           inv_after_1 > 0 and inv_after_2 == inv_after_1 and y_ld2 == y_ld1 and c_ld2 == c_ld1,
           f'inv={inv_after_1}->{inv_after_2}')
     # STAMP=2 dedup regression (15B 'YY MM DD HH:MM at [sp,#48..62] must NOT clobber guard [sp,#112]!):
-    sim2.uc.mem_write(lp2, struct.pack('<I', 0))
+    sim2.uc.mem_write(lpy2, struct.pack('<I', 0))
     sim2.uc.mem_write(gr2, struct.pack('<I', 0))
     sim2.uc.mem_write(st2, struct.pack('<I', 2))
     _st2_ctx, _st2_info, _st2_date = 0xC6220000, 0xC6220100, 0xC6221000

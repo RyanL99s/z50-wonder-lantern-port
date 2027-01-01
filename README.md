@@ -14,7 +14,7 @@
 
 ---
 
-## Status Summary (16 / 37 Packaged + Experimental zh-Hans 8th-Tab Menu, 108 / 108 Card + 43 / 43 Menu Unicorn Tests)
+## Status Summary (16 / 37 Packaged + Experimental zh-Hans 8th-Tab Menu, 111 / 111 Card + 43 / 43 Menu Unicorn Tests)
 
 “Packaged” does not mean hardware-verified. Eight features passed on one camera (`bitrate-slowmo-uncap`, `video-rot`, `grid3x3`, `red-night`, `soft-focus` up to ~34% highlights, `film-grain` Pass 5, `date-stamp` mode 1, `starlight` mode 2); others are partial, did not trigger, or are not yet tested on hardware.
 
@@ -27,7 +27,7 @@
 | 5 | `grid3x3` | Native `d8` toggle (`0x106627C2..0x1066280E`, 6×u16 `3→2`) | **HW PASS** (native `d8` shows 3×3 grid) |
 | 6 | `red-night` | `Z50/REDNIGHT.ON` (`1`/`2`/`3`) | **HW PASS (`2`, prior build)**; fixed `rn_wrap_code` `[sp,#184]→[sp,#152]` (`saved r2` = `r_buf`, verified with distinct R/G/B tables in Unicorn) — **retest on HW** |
 | 7 | `soft-focus` | `Z50/SOFT.ON` (`1`/`2`/`3`) | **HW PASS (`62bbc235`, 1 camera up to `33.7%` highlights)**: unrolled register-resident 32 B burst + fused `film-grain` (`DSC_1559` `31.4%` bright `2 s`; `DSC_1563..1565` 3-shot burst `135.6 MB` zero freeze, `~2–3 s/shot` SD-write cadence; `>50%` full-sky scene not yet tested) |
-| 8 | `photo-lut` | `Z50/LUT.BIN` or menu Row 5 (`LUT01..08.BIN`, `WL3L` 17³) | Unicorn PASS (8-slot in-camera switching via single reusable `14,747 B` pool buffer, legacy `LUT.BIN` slot-1 fallback, `WLC2` byte `[9]` persistence; **HW test pending**) |
+| 8 | `photo-lut` | `Z50/LUT.BIN` or menu Row 5 (`LUT01..08.BIN`, `WL3L` 17³) | Unicorn PASS (**rebuilt fast engine**: `lut_expand_yuv32` expands once into 128 KiB `32³` packed 9-bit delta-YUV in `pool[0]` 16 MiB `"General"` pool + 32 B `ldmia`/`stmia` burst `jp_lut_pass` + fused SIMD grain; `LUT06` benchmark **`128.0 → 18.6 insns/px` NV16**, **`129.5 → 19.5 insns/px` NV12**, 12× fewer LUT reads, **pending HW retest**; prior scalar build hung/reset camera on real HW) |
 | 9 | `film-grain` | `Z50/GRAIN.ON` (`1`/`2`/`3`) | **HW PASS (Pass 5)** (`GRAIN.ON=3 + STAMP.ON=1`: `5,352 ms → 739 ms`, **7.24×** via 4-slot dedup + 32 B `ldmia`/`stmia` bursts + SIMD; seed now mixes `0xC18FFFF0` ms clock — **retest on HW**) |
 | 10 | `date-stamp` | `Z50/STAMP.ON` (`1`/`2`) | **HW PASS** (`1`: orange date stamp, fast & stable; `STAMP=2` dedup guard `[sp,#112]` & hour/min bounds fixed — **retest `2` on HW**) |
 | 11 | `iso-double-click` | `Z50/ISODBL.ON` (`1`) | **HW Did Not Trigger** (`(1, 0x20000000)` key mask unverified on Z50) |
@@ -36,7 +36,7 @@
 | 14 | `af-priority` | `Z50/AFPRI.ON` (`1`) | Unicorn PASS (not yet HW tested) |
 | 15 | `shutter-sound` | `Z50/SHUTTER.ON` (`1`–`6`) + `Z50/SHUTTER.WAV` | Unicorn PASS (not yet HW tested; Z30 silent key `0x188C` absent on Z50) |
 | 16 | `track-recover` | `Z50/TRKREC.ON` (`1`) | Unicorn PASS (not yet HW tested) |
-| + | `menu-min` (experimental) | `z50_menu_min.py` (`output/z50_card_menu_test/`, 6 rows, Simplified Chinese Route 1, `WLC2` 12 B `WL.CFG`) | **HW PASS (5-row core UX + text-bleed check)**: zh-Hans displays, wake-red gone, physical `OK` (`key=0x1B -> 0x270`) saves `WL.CFG` without cycling, Setup & Playback text-bleed check **PASS** (maintainer confirmed `#8278329677`); **Row 5 `色彩滤镜` (`LUT01..08.BIN`, `43/43` Unicorn) pending HW** |
+| + | `menu-min` (experimental) | `z50_menu_min.py` (`output/z50_card_menu_test/`, 6 rows, Simplified Chinese Route 1, `WLC2` 12 B `WL.CFG`) | **HW PASS (5-row core UX + text-bleed check)**: zh-Hans displays, wake-red gone, physical `OK` (`key=0x1B -> 0x270`) saves `WL.CFG` without cycling, Setup & Playback text-bleed check **PASS** (maintainer confirmed `#8278329677`); **Row 5 `色彩滤镜` (fast `32³` delta-YUV burst `LUT01..08.BIN`, `43/43` Unicorn) pending HW retest** |
 
 ### Recent Critical Fixes (2026-12-29 – 2026-12-31)
 - **`jp_process` dedup guard clobber (`review` #2)**: Expanded frame `sub sp, #112` → `sub sp, #120` (160 B total with 40 B push, 8-byte aligned) and moved the dedup-active guard from `[sp,#60]` (overwritten by LUT PRNG and 15 B `STAMP=2` text) to **`[sp,#112]`**; added LUT+grain and `STAMP=2` dedup regression tests.
@@ -74,8 +74,8 @@
 | Artifact / Symbol | Verified Value | Verified By |
 | :--- | :--- | :--- |
 | `EG163026.BIN` (`31,409,130 B`, `loader_cell=0xC19015F0`, `Z50_FS_OK=0x04390080`, `resident_id=0x5e0aec7f`) | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | Local `check_repro.py` + **1× physical Z50 C 2.60 (`S=0F` / `S=01`)** *(previous `0xC19019F0`/`0x04370080` build `e1d34164...` pinned in audit doc, reproduced on `Fenestra#22`)* |
-| `Z50/WL.PATCH` (`14,076 B`, `tail=13,116 B`, `relocs=58`, `edits=27`, `resident_id=0x5e0aec7f`) | `94b4f2abcc9cc84777d93c6bd7491674802ce1534c314c3595214be88039df3c` | Local `check_repro.py` (**108/108** Unicorn under `python -O`; `red-night` `[sp,#152]` fix pending HW retest) |
-| Experimental menu `Z50/WL.PATCH` (`21,440 B`, `tail=19,648 B`, `relocs=208`, `edits=36`, `init=2`, `body_crc32=0x58679a22`, zh-Hans Route 1, 6 rows) | `e1f22f70f9f02ada626eefc64c5c50a8b07afec4b7d734a338bf964867a125d2` | Local `check_repro.py` + `test_z50_menu_unicorn.py` (**43/43** Unicorn; Setup/Playback text-bleed PASS `#8278329677`; Row 5 LUT + `red-night` `[sp,#152]` pending HW) |
+| `Z50/WL.PATCH` (`14,264 B`, `tail=13,300 B`, `relocs=59`, `edits=27`, `body_crc32=0x9eb81071`, `resident_id=0x5e0aec7f`) | `8b2b217eae0a50a852cf2ad2b10be53a3d611ff4e4b636601efa628b12643496` | Local `check_repro.py` (**111/111** Unicorn under `python -O`; fast `32³` delta-YUV burst `photo-lut` + `red-night` `[sp,#152]` pending HW retest) |
+| Experimental menu `Z50/WL.PATCH` (`21,880 B`, `tail=20,060 B`, `relocs=215`, `edits=36`, `init=2`, `body_crc32=0xb960e31b`, zh-Hans Route 1, 6 rows) | `c91d2ed98a287f36e8c652ecbdcc3ba51417d31dddc2420c3729c430c844bac4` | Local `check_repro.py` + `test_z50_menu_unicorn.py` (**43/43** Unicorn; Setup/Playback text-bleed PASS `#8278329677`; fast `32³` delta-YUV burst Row 5 LUT + `red-night` `[sp,#152]` pending HW retest) |
 | Core natives (`memcpy`, `bzero`, `memcpy_arm`, `cache_*`) | `0x10172FB4`, `0x10173018`, `0x1017306C`, `0x101DB010/4C/80` | Exact match with `n510z/z50-firmware-re` `symbols.json` |
 | T-Kernel SVCs (`tk_chg_pri`, `td_ref_dsname`) | `0x10035E48` (`0x80090200`), `0x10035D3C` (`0x802E0300`) | Exact match with `n510z/z50-firmware-re` `z50-svc.json` |
 | Physical SAPP read-only probe (`0` NOR writes) | Boot 128K `0x0FD0999D`, 256K `0x7EAD26AD`, MAIN `0x8921510D` (`12.47 s`) | Physical Z50 C 2.60 (64 GB exFAT SDXC works natively; trailing 2B CRC-16 left `0xFFFF` in NOR) |
@@ -84,7 +84,7 @@
 
 ## Local Build & Unicorn Simulation Reproduction
 
-> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`108/108` card + `43/43` menu) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below. Note that `check_repro.py` prints `[WARN]` and skips the upstream-pin and experimental menu-hash checks if those local directories/outputs are absent.
+> **CI scope:** GitHub Actions (`main` + `review`) runs Python syntax checks, source-hygiene checks, and the `.cube` converter self-test. The Unicorn suites (`111/111` card + `43/43` menu) and the firmware build require locally supplied official firmware and are **not** run in CI; those results are local verification, reproducible via the steps below. Note that `check_repro.py` prints `[WARN]` and skips the upstream-pin and experimental menu-hash checks if those local directories/outputs are absent.
 
 Prerequisites: Python 3.11+ (`pip install -r requirements.txt`), plus a sibling checkout of `wonder-lantern-z30-main` and your own unpacked official firmwares:
 - `Z_50_0260.bin` (SHA-256: `69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`) → `firmware/z50_unpacked/eg1630_026000.bi`
