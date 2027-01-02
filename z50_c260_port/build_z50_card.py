@@ -610,7 +610,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         half_press_updates=True,
         low_percent=20,
         entries=dict(image=hex(Z50_VG_IMAGE), rect=hex(Z50_VG_RECT), clear=hex(Z50_VG_CLEAR)),
-        debounce='ema_1_16_snap_600mv',
+        debounce='ema_1_16_upward_snap_600mv',
         state_address=hex(batt_state_addr),
         always_on=True,
     )
