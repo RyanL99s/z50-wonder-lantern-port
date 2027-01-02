@@ -45,8 +45,10 @@ POOL_ALLOC = 0x100E4DCC          # (owner=0, pool_idx, bytes) -> wrapper*
 POOL_FREE = 0x100E4E16           # (wrapper*, pool_idx) -> rc
 POOL_AVAIL = 0x100E4E78          # (pool_idx, bytes) -> contiguous free count
 POOL_TEARDOWN = 0x100E4F1E       # 18 BL callers (0x10124806..0x101272D0)
-POOL_TEARDOWN_EXPECTED = bytes.fromhex('2de9f04106460124')
-POOL_TEARDOWN_RESUME = POOL_TEARDOWN + len(POOL_TEARDOWN_EXPECTED)  # 0x100E4F26
+# 12 B whole-instruction window (0x100E4F1E is 2-byte aligned, so jump() needs 10 B):
+#   push.w {r4-r8, lr} (4 B) + mov r6, r0 (2 B) + movs r4, #1 (2 B) + add.w r1, r0, r6, lsl #1 (4 B)
+POOL_TEARDOWN_EXPECTED = bytes.fromhex('2de9f0410646012400eb4601')
+POOL_TEARDOWN_RESUME = POOL_TEARDOWN + len(POOL_TEARDOWN_EXPECTED)  # 0x100E4F2A
 
 POOL_OWNER_TAG = 0
 POOL_CANDIDATES = (0x10, 0x00)
@@ -448,7 +450,7 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
         movs r3, #1; str r3, [r1, #{ST_DEFERRED_REL}]; dmb sy;
         dth_chain:
         pop {{r0-r4, lr}};
-        push.w {{r4-r8, lr}}; mov r6, r0; movs r4, #1;
+        push.w {{r4-r8, lr}}; mov r6, r0; movs r4, #1; add.w r1, r0, r6, lsl #1;
         .balign 4; ldr.w pc, [pc, #0]; .word {POOL_TEARDOWN_RESUME | 1};
 
         {_dltc_plane_asm()}
