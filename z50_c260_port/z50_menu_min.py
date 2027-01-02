@@ -1042,6 +1042,7 @@ def add_menu_min(plan, info: dict) -> dict:
         subs r0, r5, r1; strh r0, [r4, #0x16];
         ldr r0, [r2, #12]; cmp r0, r1; beq pk_draw;
         {constant("r12", picker_refresh | 1)} blx r12;
+        mov r0, r4; {constant("r12", picker_bind_widgets | 1)} blx r12;
         pk_draw:
         movs r0, #2; {constant("r1", PICKER_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         mov r0, r4; {constant("r1", picker_cids_tbl)} ldr r1, [r1, r5, lsl #2];
