@@ -285,6 +285,7 @@ def add_menu_min(plan, info: dict) -> dict:
     picker_mrk_slot_tbl = plan.alloc(struct.pack(f'<{PICKER_VIS_MAX}H', *PICKER_MARK_SLOTS))
     picker_cids_tbl = plan.alloc(struct.pack(f'<{PICKER_MAX_CHOICES}I', *PICKER_CONTROL_IDS))
     picker_state = plan.alloc(bytes(16))  # [0]=row, [4]=count, [8]=current, [12]=last_scroll
+    picker_active_cell = plan.alloc(bytes(4))  # 1 while PICKER_PAGE is open (guards root_cb0_wrap)
 
     # Optional RAM snapshot of last refreshed row text pointers (for debugging & Unicorn inspection)
     render_state = plan.alloc(bytes(16))  # [last_row, last_label_ptr, last_val_ptr, last_val_idx]
@@ -299,7 +300,8 @@ def add_menu_min(plan, info: dict) -> dict:
     root_cb = plan.alloc(bytes(root_cb_bytes))
     root_layout_bytes = bytearray(im.read(setup_layout_rom, 32))
     struct.pack_into('<I', root_layout_bytes, 0, TITLE_SLOT)
-    root_layout = plan.alloc(bytes(root_layout_bytes))
+    # 0x1041b9d8 loops over 32-byte layout records until word[1] == 0.
+    root_layout = plan.alloc(bytes(root_layout_bytes) + bytes(32))
     root_boxes = plan.alloc(struct.pack(
         f'<{ROW_COUNT * 4}h',
         *[v for i in range(ROW_COUNT) for v in (72, 62 + i * 52, 702, 110 + i * 52)],
@@ -346,7 +348,8 @@ def add_menu_min(plan, info: dict) -> dict:
     picker_cb = plan.alloc(bytes(picker_cb_bytes))
     picker_layout_bytes = bytearray(im.read(setup_layout_rom, 32))
     struct.pack_into('<I', picker_layout_bytes, 0, PICKER_TITLE_SLOT)
-    picker_layout = plan.alloc(bytes(picker_layout_bytes))
+    # 0x1041b9d8 loops over 32-byte layout records until word[1] == 0.
+    picker_layout = plan.alloc(bytes(picker_layout_bytes) + bytes(32))
     picker_boxes = plan.alloc(struct.pack(
         f'<{PICKER_VIS_MAX * 4}h',
         *[v for i in range(PICKER_VIS_MAX) for v in (72, 62 + i * 52, 702, 110 + i * 52)],
@@ -384,22 +387,22 @@ def add_menu_min(plan, info: dict) -> dict:
     put_u16 = plan.alloc(bytes(64))
     bind_widget = plan.alloc(bytes(80))
     bind_root_widgets = plan.alloc(bytes(192))
-    root_cb0_wrap = plan.alloc(bytes(64))
+    root_cb0_wrap = plan.alloc(bytes(80))
     picker_refresh = plan.alloc(bytes(352))
     picker_bind_widgets = plan.alloc(bytes(224))
     picker_cb0_wrap = plan.alloc(bytes(64))
-    picker_open = plan.alloc(bytes(352))
-    picker_close = plan.alloc(bytes(128))
+    picker_open = plan.alloc(bytes(384))
+    picker_close = plan.alloc(bytes(144))
     set_row_value = plan.alloc(bytes(256))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
     cycle_row = plan.alloc(bytes(160))
     format_row = plan.alloc(bytes(112))
-    open_root = plan.alloc(bytes(192))
+    open_root = plan.alloc(bytes(208))
     page_get_stub = plan.alloc(bytes(80))
     route_stub = plan.alloc(bytes(640))
     store_clamp = plan.alloc(bytes(64))
-    restore_after = plan.alloc(bytes(192))
+    restore_after = plan.alloc(bytes(208))
     restore_wrap = plan.alloc(bytes(48))
     # Patch ROOT_PAGE cb[0] & PICKER_PAGE cb[0] (stock 0x1041C4B2/0x1041C480/0x1041C35C).
     struct.pack_into('<I', root_cb_bytes, 0, root_cb0_wrap | 1)
@@ -692,6 +695,9 @@ def add_menu_min(plan, info: dict) -> dict:
 
     # root_cb0_wrap(r0=page_obj): calls copied stock setup_cb[0], preserves its return r0,
     # then refreshes UTF-16 slots (re-applying font[2]) and binds ROOT_PAGE widgets.
+    # Skips refresh/bind while PICKER_PAGE is active because PAGE_SHOW_REDRAW @ 0x1041C992
+    # calls parent (root_page_obj) cb[0] right after picker_cb0_wrap, which would overwrite
+    # TITLE_SLOT (280) back to root title.
     # AAPCS: push {r4-r6, lr} = 16 B aligned.
     plan.put(root_cb0_wrap, assemble(f'''
         push {{r4-r6, lr}};
@@ -699,10 +705,11 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r12", setup_cb0 | 1)} blx r12;
         mov r5, r0;
         {constant("r0", root_page_obj)} cmp r4, r0; bne rc_done;
+        {constant("r0", picker_active_cell)} ldr r0, [r0]; cmp r0, #0; bne rc_done;
         {constant("r12", refresh_all | 1)} blx r12;
         mov r0, r4; {constant("r12", bind_root_widgets | 1)} blx r12;
         rc_done: mov r0, r5; pop {{r4-r6, pc}};
-    ''', root_cb0_wrap, 64))
+    ''', root_cb0_wrap, 80))
 
     # refresh_row(r0=row) -> writes row's UTF-16 label & current value into native text slots (281..290)
     plan.put(refresh_row, assemble(f'''
@@ -911,6 +918,7 @@ def add_menu_min(plan, info: dict) -> dict:
         subs r0, r6, r1; strh r0, [r8, #0x16];
         {constant("r0", picker_state)}
         str r4, [r0, #0]; str r5, [r0, #4]; str r6, [r0, #8]; str r1, [r0, #12];
+        {constant("r0", picker_active_cell)} movs r1, #1; str r1, [r0];
         {constant("r12", picker_refresh | 1)} blx r12;
         mov r0, r8; {constant("r12", picker_bind_widgets | 1)} blx r12;
         movs r0, #2; {constant("r1", PICKER_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
@@ -918,12 +926,14 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r8; {constant("r1", picker_cids_tbl)} ldr r1, [r1, r6, lsl #2];
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         po_done: pop {{r4-r8, pc}};
-    ''', picker_open, 352))
+    ''', picker_open, 384))
 
-    # picker_close(): restores ROOT_PAGE title, refreshes parent row, redraws TAB_BAR + ROOT_PAGE & restores focus.
+    # picker_close(): clears picker_active_cell, restores ROOT_PAGE title, refreshes parent row,
+    # redraws TAB_BAR + ROOT_PAGE & restores focus.
     # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
     plan.put(picker_close, assemble(f'''
         push {{r4-r6, lr}};
+        {constant("r0", picker_active_cell)} movs r1, #0; str r1, [r0];
         {constant("r0", picker_state)} ldr r4, [r0, #0];
         cmp r4, #{ROW_COUNT}; it hs; movhs r4, #0;
         {constant("r0", title_str_ptr)} {constant("r1", TITLE_SLOT)}
@@ -937,11 +947,12 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r5;
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         pop {{r4-r6, pc}};
-    ''', picker_close, 128))
+    ''', picker_close, 144))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
         push {{r4, lr}};
+        {constant("r4", picker_active_cell)} movs r0, #0; str r0, [r4];
         {constant("r4", cfg_loaded_cell)} ldr r0, [r4]; cmp r0, #0; bne or_ref;
         {constant("r12", load_cfg | 1)} blx r12;
         ldr r0, [r4]; cmp r0, #0; bne or_ref;
@@ -952,7 +963,7 @@ def add_menu_min(plan, info: dict) -> dict:
         movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         mov r0, r4; {constant("r1", ROW_CONTROL_IDS[0])} {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         movs r0, #0; pop {{r4, pc}};
-    ''', open_root, 192))
+    ''', open_root, 208))
 
     plan.put(page_get_stub, assemble(f'''
         cmp r0, #2; bne pg_stock;
@@ -1079,6 +1090,7 @@ def add_menu_min(plan, info: dict) -> dict:
     #   2. Pre-populate native text slots 280..290 so tab 7 is never blank on first highlight.
     #   3. Restore tab 7 cursor if last exited on tab 7.
     plan.put(restore_after, assemble(f'''
+        {constant("r4", picker_active_cell)} movs r0, #0; str r0, [r4];
         {constant("r4", cfg_loaded_cell)} ldr r0, [r4]; cmp r0, #0; bne ra_ui;
         {constant("r12", load_cfg | 1)} blx r12;
         ldr r0, [r4]; cmp r0, #0; bne ra_ui;
@@ -1093,7 +1105,7 @@ def add_menu_min(plan, info: dict) -> dict:
         cmp r0, #0; beq ra_done;
         movs r1, #0; strh r1, [r0, #24]; strh r1, [r0, #22];
         ra_done: pop {{r4, pc}};
-    ''', restore_after, 192))
+    ''', restore_after, 208))
 
     plan.put(restore_wrap, assemble(f'''
         push {{r4, lr}}; {constant("r3", restore_after | 1)} mov lr, r3;

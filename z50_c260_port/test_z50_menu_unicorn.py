@@ -541,6 +541,37 @@ def main() -> int:
           and (lut_scr0, lut_scrl0) == (0, 0) and p0_lbl0 == '关闭',
           f'p1=({lut_scr},{lut_scrl},{p1_lbl0!r},{p1_lbl1!r}) p0=({lut_scr0},{lut_scrl0},{p0_lbl0!r})')
 
+    # Layout terminators + parent root_cb0_wrap must NOT overwrite subpage title while PICKER_PAGE is active
+    r_meta = struct.unpack('<I', sim_rt.uc.mem_read(rt_root + 40, 4))[0]
+    r_layout = struct.unpack('<I', sim_rt.uc.mem_read(r_meta + 8, 4))[0]
+    p_meta = struct.unpack('<I', sim_rt.uc.mem_read(rt_picker + 40, 4))[0]
+    p_layout = struct.unpack('<I', sim_rt.uc.mem_read(p_meta + 8, 4))[0]
+    r_term_ok = bytes(sim_rt.uc.mem_read(r_layout + 32, 32)) == bytes(32)
+    p_term_ok = bytes(sim_rt.uc.mem_read(p_layout + 32, 32)) == bytes(32)
+    # Check 0x1041C992 path: open row 5 picker, invoke root_cb0_wrap(root), ensure slots 263 & 280 stay '色彩滤镜'
+    sim_rt.uc.mem_write(rt_root + 0x16, struct.pack('<HH', 5, 0))
+    pk_rendered.clear()
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK)
+    title_open_263, title_open_280 = pk_rendered.get(263), pk_rendered.get(280)
+    _setup_p_rom = 0x11D0D614 + (0xC183BBA0 - 0xC1800000)
+    _rt_root_cb0 = struct.unpack('<I', sim_rt.uc.mem_read(rt_root + 16, 4))[0]
+    _rt_root_cb0_fn = struct.unpack('<I', sim_rt.uc.mem_read(_rt_root_cb0, 4))[0] & ~1
+    _eg_im = bzc.Z50StockImage((ROOT / 'firmware' / 'z50_unpacked' / 'eg1630_026000.bi').read_bytes())
+    _scb_rom = _eg_im.words(_setup_p_rom + 16, 1)[0]
+    _scb0 = _eg_im.words(_scb_rom, 1)[0] & ~1
+    sim_rt.stubs[_scb0] = lambda: sim_rt._ret(0)
+    sim_rt.call_thumb(_rt_root_cb0_fn, r0=rt_root)
+    title_after_parent_cb0 = (pk_rendered.get(263), pk_rendered.get(280))
+    sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_picker, r1=mm.EV_LEFT)
+    title_after_close_280 = pk_rendered.get(280)
+    sim_rt.call_thumb(_rt_root_cb0_fn, r0=rt_root)
+    check('Layout terminators present & root_cb0_wrap skips title clobber while PICKER_PAGE is active',
+          r_term_ok and p_term_ok
+          and (title_open_263, title_open_280) == ('色彩滤镜', '色彩滤镜')
+          and title_after_parent_cb0 == ('色彩滤镜', '色彩滤镜')
+          and title_after_close_280 == '微光插件',
+          f'term=({r_term_ok},{p_term_ok}) open=({title_open_263!r},{title_open_280!r}) after_cb0={title_after_parent_cb0} close={title_after_close_280!r}')
+
     # PAGE_GET serves PICKER_PAGE (2, 0x3B1)
     pg_pk = sim_rt.call_thumb(ma.PAGE_GET, r0=2, r1=mm.PICKER_PAGE)
     check('PAGE_GET(2, 0x3B1) returns shared PICKER_PAGE object', pg_pk == rt_picker, hex(pg_pk))
