@@ -440,6 +440,15 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     #   VOLTAGE = 0xC2357E60 (BatteryCheckService.c block 0xC2357E44 + 0x1C, 1-of-1 match to Z30 0xC236CE44)
     Z50_VG_CLEAR = 0x1045D3F2
     Z50_BATT_VOLTAGE = 0xC2357E44 + 0x1C  # 0xC2357E60
+    # Explicit build-time byte checks (never stripped by python -O).
+    _require(image.read(Z50_VG_IMAGE, 24) == bytes.fromhex('2de9f04fb7b04ff0000abc492022d0f82cb004460da8d046'),
+             f'Unexpected Z50_VG_IMAGE bytes @ {Z50_VG_IMAGE:#x}')
+    _require(image.read(Z50_VG_RECT, 32) == bytes.fromhex('2de9f041044688b0d4e904761fb117f0ff0f00d1b6b3617e207efff70efe41f2'),
+             f'Unexpected Z50_VG_RECT bytes @ {Z50_VG_RECT:#x}')
+    _require(image.read(Z50_VG_CLEAR, 24) == bytes.fromhex('f0b589b00446002041f22116042104aa0090019002900390'),
+             f'Unexpected Z50_VG_CLEAR bytes @ {Z50_VG_CLEAR:#x}')
+    _require(image.words(0x101F8CFC, 1)[0] == 0xC2357E44,
+             'Unexpected BatteryCheckService.c block literal @ 0x101F8CFC')
     BATT_VOLT_MIN, BATT_VOLT_MAX = 5000, 9500
     BATT_CURVE = (
         (8480, 100), (8380, 95), (8300, 90), (8240, 85), (8120, 80), (8040, 75), (7980, 70),
@@ -577,6 +586,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         voltage_address=hex(Z50_BATT_VOLTAGE),
         battery_block=hex(0xC2357E44),
         voltage_range_mv=[BATT_VOLT_MIN, BATT_VOLT_MAX],
+        percent_is_estimate=True,
+        half_press_updates=True,
         low_percent=20,
         entries=dict(image=hex(Z50_VG_IMAGE), rect=hex(Z50_VG_RECT), clear=hex(Z50_VG_CLEAR)),
         always_on=True,

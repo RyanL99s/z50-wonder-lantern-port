@@ -23,7 +23,7 @@ Design & safety:
     via stock WIDGET_BIND (0x10412E3E, clearing via kind 0 first).
   - Outputs to a separate directory `output/z50_card_menu_test/` so the
     default `output/z50_card/` build and verified Desktop kit stay untouched.
-  - Reuses stock spare icon set 8 (0xEA1 x 6) so IMAGE_LOOKUP is not hooked.
+  - Reuses stock unused 6-state icon set 7 (0xeac..0xeb0) so IMAGE_LOOKUP is not hooked.
 """
 from __future__ import annotations
 
@@ -385,7 +385,7 @@ def add_menu_min(plan, info: dict) -> dict:
     bind_root_widgets = plan.alloc(bytes(192))
     root_cb0_wrap = plan.alloc(bytes(64))
     picker_refresh = plan.alloc(bytes(320))
-    picker_bind_widgets = plan.alloc(bytes(192))
+    picker_bind_widgets = plan.alloc(bytes(224))
     picker_cb0_wrap = plan.alloc(bytes(64))
     picker_open = plan.alloc(bytes(320))
     picker_close = plan.alloc(bytes(112))
@@ -833,11 +833,13 @@ def add_menu_min(plan, info: dict) -> dict:
         pr_done: add sp, #4; pop {{r4-r11, pc}};
     ''', picker_refresh, 320))
 
-    # picker_bind_widgets(r0=picker_page_obj): bind title + visible labels/marks to UTF-16 kind 3 via kind 0.
-    # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
+    # picker_bind_widgets(r0=picker_page_obj): bind title + visible labels/marks (min(count,8)) to UTF-16 kind 3 via kind 0.
+    # AAPCS: push {r4-r7, lr} = 20 B -> sub sp, #4 = 24 B (8-byte aligned).
     plan.put(picker_bind_widgets, assemble(f'''
-        push {{r4-r6, lr}};
+        push {{r4-r7, lr}}; sub sp, #4;
         movs r4, r0; beq pb_done;
+        {constant("r0", picker_state)} ldr r7, [r0, #4];
+        cmp r7, #{PICKER_VIS_MAX}; it hi; movhi r7, #{PICKER_VIS_MAX};
         ldr r1, [r4, #12]; cmp r1, #0; beq pb_rows;
         {constant("r0", TITLE_WIDGET_ID)}
         {constant("r12", ma.WIDGET_FIND | 1)} blx r12;
@@ -848,7 +850,7 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr r0, [r5, #8]; cmp r0, #0; beq pb_vals;
         movs r6, #0;
         pb_lloop:
-        cmp r6, #{PICKER_VIS_MAX}; bhs pb_vals;
+        cmp r6, r7; bhs pb_vals;
         mov r0, r5; movs r1, #1; mov r2, r6;
         {constant("r12", ma.WIDGET_LAYER_GET | 1)} blx r12;
         {constant("r1", picker_lbl_slot_tbl)} ldrh r1, [r1, r6, lsl #1];
@@ -858,14 +860,14 @@ def add_menu_min(plan, info: dict) -> dict:
         ldr r0, [r5, #12]; cmp r0, #0; beq pb_done;
         movs r6, #0;
         pb_vloop:
-        cmp r6, #{PICKER_VIS_MAX}; bhs pb_done;
+        cmp r6, r7; bhs pb_done;
         mov r0, r5; mov r1, r6; movs r2, #0;
         {constant("r12", ma.WIDGET_VALUE_GET | 1)} blx r12;
         {constant("r1", picker_mrk_slot_tbl)} ldrh r1, [r1, r6, lsl #1];
         {constant("r12", bind_widget | 1)} blx r12;
         adds r6, r6, #1; b pb_vloop;
-        pb_done: pop {{r4-r6, pc}};
-    ''', picker_bind_widgets, 192))
+        pb_done: add sp, #4; pop {{r4-r7, pc}};
+    ''', picker_bind_widgets, 224))
 
     # picker_cb0_wrap(r0=page_obj): calls setup_cb0, preserves r0, refreshes picker slots & binds widgets.
     plan.put(picker_cb0_wrap, assemble(f'''
@@ -991,6 +993,7 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r0", BACK_DEST)} bx lr;
         rt_open_pk:
         ldrh r0, [r4, #0x16]; ldrh r2, [r4, #0x18]; add r0, r0, r2;
+        cmp r0, #{ROW_COUNT}; bhs rt_ret;
         {constant("r12", picker_open | 1)} blx r12;
         add sp, #4; pop {{r1-r6, lr}};
         {constant("r0", PICKER_PAGE)} bx lr;

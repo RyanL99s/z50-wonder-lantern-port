@@ -1694,6 +1694,59 @@ def main() -> int:
     check('validate_loader_cell still rejects 0xC19019F0 under python -O',
           opt_res.returncode != 0 and 'bodyvr' in opt_res.stderr, opt_res.stderr.strip().splitlines()[-1] if opt_res.stderr.strip() else '')
 
+    # --- 22. battery-percent Unicorn verification (Issue #4 P1 #3) ---
+    bp_info = fmeta['battery_percent']
+    bp_entry = (int(bp_info['entry'], 16) & ~1) - 0x20000000 + tb2
+    bp_volt = int(bp_info['voltage_address'], 16)
+    bp_rects = []
+    bp_clears = []
+    def _bp_rect():
+        p = sim2.uc.reg_read(UC_ARM_REG_R0)
+        x, y, w, h, rgba = struct.unpack('<5I', sim2.uc.mem_read(p, 20))
+        bp_rects.append((x, y, w, h, rgba))
+        sim2._ret(0)
+    def _bp_clear():
+        p = sim2.uc.reg_read(UC_ARM_REG_R0)
+        x, y, w, h = struct.unpack('<4I', sim2.uc.mem_read(p, 16))
+        bp_clears.append((x, y, w, h))
+        sim2._ret(0)
+    sim2.stubs[int(bp_info['entries']['rect'], 16)] = _bp_rect
+    sim2.stubs[int(bp_info['entries']['clear'], 16)] = _bp_clear
+    desc_bp = 0xC6200000
+    def _make_icon(w=60, h=32, x=2, y=396):
+        b = bytearray(0x20)
+        struct.pack_into('<HHhh', b, 0x14, w, h, x, y)
+        sim2.uc.mem_write(desc_bp, bytes(b))
+    _make_icon(40, 32, 2, 396)
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 8480))
+    rc_nb = sim2.call_thumb(bp_entry, r0=desc_bp)
+    check('battery-percent ignores non-battery icon (w=40) -> returns 0', rc_nb == 0 and not bp_rects, f'rc={rc_nb}')
+    _make_icon()
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 0))
+    rc_v0 = sim2.call_thumb(bp_entry, r0=desc_bp)
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 9999))
+    rc_vhi = sim2.call_thumb(bp_entry, r0=desc_bp)
+    check('battery-percent falls back to stock icon outside 5000..9500 mV (0 / 9999 mV)',
+          rc_v0 == 0 and rc_vhi == 0 and not bp_rects, f'v0={rc_v0} vhi={rc_vhi}')
+    bp_rects.clear(); bp_clears.clear()
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 8480))
+    rc_100 = sim2.call_thumb(bp_entry, r0=desc_bp)
+    cols_100 = {r[4] for r in bp_rects}
+    check('battery-percent draws 100% white icon at 8480 mV (clears 60x32 first)',
+          rc_100 == 1 and len(bp_clears) == 1 and 0xFFFFFFFF in cols_100 and 0xE62E2EFF not in cols_100,
+          f'rc={rc_100} clears={len(bp_clears)} cols={[hex(c) for c in sorted(cols_100)]}')
+    bp_rects.clear(); bp_clears.clear()
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 7540))  # 20% -> RED
+    rc_20 = sim2.call_thumb(bp_entry, r0=desc_bp)
+    cols_20 = {r[4] for r in bp_rects}
+    bp_rects.clear()
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 7580))  # 25% -> WHITE
+    rc_25 = sim2.call_thumb(bp_entry, r0=desc_bp)
+    cols_25 = {r[4] for r in bp_rects}
+    check('battery-percent red/white threshold: 20% (7540 mV)=red, 25% (7580 mV)=white',
+          rc_20 == 1 and rc_25 == 1 and 0xE62E2EFF in cols_20 and 0xFFFFFFFF in cols_25 and 0xE62E2EFF not in cols_25,
+          f'c20={[hex(c) for c in sorted(cols_20)]} c25={[hex(c) for c in sorted(cols_25)]}')
+
     print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
     return 0
 

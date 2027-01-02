@@ -4,7 +4,7 @@
 
 > **⚠️ 风险提示：仍属早期 WIP，无法保证 0% 变砖风险！**
 >
-> 当前常驻底座（`EG163026.BIN` `31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`）已在 **1 台实体 Nikon Z50 (C 2.60)** 上刷入并启动（`WL.LOG` `S=0F` / `S=01`）。`jpeg_encode` Pass 5 优化（`GRAIN.ON=3 + STAMP.ON=1`：`5,352 ms → 739 ms`，**7.24x**）及原生 `0x1209` 第 8 标签菜单（`0ab13223`）均已上机验证；最新 `review` 分支修复（去重守卫 `[sp,#112]`、AAPCS 8 字节栈对齐、动态 `grain` 种子、第 8 标签首次空白与重启 `WL.CFG` 刷新、`LUT.BIN` 失败释放、NV12 奇数色度等）**目前仅完成离线仿真，待上机复测**。**仅单台机身初步验证，请勿在唯一主力机上盲刷！**
+> 当前常驻底座（`EG163026.BIN` `31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`）已在 **1 台实体 Nikon Z50 (C 2.60)** 上刷入并启动（`WL.LOG` `S=0F` / `S=01`）。当前 `review` 分支包含 `battery-percent`（`0x1045B720` / `0xC2357E60`，已加构建字节断言与 4 项 Unicorn 测试）及 Z30 同款共享选择子页 `PICKER_PAGE (0x3B1)` + `ICON_SETS[7]`，本地通过 **`116/116` 主补丁 + `50/50` 菜单 + `5/5` 双核 `par_for` Unicorn（`python -O`）**。**仅单台机身初步验证，请勿在唯一主力机上盲刷！**
 >
 > **本仓库不包含任何尼康原厂固件或二进制补丁**。使用者必须自行从尼康官网获取官方 `Z_50_0260.bin`（及可选 `Z_30_0120.bin`）并在本地构建。
 >
@@ -16,13 +16,13 @@
 
 沿用 Wonder Lantern Z30 的常驻加载器 v2.5 架构：
 - **常驻 `EG163026.BIN`**：仅在原厂固件末尾增加 **`+5,040 B`** 加载器底座（保留原厂字库，`31,409,130 B` / `0x1DF43EA`，CRC-16 OK），不含任何功能补丁。
-- **`Z50/WL.PATCH`**：全部 16 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `17,968 B` / `tail=16,972 B` / `relocs=67` / `edits=27`，实验性中文菜单版 `25,612 B` / `tail=23,732 B` / `relocs=230` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
+- **`Z50/WL.PATCH`**：全部 17 项功能代码放在 SD 卡中（WLCP Format 2；默认版 `20,472 B` / `tail=19,436 B` / `relocs=77` / `edits=27`，实验性中文菜单版 `31,004 B` / `tail=28,760 B` / `relocs=321` / `edits=36` / `init=2`，均通过 3-base 重定位校验），每次开机仅加载进 **RAM** 运行，**不写回 Flash**。
 - **拔卡 / 安全模式还原**：拔掉 SD 卡，或放入空文件 `Z50/WL.SKIP`，重启即恢复原厂逻辑；内置 CRC (`S=07`)、`resident_id` (`S=05`)、原厂字节比对 (`S=09`) 三道保护，异常时零写入退出。
 - **说明**：尼康 Z30 / Z50 目前没有已知的“完全零刷机纯 SD 卡冷启动（autoboot）”入口，因此必须先刷一次 5 KB 常驻加载器底座；**全部变砖风险也集中在首次刷入 `EG163026.BIN` 这一步**。
 
 ---
 
-## 二、当前状态总览（16 / 37 已打包 + 实验性中文第 8 标签菜单，112 / 112 主补丁 + 43 / 43 菜单 Unicorn PASS）
+## 二、当前状态总览（17 / 37 已打包 + 实验性中文第 8 标签菜单，116 / 116 主补丁 + 50 / 50 菜单 + 5 / 5 双核 Unicorn PASS）
 
 “已打包”不等于真机通过：8 项在单机上通过（高码率、视频自动方向、九宫格、星空红光、柔焦最高约 34% 亮区、胶片颗粒 Pass 5、日期水印 `1` 档、星光 `2` 档），其余为部分成功、未触发或尚未实测。
 
@@ -86,8 +86,8 @@
 | 产物 / 符号 | 校验值 | 验证来源 |
 | :--- | :--- | :--- |
 | `EG163026.BIN`（`31,409,130 B`，`loader_cell=0xC19015F0`，`Z50_FS_OK=0x04390080`，`resident_id=0x5e0aec7f`） | `22901258828262fce520264ccc4a28863143c273aa85bc725c2f8b33f69515d0` | 本机 `check_repro.py` + **1× 实体 Z50 C 2.60（`S=0F` / `S=01`）** *(旧 `0xC19019F0`/`0x04370080` 构建 `e1d34164...` 已留档审计表，曾由 `Fenestra#22` 复现)* |
-| `Z50/WL.PATCH`（`20,472 B`，`tail=19,436 B`，`relocs=77`，`edits=27`，`init=1`，`body_crc32=0x388fac5e`，`resident_id=0x5e0aec7f`） | `d9226cd6ab52ee649d8a90c82f0084295551dff06eab1e025dfbb820deb2f3fc` | 本机 `check_repro.py`（**112/112** 主补丁 + **5/5** 双核 `par_for` Unicorn，`python -O`；新增 `battery-percent` @ `0x1045B720` / `0xC2357E60`，半按快门触发采样后**真机 PASS**） |
-| 实验版菜单 `Z50/WL.PATCH`（`30,968 B`，`tail=28,728 B`，`relocs=320`，`edits=36`，`init=2`，`body_crc32=0xa0e9754a`，简体中文路线 1，6 行 + Z30 同款共享选择子页 `0x3B1` + `ICON_SETS[7]`） | `e5553cbb9ecd784025880cff4af6b7a11734eb8f381fceff068c6094ea8c4094` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**50/50** Unicorn；**全部真机 PASS**：`PICKER_PAGE` 返回恢复左栏、`ROOT_PAGE` 左键退回标签栏、`ICON_SETS[7]` 深色原厂 6 态图标、电量百分比显示） |
+| `Z50/WL.PATCH`（`20,472 B`，`tail=19,436 B`，`relocs=77`，`edits=27`，`init=1`，`body_crc32=0x388fac5e`，`resident_id=0x5e0aec7f`） | `d9226cd6ab52ee649d8a90c82f0084295551dff06eab1e025dfbb820deb2f3fc` | 本机 `check_repro.py`（**116/116** 主补丁 + **5/5** 双核 `par_for` Unicorn，`python -O`；新增 `battery-percent` @ `0x1045B720` / `0xC2357E60`，已加构建字节校验与 4 项 Unicorn 测试；电压估算值中段误差约 ±10%，半按快门采样后显示/更新） |
+| 实验版菜单 `Z50/WL.PATCH`（`31,004 B`，`tail=28,760 B`，`relocs=321`，`edits=36`，`init=2`，`body_crc32=0xeb88b64f`，简体中文路线 1，6 行 + Z30 同款共享选择子页 `0x3B1` + `ICON_SETS[7]`） | `92614a898b7ae38f9a5c2132ba51a5b00be0b82d87135a7ddbe15bcde33daa9f` | 本机 `check_repro.py` + `test_z50_menu_unicorn.py`（**50/50** Unicorn；`263..279` 与 `0x12D4..0x12DC` 在 28 B 菜单控件表扫描 **0 命中**）。**真机已测 4 项**：`PICKER_PAGE` 返回恢复左栏、`ROOT_PAGE` 左键退回标签栏、`ICON_SETS[7]` 深色原厂 6 态图标、电量百分比半按快门后显示。**真机待测**：新槽 `263..279` 串字检查（Setup/回放/拍摄）、`◄`/`MENU` 取消不保存、9 项翻页滚动与提交、`OK` 提交保存与焦点、`*` 标记、picker 返回后 `MENU` 退出 |
 | 核心原生函数（`memcpy`/`bzero`/`memcpy_arm`/`cache_*`） | `0x10172FB4` / `0x10173018` / `0x1017306C` / `0x101DB010/4C/80` | 与 `n510z/z50-firmware-re` `symbols.json` **完全一致** |
 | T-Kernel SVC（`tk_chg_pri`/`td_ref_dsname`） | `0x10035E48`（`0x80090200`）/ `0x10035D3C`（`0x802E0300`） | 与 `n510z/z50-firmware-re` `z50-svc.json` **完全一致** |
 | 实体机只读 SAPP 探针（0 NOR 写入） | Boot 128K `0x0FD0999D` / 256K `0x7EAD26AD` / MAIN `0x8921510D`（`12.47 s`） | 实体 Z50 C 2.60（64 GB exFAT 原生可用；NOR 末尾 2B CRC-16 留 `0xFFFF`） |
@@ -96,7 +96,7 @@
 
 ## 四、本地构建与 Unicorn 仿真复现
 
-> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`112/112` 主补丁 + `50/50` 菜单 + `5/5` 双核 `par_for`）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
+> **CI 范围说明：** GitHub Actions（`main` + `review`）只跑 Python 语法检查、源码卫生检查与 `.cube` 转换器自检。Unicorn 测试（`116/116` 主补丁 + `50/50` 菜单 + `5/5` 双核 `par_for`）与固件构建需要本地自备官方固件，**不在 CI 中运行**；相关结果为本地验证，可按以下步骤复现。注意：`check_repro.py` 在本地缺少上游目录或实验版菜单产物时会打印 `[WARN]` 并跳过对应校验，属于本地复现检查。
 
 环境依赖：Python 3.11+（`pip install -r requirements.txt`），同级目录放置 `wonder-lantern-z30-main` 与自行解包的官方固件：
 - `Z_50_0260.bin`（SHA-256：`69745c9e8f3156e936918e62a4a1fad18e7078e9ea3b95d8b8e08144b1542e49`）→ `firmware/z50_unpacked/eg1630_026000.bi`

@@ -497,8 +497,9 @@ def main() -> int:
           and pk_rendered.get(263) == '日期水印'
           and pk_rendered.get(264) == '关闭' and pk_rendered.get(272) == '*'
           and _rt_modes()[0] == 1 and cfg_after_ok == expected_cfg1
-          and redraw_calls[-1] == (2, mm.ROOT_PAGE) and focus_calls[-1] == (rt_root, mm.ROW_CONTROL_IDS[0]),
-          f'modes={_rt_modes()} pk={pk_rendered.get(263)}/{pk_rendered.get(264)}/{pk_rendered.get(272)}')
+          and redraw_calls[-2:] == [(2, ma.TAB_BAR_PAGE_INDEX), (2, mm.ROOT_PAGE)]
+          and focus_calls[-1] == (rt_root, mm.ROW_CONTROL_IDS[0]),
+          f'modes={_rt_modes()} redraw_tail={redraw_calls[-2:]} pk={pk_rendered.get(263)}/{pk_rendered.get(264)}/{pk_rendered.get(272)}')
 
     # Cancel on PICKER_PAGE via Left & EV_MENU_BACK leaves value unchanged
     sim_rt.call_thumb(ma.ROUTE_FN, r0=rt_root, r1=mm.EV_OK_BTN)
