@@ -387,7 +387,7 @@ def add_menu_min(plan, info: dict) -> dict:
     picker_refresh = plan.alloc(bytes(320))
     picker_bind_widgets = plan.alloc(bytes(224))
     picker_cb0_wrap = plan.alloc(bytes(64))
-    picker_open = plan.alloc(bytes(320))
+    picker_open = plan.alloc(bytes(352))
     picker_close = plan.alloc(bytes(112))
     set_row_value = plan.alloc(bytes(256))
     refresh_row = plan.alloc(bytes(128))
@@ -908,11 +908,13 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r0", picker_state)}
         str r4, [r0, #0]; str r5, [r0, #4]; str r6, [r0, #8]; str r1, [r0, #12];
         {constant("r12", picker_refresh | 1)} blx r12;
+        mov r0, r8; {constant("r12", picker_bind_widgets | 1)} blx r12;
         movs r0, #2; {constant("r1", PICKER_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        mov r0, r8; {constant("r12", picker_bind_widgets | 1)} blx r12;
         mov r0, r8; {constant("r1", picker_cids_tbl)} ldr r1, [r1, r6, lsl #2];
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         po_done: pop {{r4-r8, pc}};
-    ''', picker_open, 320))
+    ''', picker_open, 352))
 
     # picker_close(): refreshes parent row on ROOT_PAGE, redraws TAB_BAR + ROOT_PAGE & restores focus.
     # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
@@ -1045,6 +1047,7 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r4; {constant("r12", picker_bind_widgets | 1)} blx r12;
         pk_draw:
         movs r0, #2; {constant("r1", PICKER_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
+        mov r0, r4; {constant("r12", picker_bind_widgets | 1)} blx r12;
         mov r0, r4; {constant("r1", picker_cids_tbl)} ldr r1, [r1, r5, lsl #2];
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         rt_ret:
