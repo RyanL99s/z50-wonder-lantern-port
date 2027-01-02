@@ -127,7 +127,8 @@ PATH_LABELS = ('SKIP', '128K', '64M')
     ST_APPLY_MS,      # +0x28 last single-shot NV16 apply ms
     ST_WPLANES,       # +0x2C planes decoded by core-1 worker
     ST_ACTIVE_PATH,   # +0x30 active LUT path: 0=SKIP, 1=128K (WL3L), 2=64M (DLTP v5)
-) = range(0, 52, 4)
+    ST_LOCK,          # +0x34 true ldrex/strex spinlock guarding state transitions (Issue #5 P1-2)
+) = range(0, 56, 4)
 ST_BYTES = 64
 
 # --- DLT8 job block (on caller stack or test RAM, 48 bytes) ---
@@ -253,7 +254,9 @@ def _apply_nv16_asm() -> str:
     return (
         'dltp_apply_nv16:push {r4-r11,lr};sub sp,#24;'
         'ldr r4,[r0,#0];ldr r5,[r0,#4];'      # yb, cb
-        'ldr r1,[r0,#8];str r1,[sp,#0];'       # width
+        'ldr r1,[r0,#8];'                     # width (must be non-zero even for NV16!)
+        'cmp r1,#0;beq n16_done;tst r1,#1;bne n16_done;'
+        'str r1,[sp,#0];'
         'ldr r1,[r0,#12];str r1,[sp,#4];'      # rows left
         'ldr r1,[r0,#16];str r1,[sp,#8];'      # y stride
         'ldr r1,[r0,#20];str r1,[sp,#12];'     # uv stride
@@ -308,7 +311,7 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
     if state_addr is None:
         state_addr = plan.alloc(bytes(ST_BYTES))
     cand_addr = plan.alloc(bytes(POOL_CANDIDATES))
-    full_addr = plan.alloc(bytes(2048))
+    full_addr = plan.alloc(bytes(2560))
 
     jt_src = (
         'b.w dltp_release_pool;'
@@ -323,24 +326,59 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
     src = f'''
         {jt_src}
 
+        // Internal helper: dltp_lock_acq(r0=state) / dltp_lock_rel(r0=state)
+        // True CAS spinlock on ST_LOCK (+0x34) with dmb sy; never held across POOL_FREE!
+        dltp_lock_acq:
+        add r2, r0, #{ST_LOCK};
+        dla_lp:
+        ldrex r1, [r2];
+        cmp r1, #0; bne dla_spin;
+        movs r3, #1;
+        strex r12, r3, [r2];
+        cmp r12, #0; bne dla_lp;
+        dmb sy;
+        bx lr;
+        dla_spin:
+        clrex;
+        b dla_lp;
+
+        dltp_lock_rel:
+        dmb sy;
+        movs r1, #0;
+        str r1, [r0, #{ST_LOCK}];
+        dmb sy;
+        bx lr;
+
+        // AAPCS: push {{r4-r6, lr}} = 16 B (8-byte aligned!)
+        // Returns 0 on release (or already empty), R_BUSY if ST_BUSY > 0 (defers release!).
         dltp_release_pool:
-        push {{r4-r5, lr}};
+        push {{r4-r6, lr}};
         mov r4, r0;
+        bl dltp_lock_acq;
         ldr r5, [r4, #{ST_WRAPPER}];
-        cmp r5, #0; beq drp_done;
-        ldr r1, [r4, #{ST_POOL_IDX}];
+        cmp r5, #0; beq drp_empty;
+        ldr r1, [r4, #{ST_BUSY}];
+        cmp r1, #0; bne drp_busy;
+        ldr r6, [r4, #{ST_POOL_IDX}];
         movs r2, #0;
         str r2, [r4, #{ST_WRAPPER}];
         str r2, [r4, #{ST_TABLE}];
         str r2, [r4, #{ST_LOADED_SLOT}];
         str r2, [r4, #{ST_DEFERRED_REL}];
         str r2, [r4, #{ST_ACTIVE_PATH}];
-        dmb sy;
-        mov r0, r5; {n(POOL_FREE)}
-        drp_done:
-        movs r0, #0;
-        pop {{r4-r5, pc}};
+        mov r0, r4; bl dltp_lock_rel;
+        // Free outside lock (SP is 8-byte aligned: 16 B frame)
+        mov r0, r5; mov r1, r6; {n(POOL_FREE)}
+        movs r0, #0; pop {{r4-r6, pc}};
+        drp_busy:
+        movs r2, #1; str r2, [r4, #{ST_DEFERRED_REL}];
+        mov r0, r4; bl dltp_lock_rel;
+        movs r0, #{R_BUSY}; pop {{r4-r6, pc}};
+        drp_empty:
+        mov r0, r4; bl dltp_lock_rel;
+        movs r0, #0; pop {{r4-r6, pc}};
 
+        // AAPCS: push {{r4-r8, lr}} = 24 B (8-byte aligned!)
         dltp_alloc_pool:
         push {{r4-r8, lr}};
         mov r4, r0;
@@ -360,24 +398,28 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
         cmp r0, #0; bne dap_got;
         movs r8, #{R_POOL_ALLOC_NULL}; b dap_next;
         dap_got:
-        push {{r0}};
+        push {{r0, r1}};  // +8 B (still 8-byte aligned)
         ldr r1, [r0, #4]; cmp r1, #0; beq dap_bad_range;
         ldr r2, [r1, #0]; ldr r3, [r1, #4];
         {c('r12', D2_POOL_ALLOC_BYTES)} cmp r3, r12; blo dap_bad_range;
         {c('r3', POOL_DRAM_LO)} cmp r2, r3; blo dap_bad_range;
         {c('r3', POOL_DRAM_HI)} subs r3, r3, r12; cmp r2, r3; bhi dap_bad_range;
         tst r2, #0x3f; bne dap_bad_range;
-        pop {{r0}};
+        pop {{r0, r1}};
+        // Publish lease under ST_LOCK
+        push {{r0, r2}};
+        mov r0, r4; bl dltp_lock_acq;
+        pop {{r0, r2}};
         str r0, [r4, #{ST_WRAPPER}];
         str r7, [r4, #{ST_POOL_IDX}];
         str r2, [r4, #{ST_TABLE}];
         movs r0, #0; str r0, [r4, #{ST_DEFERRED_REL}]; str r0, [r4, #{ST_LAST_ERR}];
         movs r0, #{PATH_64M}; str r0, [r4, #{ST_ACTIVE_PATH}];
-        dmb sy;
+        mov r0, r4; bl dltp_lock_rel;
         dap_ok:
         movs r0, #0; pop {{r4-r8, pc}};
         dap_bad_range:
-        pop {{r0}}; mov r1, r7; {n(POOL_FREE)}
+        pop {{r0, r1}}; mov r1, r7; {n(POOL_FREE)}
         movs r8, #{R_POOL_RANGE};
         dap_next:
         adds r6, #1; b dap_loop;
@@ -385,71 +427,82 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
         str r8, [r4, #{ST_LAST_ERR}];
         mov r0, r8; pop {{r4-r8, pc}};
 
+        // AAPCS: push {{r4-r5, lr}}? No: push {{r4-r6, lr}} = 16 B (8-byte aligned!)
         dltp_acquire_use:
-        add r2, r0, #{ST_BUSY};
-        dau_retry:
-        ldrex r1, [r2];
+        push {{r4-r6, lr}};
+        mov r4, r0;
+        bl dltp_lock_acq;
+        ldr r1, [r4, #{ST_WRAPPER}];
+        cmp r1, #0; beq dau_fail;
+        ldr r1, [r4, #{ST_DEFERRED_REL}];
+        cmp r1, #0; bne dau_fail;
+        ldr r1, [r4, #{ST_BUSY}];
         adds r1, #1;
-        strex r3, r1, [r2];
-        cmp r3, #0; bne dau_retry;
-        dmb sy;
-        ldr r1, [r0, #{ST_WRAPPER}];
-        cmp r1, #0; beq dau_none;
-        ldr r1, [r0, #{ST_DEFERRED_REL}];
-        cmp r1, #0; bne dau_none;
-        ldr r0, [r0, #{ST_TABLE}];
-        bx lr;
-        dau_none:
-        dmb sy;
-        dau_dec:
-        ldrex r1, [r2];
-        cmp r1, #0; beq dau_zero;
-        subs r1, #1;
-        strex r3, r1, [r2];
-        cmp r3, #0; bne dau_dec;
-        dmb sy;
-        movs r0, #0; bx lr;
-        dau_zero:
-        clrex; movs r0, #0; bx lr;
+        str r1, [r4, #{ST_BUSY}];
+        ldr r5, [r4, #{ST_TABLE}];
+        mov r0, r4; bl dltp_lock_rel;
+        mov r0, r5; pop {{r4-r6, pc}};
+        dau_fail:
+        mov r0, r4; bl dltp_lock_rel;
+        movs r0, #0; pop {{r4-r6, pc}};
 
+        // AAPCS: push {{r4-r6, lr}} = 16 B (8-byte aligned!)
         dltp_end_use:
-        push {{r4, lr}};
+        push {{r4-r6, lr}};
         mov r4, r0;
-        add r2, r4, #{ST_BUSY};
-        deu_retry:
-        ldrex r1, [r2];
-        cmp r1, #0; beq deu_clrex;
+        bl dltp_lock_acq;
+        ldr r1, [r4, #{ST_BUSY}];
+        cmp r1, #0; beq deu_unlock_done;
         subs r1, #1;
-        strex r3, r1, [r2];
-        cmp r3, #0; bne deu_retry;
-        dmb sy;
-        cmp r1, #0; bne deu_done;
+        str r1, [r4, #{ST_BUSY}];
+        cmp r1, #0; bne deu_unlock_done;
         ldr r0, [r4, #{ST_DEFERRED_REL}];
-        cmp r0, #0; beq deu_done;
-        mov r0, r4; bl dltp_release_pool;
-        b deu_done;
-        deu_clrex:
-        clrex;
-        deu_done:
-        movs r0, #0; pop {{r4, pc}};
+        cmp r0, #0; beq deu_unlock_done;
+        // Detach lease inside lock, free outside lock!
+        ldr r5, [r4, #{ST_WRAPPER}];
+        ldr r6, [r4, #{ST_POOL_IDX}];
+        movs r2, #0;
+        str r2, [r4, #{ST_WRAPPER}];
+        str r2, [r4, #{ST_TABLE}];
+        str r2, [r4, #{ST_LOADED_SLOT}];
+        str r2, [r4, #{ST_DEFERRED_REL}];
+        str r2, [r4, #{ST_ACTIVE_PATH}];
+        mov r0, r4; bl dltp_lock_rel;
+        cmp r5, #0; beq deu_ret;
+        mov r0, r5; mov r1, r6; {n(POOL_FREE)}
+        deu_ret:
+        movs r0, #0; pop {{r4-r6, pc}};
+        deu_unlock_done:
+        mov r0, r4; bl dltp_lock_rel;
+        movs r0, #0; pop {{r4-r6, pc}};
 
+        // AAPCS: push {{r0-r6, lr}} = 32 B (8-byte aligned!)
         dltp_teardown_hook:
-        push {{r0-r4, lr}};
+        push {{r0-r6, lr}};
         mov r4, r0;
-        {c('r1', state_addr)}
-        ldr r2, [r1, #{ST_WRAPPER}]; cmp r2, #0; beq dth_chain;
-        ldr r2, [r1, #{ST_POOL_IDX}]; cmp r2, r4; bne dth_chain;
-        add r2, r1, #{ST_BUSY};
-        ldrex r3, [r2];
-        cmp r3, #0; bne dth_defer;
-        clrex;
-        mov r0, r1; bl dltp_release_pool;
+        {c('r5', state_addr)}
+        mov r0, r5; bl dltp_lock_acq;
+        ldr r2, [r5, #{ST_WRAPPER}]; cmp r2, #0; beq dth_unlock_chain;
+        ldr r3, [r5, #{ST_POOL_IDX}]; cmp r3, r4; bne dth_unlock_chain;
+        ldr r1, [r5, #{ST_BUSY}];
+        cmp r1, #0; bne dth_defer;
+        // Safe to detach inside lock and free outside lock!
+        mov r6, r2;
+        movs r1, #0;
+        str r1, [r5, #{ST_WRAPPER}];
+        str r1, [r5, #{ST_TABLE}];
+        str r1, [r5, #{ST_LOADED_SLOT}];
+        str r1, [r5, #{ST_DEFERRED_REL}];
+        str r1, [r5, #{ST_ACTIVE_PATH}];
+        mov r0, r5; bl dltp_lock_rel;
+        mov r0, r6; mov r1, r4; {n(POOL_FREE)}
         b dth_chain;
         dth_defer:
-        clrex;
-        movs r3, #1; str r3, [r1, #{ST_DEFERRED_REL}]; dmb sy;
+        movs r1, #1; str r1, [r5, #{ST_DEFERRED_REL}];
+        dth_unlock_chain:
+        mov r0, r5; bl dltp_lock_rel;
         dth_chain:
-        pop {{r0-r4, lr}};
+        pop {{r0-r6, lr}};
         push.w {{r4-r8, lr}}; mov r6, r0; movs r4, #1; add.w r1, r0, r6, lsl #1;
         .balign 4; ldr.w pc, [pc, #0]; .word {POOL_TEARDOWN_RESUME | 1};
 
@@ -457,7 +510,7 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
         {_decode_worker_asm()}
         {_apply_nv16_asm()}
     '''
-    full_blob = assemble(src, full_addr, 2048)
+    full_blob = assemble(src, full_addr, 2560)
     plan.put(full_addr, full_blob)
 
     if install_teardown_hook:

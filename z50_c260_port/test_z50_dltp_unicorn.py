@@ -9,9 +9,10 @@ Tests:
      - busy == 0 releases immediately
      - busy > 0 sets ST_DEFERRED_REL=1 without freeing; end_use() frees once busy hits 0
   4. dltp_dltc_plane bit-exact Q16 decode (op-0 literals + op-1 row-above L1 ring copy).
-  5. dltp_decode_fn rejects corrupted checksum & truncated batch stream.
-  6. dltp_apply_nv16 bit-exact Q16 lookup & inverted-chroma UHADD8 average (quad + odd-pair tail).
-  7. WLC2 -> WLC3 config migration and .YF4 32 B ASCII header parser.
+  5. dltp_decode_fn real checks: valid batch (who=1 worker counter), bad checksum -> J_ERR, truncated -> J_ERR.
+  6. dltp_apply_nv16 bit-exact Q16 lookup & inverted-chroma UHADD8 average (quad + odd-pair tail) + odd-width no-op.
+  7. AAPCS 8-byte SP alignment asserted on every native stub call.
+  8. WLC2 -> WLC3 config migration and .YF4 32 B ASCII header parser.
 """
 from __future__ import annotations
 
@@ -113,6 +114,9 @@ def make_sim(blob: bytes, stubs: dict[int, callable]):
     def _hook(uc_, address, size, user_data):
         fn = stubs.get(address)
         if fn is not None:
+            sp_now = uc_.reg_read(UC_ARM_REG_SP)
+            if (sp_now & 7) != 0:
+                raise AssertionError(f'AAPCS SP misaligned ({sp_now:#x}, mod8={sp_now & 7}) calling stub {address:#x}')
             fn(uc_)
             lr = uc_.reg_read(UC_ARM_REG_LR)
             uc_.reg_write(UC_ARM_REG_PC, lr)
@@ -206,6 +210,9 @@ def main() -> int:
           f'busy={st_mid[4]} def={st_mid[5]} freed={freed}')
     tbl_blocked = call(e['acquire_use'], r0=state)
     check('acquire_use refuses new reader while ST_DEFERRED_REL=1', tbl_blocked == 0)
+    rc_rel_busy = call(e['release_pool'], r0=state)
+    check('release_pool returns R_BUSY without freeing while ST_BUSY=1',
+          rc_rel_busy == dltp.R_BUSY and not freed, f'rc={rc_rel_busy} freed={freed}')
     call(e['end_use'], r0=state)
     st_end = struct.unpack('<6I', uc.mem_read(state, 24))
     p_end = struct.unpack('<I', uc.mem_read(state + dltp.ST_ACTIVE_PATH, 4))[0]
@@ -280,9 +287,39 @@ def main() -> int:
          r12=stream_addr + len(stream) - 16)
     check('dltp_dltc_plane rejects truncated batch stream (r1=0)', uc.reg_read(UC_ARM_REG_R1) == 0)
 
-    # 10. dltp_apply_nv16 bit-exact Q16 lookup & inverted-chroma UHADD8 average (6 px = quad + pair)
+    # 9b. Real dltp_decode_fn checks (valid who=1 worker batch + bad checksum -> J_ERR)
     uc.mem_unmap(FAKE_DRAM, 0x00100000)
     uc.mem_map(0x90000000, 0x04010000, UC_PROT_ALL)  # full 64 MiB+36 KiB Q16 test table
+    batch_raw = stream * 4
+    pad_b = (-len(batch_raw)) % 512
+    batch_padded = bytes(pad_b) + batch_raw
+    sz_word = len(batch_padded) | pad_b
+    dltc_blk = bytearray(dltp.DLTC_BLOCK_BYTES)
+    struct.pack_into('<256I', dltc_blk, 0, *dict_vals)
+    for pi in range(4):
+        struct.pack_into('<I', dltc_blk, 1024 + pi * 4, csum)
+    struct.pack_into('<I', dltc_blk, 2048, sz_word)
+    blk_addr = 0x90000000 + dltp.D2_PAYLOAD_BYTES
+    job_addr = 0xC5FE2000
+    reg_end = 0x90000000 + (128 + 4) * dltp.D2_PLANE_STRIDE
+    uc.mem_write(blk_addr, bytes(dltc_blk))
+    uc.mem_write(reg_end - len(batch_padded), batch_padded)
+    uc.mem_write(job_addr, struct.pack('<8I', 0x90000000, blk_addr, 1, 0, 0, 0, 1, 1))
+    call(e['decode_fn'], r0=job_addr, r1=0, r2=1, r3=1)  # who=1 worker
+    j_after = struct.unpack('<8I', uc.mem_read(job_addr, 32))
+    check('dltp_decode_fn (who=1) expands 4 planes & bumps J_WPLANES=4',
+          j_after[4] == 0 and j_after[5] == 4, f'err={j_after[4]:#x} wplanes={j_after[5]}')
+    # Corrupt plane 0 checksum -> J_ERR must be set!
+    struct.pack_into('<I', dltc_blk, 1024, (csum + 1) & 0xFFFFFFFF)
+    uc.mem_write(blk_addr, bytes(dltc_blk))
+    uc.mem_write(reg_end - len(batch_padded), batch_padded)
+    uc.mem_write(job_addr, struct.pack('<8I', 0x90000000, blk_addr, 1, 0, 0, 0, 1, 1))
+    call(e['decode_fn'], r0=job_addr, r1=0, r2=1, r3=1)
+    j_bad = struct.unpack('<8I', uc.mem_read(job_addr, 32))
+    check('dltp_decode_fn rejects corrupted checksum (J_ERR != 0)',
+          j_bad[4] != 0 and (j_bad[4] & 0x8000) != 0, f'err={j_bad[4]:#x}')
+
+    # 10. dltp_apply_nv16 bit-exact Q16 lookup & inverted-chroma UHADD8 average (6 px = quad + pair)
     q16_base = 0x90000000 + dltp.Q16_BASE_OFFSET
 
     def _put_q16(y, cb, cr, out_y, out_cb, out_cr):
@@ -316,6 +353,12 @@ def main() -> int:
               (80 + 81 + 1) >> 1, (200 + 203 + 1) >> 1]
     check('dltp_apply_nv16 matches Q16 + UHADD8 bit-exact (quad + odd-pair tail)',
           got_y == exp_y and got_uv == exp_uv, f'y={got_y} uv={got_uv}')
+    # Odd width (w=5) must be a safe no-op (never silently drop trailing pixel)
+    uc.mem_write(yb_addr, bytes([10, 30, 50, 70, 90]))
+    uc.mem_write(desc_nv, struct.pack('<7I', yb_addr, cb_addr, 5, 1, 5, 5, 0x90000000))
+    call(e['apply_nv16'], r0=desc_nv)
+    check('dltp_apply_nv16 safely skips odd width (w=5)',
+          list(uc.mem_read(yb_addr, 5)) == [10, 30, 50, 70, 90])
 
     # 11. Config migration WLC2 -> WLC3 & .YF4 32 B ASCII header parser
     wlc2 = struct.pack('<I6B2B', dltp.CFG_MAGIC_V2, 2, 1, 3, 2, 1, 8, 0, 0)

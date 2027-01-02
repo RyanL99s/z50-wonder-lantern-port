@@ -37,9 +37,22 @@
 | 4 | 28,232 | 86 | `11 / 22 / 38 / 77` | `4 / 8 / 16 / 26` | `0 / 0 / 0 / 0` |
 | 5 | 0 | 0 | *(power-off)* | *(power-off)* | *(power-off)* |
 
-### Remaining P0-3 Gap (Explicitly Unverified)
+### Remaining P0-3 & Size-Alignment Gaps (Explicitly Unverified)
+- **4 KiB query mismatch**: The 2027-01-02 idle probe queried **`0x04009000`** (`64 MiB + 36 KiB`), whereas `z50_dltp.D2_POOL_ALLOC_BYTES` allocates **`0x0400A000`** (`64 MiB + 40 KiB`, to cover `D2_PAYLOAD_BYTES + DLTC_BLOCK_BYTES + 2 KiB rings = 0x04009200`). Local `z50_pool_probe.py` has now been updated to query **`0x0400A000`** for the next capture.
 - **UNKNOWN / PENDING**: Pool availability under heavy load (continuous burst, RAW+JPEG, high-ISO NR, active video recording) has **not** been sampled on hardware yet.
-- Candidate order `(0x10, 0x00)` prefers `pool 0x10` first so `pool 0x00` is only touched if `0x10` cannot satisfy `0x04009000`. Load-state `POOL.BIN` capture is required before merging DLTP v5 to `main`.
+- Candidate order `(0x10, 0x00)` prefers `pool 0x10` first so `pool 0x00` is only touched if `0x10` cannot satisfy `0x0400A000`. Note: do **not** assume Z50 pool `0x00`/`0x10` purposes match Z30 solely by index (adjacent callers show `0x22/0x21`, `0x50/0x4F` offsets). Load-state `POOL.BIN` capture is required before merging DLTP v5 to `main`.
+
+---
+
+## 1.5. Verified `wrapper` ABI & Busy-Refusal Semantics (`eg1630_026000.bi`)
+
+- **Evidence level**: **CONFIRMED** (direct disassembly of stock `image_pool_alloc`, `image_pool_free`, `image_pool_check_locked`, and 4 stock callers).
+- **`wrapper + 4 -> desc { base, bytes }`**:
+  - `image_pool_free @ 0x100E4E16`: `ldr r0, [r0, #4]; cbz r0, ret_1` (validates `wrapper->desc != NULL`).
+  - 4 of 75 stock `BL 0x100E4DCC` (`image_pool_alloc`) callers (`0x10121132`, `0x10121196`, `0x10121260`, `0x101212DC`): all dereference `desc = [wrapper, #4]`, then `base = [desc, #0]`.
+- **`pool_teardown` busy-refusal return value `0`**:
+  - `image_pool_check_locked @ 0x100E4EE2` calls `image_pool_avail(pool_idx, 0)` and, for `type == 1`, compares `avail == [pool + 0x18]`.
+  - When a lease is still held (`avail != [pool + 0x18]`), it returns `0`, causing `pool_teardown @ 0x100E4F1E` to branch to `0x100E4F6E` and refuse deactivation without tearing down the pool.
 
 ---
 

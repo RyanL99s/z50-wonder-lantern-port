@@ -165,6 +165,9 @@ def main() -> int:
     def _hook(uc_, address, size, user_data):
         fn = stubs.get(address)
         if fn is not None:
+            sp_now = uc_.reg_read(UC_ARM_REG_SP)
+            if (sp_now & 7) != 0:
+                raise AssertionError(f'AAPCS SP misaligned ({sp_now:#x}, mod8={sp_now & 7}) calling stub {address:#x}')
             fn(uc_)
             uc_.reg_write(UC_ARM_REG_PC, uc_.reg_read(UC_ARM_REG_LR))
 
@@ -205,29 +208,41 @@ def main() -> int:
           vcnt == 2 and vcnt2 == 2 and name1 == 'ClassicNeg' and v2 == 0 and fs_cur['opens'] == opens_first,
           f'valid={vcnt} name1={name1!r} opens={opens_first}->{fs_cur["opens"]}')
 
-    # 3. Load valid 1-batch (4 Cr planes) DLTP v5 file & verify Q16 output + PATH_64M
+    # 3. Partial load (batch_count=1) expands bit-exact, must NOT mark PATH_64M!
     rc_ld = call(le['load_slot'], r0=state, r1=1, r2=1)
     st_slot = struct.unpack('<I', uc.mem_read(state + dltp.ST_LOADED_SLOT, 4))[0]
     st_path = struct.unpack('<I', uc.mem_read(state + dltp.ST_ACTIVE_PATH, 4))[0]
     out_p0 = struct.unpack_from('<256I', uc.mem_read(FAKE_DRAM + 128 * dltp.D2_PLANE_STRIDE, 1024), 0)
-    check('load_slot expands DLTP v5 batch bit-exact & sets ST_ACTIVE_PATH=64M',
-          rc_ld == dltp.R_OK and st_slot == 1 and dltp.format_active_path(st_path) == '64M'
+    check('load_slot expands DLTP v5 batch bit-exact & partial (1/64) does NOT mark PATH_64M',
+          rc_ld == dltp.R_OK and st_slot == 1 and dltp.format_active_path(st_path) == 'SKIP'
           and out_p0 == tuple(plane_words[:256]),
           f'rc={rc_ld} slot={st_slot} path={dltp.format_active_path(st_path)}')
 
-    # 4. Corrupt header rejected cleanly & releases pool
+    # 3b. batch_count > 64 rejected cleanly with R_FS_HDR
+    rc_oob = call(le['load_slot'], r0=state, r1=1, r2=65)
+    check('load_slot rejects batch_count=65 with R_FS_HDR', rc_oob == dltp.R_FS_HDR, f'rc={rc_oob}')
+
+    # 3c. Empty card leaves cache_valid == 0 so future card insert rescans
+    saved_vfs = dict(vfs)
+    vfs.clear()
+    vcnt_empty = call(le['scan_headers'], r0=cache_valid, r1=cache_buf, r2=1)
+    cv_empty = struct.unpack('<I', uc.mem_read(cache_valid, 4))[0]
+    vfs.update(saved_vfs)
+    check('scan_headers leaves cache_valid=0 on empty card', vcnt_empty == 0 and cv_empty == 0)
+
+    # 4. Corrupt header rejected cleanly WITHOUT wiping active lease
     freed.clear()
     rc_bad_hdr = call(le['load_slot'], r0=state, r1=2, r2=1)
-    st_path_after = struct.unpack('<I', uc.mem_read(state + dltp.ST_ACTIVE_PATH, 4))[0]
-    check('load_slot rejects corrupt header, closes fd, releases pool -> SKIP',
-          rc_bad_hdr == dltp.R_FS_HDR and freed == [(wrap_addr, 0x10)]
-          and dltp.format_active_path(st_path_after) == 'SKIP',
-          f'rc={rc_bad_hdr} freed={freed}')
+    st_slot_kept = struct.unpack('<I', uc.mem_read(state + dltp.ST_LOADED_SLOT, 4))[0]
+    check('load_slot rejects corrupt header, closes fd, keeps existing lease intact',
+          rc_bad_hdr == dltp.R_FS_HDR and not freed and st_slot_kept == 1,
+          f'rc={rc_bad_hdr} kept_slot={st_slot_kept} freed={freed}')
 
-    # 5. Short read rejected cleanly
+    # 5. Short read rejected cleanly & releases pool
     freed.clear()
     rc_short = call(le['load_slot'], r0=state, r1=5, r2=1)
-    check('load_slot rejects short read cleanly -> R_FS_READ', rc_short == dltp.R_FS_READ, f'rc={rc_short}')
+    check('load_slot rejects short read cleanly -> R_FS_READ', rc_short == dltp.R_FS_READ and freed == [(wrap_addr, 0x10)],
+          f'rc={rc_short} freed={freed}')
 
     print(f'\nALL {passed} Z50 DLTP v5 LOADER UNICORN TESTS PASSED!')
     return 0
