@@ -529,14 +529,17 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r0', Z50_BATT_VOLTAGE)} ldr r0, [r0];
         movw r1, #{BATT_VOLT_MIN}; cmp r0, r1; blo bp_bad;
         movw r1, #{BATT_VOLT_MAX}; cmp r0, r1; bhi bp_bad;
-        // EMA 1/16 debounce in Q4 mV (snap immediately on cold boot or >=600 mV jump)
+        // EMA 1/16 debounce in Q4 mV: snap immediately on cold boot or upward jump >=600 mV
+        // (fresh battery swap). Downward drops (e.g. photo -> video mode switch) always smooth
+        // via EMA so heavy load spikes never plunge the displayed percentage.
         {c('r12', batt_state_addr)} ldr r2, [r12];
         lsl r3, r0, #4;
         cmp r2, #0; beq bp_snap;
         subs r1, r3, r2;
-        it lt; neglt r1, r1;
+        blt bp_ema;
         movw r0, #9600; cmp r1, r0; bhs bp_snap;
-        subs r1, r3, r2; asrs r1, r1, #4;
+        bp_ema:
+        asrs r1, r1, #4;
         add r2, r2, r1; str r2, [r12];
         lsrs r0, r2, #4; b bp_map;
         bp_snap:

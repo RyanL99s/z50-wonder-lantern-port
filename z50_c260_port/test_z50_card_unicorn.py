@@ -1766,10 +1766,20 @@ def main() -> int:
     q4_conv = struct.unpack('<I', sim2.uc.mem_read(bp_state, 4))[0]
     check('battery-percent EMA converges under sustained 7360 mV load',
           7360 <= (q4_conv >> 4) <= 7390, f'filt_mv={q4_conv >> 4}')
-    sim2.uc.mem_write(bp_volt, struct.pack('<I', 8400))  # +1040 mV battery swap -> instant snap
+    # Heavy downward spike (e.g. photo -> video switch: -800 mV) must smooth, NOT snap down
+    sim2.uc.mem_write(bp_state, struct.pack('<I', 0))
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 8000))
+    sim2.call_thumb(bp_entry, r0=desc_bp)
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 7200))  # -800 mV drop (> 600 mV)
+    sim2.call_thumb(bp_entry, r0=desc_bp)
+    q4_vdrop = struct.unpack('<I', sim2.uc.mem_read(bp_state, 4))[0]
+    check('battery-percent EMA smooths -800 mV downward spike (photo->video) without snapping',
+          7935 <= (q4_vdrop >> 4) <= 7960, f'filt_mv={q4_vdrop >> 4}')
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 8400))  # +450 mV? No, seed low then jump +1040 mV
+    sim2.uc.mem_write(bp_state, struct.pack('<I', 7360 << 4))
     sim2.call_thumb(bp_entry, r0=desc_bp)
     q4_swap = struct.unpack('<I', sim2.uc.mem_read(bp_state, 4))[0]
-    check('battery-percent snaps immediately on >=600 mV jump (battery swap)',
+    check('battery-percent snaps immediately on >=600 mV upward jump (battery swap)',
           (q4_swap >> 4) == 8400, f'filt_mv={q4_swap >> 4}')
 
     print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
