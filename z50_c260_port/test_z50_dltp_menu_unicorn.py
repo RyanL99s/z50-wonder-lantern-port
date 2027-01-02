@@ -39,8 +39,10 @@ def main() -> int:
     blob, meta = dm.build_dltp_menu_patch()
     info = meta['features']
     di = info['dltp']
-    check('3-base relocated DLTP menu WL.PATCH builds cleanly',
-          len(blob) > 30000 and meta['edits_count'] == 37 and di['teardown_hooked'] is True,
+    li = di.get('loader', {})
+    check('3-base relocated DLTP menu WL.PATCH builds cleanly (with loader + teardown hook)',
+          len(blob) > 32000 and meta['edits_count'] == 37 and di['teardown_hooked'] is True
+          and {'format_slot_path', 'scan_headers', 'load_slot'}.issubset(set(li.get('entries', {}))),
           f"size={meta['size']} edits={meta['edits_count']} relocs={meta['tail_relocs']}")
 
     # Extract raw TAIL section directly from the generated WL.PATCH

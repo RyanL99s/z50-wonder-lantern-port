@@ -39,6 +39,7 @@ if str(WL_SRC) not in sys.path:
 from z30_extensions.assembly import assemble, constant, jump  # noqa: E402
 import build_z50_card as bzc  # noqa: E402
 import z50_dltp as dltp  # noqa: E402
+import z50_dltp_loader as dl  # noqa: E402
 import z50_menu_min as mm  # noqa: E402
 
 wl_card = bzc.wl_card
@@ -48,8 +49,9 @@ DLTP_OUT_DIR = ROOT / 'output' / 'z50_card_dltp_test'
 
 
 def add_dltp_integration(plan, info: dict) -> dict:
-    """Wire z50_dltp module + teardown hook + active-path dispatcher into `plan`."""
+    """Wire z50_dltp + z50_dltp_loader + teardown hook + active-path dispatch into `plan`."""
     dltp_info = dltp.build_dltp_module(plan, install_teardown_hook=True)
+    loader_info = dl.build_dltp_loader(plan, dltp_info)
     dltp_state = int(dltp_info['state_addr'], 16)
     lut_yuv_ptr_word = int(info['photo_lut']['lut_yuv_ptr_word'], 16)
 
@@ -106,6 +108,7 @@ def add_dltp_integration(plan, info: dict) -> dict:
     dltp_info['path_dispatch'] = hex(disp_addr | 1)
     dltp_info['jpeg_stub'] = hex(orig_jpeg_target | 1)
     dltp_info['active_path_labels'] = list(dltp.PATH_LABELS)
+    dltp_info['loader'] = loader_info
     info['dltp'] = dltp_info
     return info
 
