@@ -1735,17 +1735,42 @@ def main() -> int:
     check('battery-percent draws 100% white icon at 8480 mV (clears 60x32 first)',
           rc_100 == 1 and len(bp_clears) == 1 and 0xFFFFFFFF in cols_100 and 0xE62E2EFF not in cols_100,
           f'rc={rc_100} clears={len(bp_clears)} cols={[hex(c) for c in sorted(cols_100)]}')
+    bp_state = int(bp_info['state_address'], 16) - 0x20000000 + tb2
     bp_rects.clear(); bp_clears.clear()
+    sim2.uc.mem_write(bp_state, struct.pack('<I', 0))
     sim2.uc.mem_write(bp_volt, struct.pack('<I', 7540))  # 20% -> RED
     rc_20 = sim2.call_thumb(bp_entry, r0=desc_bp)
     cols_20 = {r[4] for r in bp_rects}
     bp_rects.clear()
+    sim2.uc.mem_write(bp_state, struct.pack('<I', 0))
     sim2.uc.mem_write(bp_volt, struct.pack('<I', 7580))  # 25% -> WHITE
     rc_25 = sim2.call_thumb(bp_entry, r0=desc_bp)
     cols_25 = {r[4] for r in bp_rects}
     check('battery-percent red/white threshold: 20% (7540 mV)=red, 25% (7580 mV)=white',
           rc_20 == 1 and rc_25 == 1 and 0xE62E2EFF in cols_20 and 0xFFFFFFFF in cols_25 and 0xE62E2EFF not in cols_25,
           f'c20={[hex(c) for c in sorted(cols_20)]} c25={[hex(c) for c in sorted(cols_25)]}')
+    # EMA debounce regression tests (transient load sag, convergence, >=600 mV battery-swap snap)
+    sim2.uc.mem_write(bp_state, struct.pack('<I', 0))
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 7720))  # cold seed @ 45%
+    sim2.call_thumb(bp_entry, r0=desc_bp)
+    bp_rects.clear()
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 7360))  # transient -360 mV load sag (~7%)
+    sim2.call_thumb(bp_entry, r0=desc_bp)
+    q4_sag = struct.unpack('<I', sim2.uc.mem_read(bp_state, 4))[0]
+    cols_sag = {r[4] for r in bp_rects}
+    check('battery-percent EMA resists transient -360 mV load sag (stays white near 40%+)',
+          7690 <= (q4_sag >> 4) <= 7705 and 0xFFFFFFFF in cols_sag and 0xE62E2EFF not in cols_sag,
+          f'filt_mv={q4_sag >> 4}')
+    for _ in range(48):
+        sim2.call_thumb(bp_entry, r0=desc_bp)
+    q4_conv = struct.unpack('<I', sim2.uc.mem_read(bp_state, 4))[0]
+    check('battery-percent EMA converges under sustained 7360 mV load',
+          7360 <= (q4_conv >> 4) <= 7390, f'filt_mv={q4_conv >> 4}')
+    sim2.uc.mem_write(bp_volt, struct.pack('<I', 8400))  # +1040 mV battery swap -> instant snap
+    sim2.call_thumb(bp_entry, r0=desc_bp)
+    q4_swap = struct.unpack('<I', sim2.uc.mem_read(bp_state, 4))[0]
+    check('battery-percent snaps immediately on >=600 mV jump (battery swap)',
+          (q4_swap >> 4) == 8400, f'filt_mv={q4_swap >> 4}')
 
     print(f'\nALL {passed} UNICORN SIMULATION TESTS PASSED!')
     return 0

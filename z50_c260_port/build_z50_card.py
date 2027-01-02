@@ -474,6 +474,10 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
     batt_glyphs_addr = plan.alloc(struct.pack('<11H', *BATT_GLYPHS))
     batt_runs_addr = plan.alloc(_batt_runs())
     batt_curve_addr = plan.alloc(b''.join(struct.pack('<2H', mv, pct) for mv, pct in BATT_CURVE))
+    # EMA debounce state: [+0] = filtered_mv_q4 (u32, 0 = uninitialized)
+    # Prevents transient live-view / SD-write voltage sag (e.g. 7720 -> 7360 mV)
+    # from plunging the displayed percent from 40%+ down to 7% on a single draw.
+    batt_state_addr = plan.alloc(bytes(4))
     # batt_draw(r0=img_desc) -> r0=1 if battery icon replaced, 0 to draw stock image.
     # AAPCS: push {r4-r11, lr} (36 B) + sub sp, #12 = 48 B (8-byte aligned).
     batt_draw_code = assemble(f'''
@@ -525,6 +529,19 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         {c('r0', Z50_BATT_VOLTAGE)} ldr r0, [r0];
         movw r1, #{BATT_VOLT_MIN}; cmp r0, r1; blo bp_bad;
         movw r1, #{BATT_VOLT_MAX}; cmp r0, r1; bhi bp_bad;
+        // EMA 1/16 debounce in Q4 mV (snap immediately on cold boot or >=600 mV jump)
+        {c('r12', batt_state_addr)} ldr r2, [r12];
+        lsl r3, r0, #4;
+        cmp r2, #0; beq bp_snap;
+        subs r1, r3, r2;
+        it lt; neglt r1, r1;
+        movw r0, #9600; cmp r1, r0; bhs bp_snap;
+        subs r1, r3, r2; asrs r1, r1, #4;
+        add r2, r2, r1; str r2, [r12];
+        lsrs r0, r2, #4; b bp_map;
+        bp_snap:
+        str r3, [r12]; lsrs r0, r3, #4;
+        bp_map:
         {c('r1', batt_curve_addr)} ldrh r2, [r1]; cmp r0, r2; bhs bp_full;
         movs r3, #1;
         bp_scan:
@@ -564,7 +581,7 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         bp_nr:
         adds r4, #1; cmp r4, #5; blo bp_row;
         add sp, #4; pop {{r4-r6, r11, pc}};
-    ''', plan.address, 896)
+    ''', plan.address, 960)
     batt_draw_addr = plan.alloc(batt_draw_code)
     grid_draw_code = assemble(f'''
         push {{r4,r5}};
@@ -590,6 +607,8 @@ def _assemble_z50_features(image: Z50StockImage, profile, tail_base: int) -> tup
         half_press_updates=True,
         low_percent=20,
         entries=dict(image=hex(Z50_VG_IMAGE), rect=hex(Z50_VG_RECT), clear=hex(Z50_VG_CLEAR)),
+        debounce='ema_1_16_snap_600mv',
+        state_address=hex(batt_state_addr),
         always_on=True,
     )
     grid_draw = plan.alloc(grid_draw_code)
