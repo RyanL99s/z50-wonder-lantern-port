@@ -184,10 +184,13 @@ def main() -> int:
         dltp.POOL_FREE: _pool_free,
     })
 
-    # 1. Pool candidate 0x10 preferred
+    # 1. Pool candidate 0x10 preferred & active path badge set to 64M
     rc = call(e['alloc_pool'], r0=state)
     st = struct.unpack('<6I', uc.mem_read(state, 24))
-    check('alloc_pool prefers candidate 0x10', rc == 0 and st[1] == 0x10 and st[2] == FAKE_DRAM, f'rc={rc} pool={st[1]:#x}')
+    p_code = struct.unpack('<I', uc.mem_read(state + dltp.ST_ACTIVE_PATH, 4))[0]
+    check('alloc_pool prefers candidate 0x10 & marks active path 64M',
+          rc == 0 and st[1] == 0x10 and st[2] == FAKE_DRAM and dltp.format_active_path(p_code) == '64M',
+          f'rc={rc} pool={st[1]:#x} path={dltp.format_active_path(p_code)}')
 
     # 2. Teardown ignores unrelated pool idx
     call(e['teardown_hook'], r0=0x00)
@@ -205,9 +208,11 @@ def main() -> int:
     check('acquire_use refuses new reader while ST_DEFERRED_REL=1', tbl_blocked == 0)
     call(e['end_use'], r0=state)
     st_end = struct.unpack('<6I', uc.mem_read(state, 24))
-    check('end_use completes deferred release once ST_BUSY reaches 0',
-          st_end[0] == 0 and st_end[2] == 0 and st_end[4] == 0 and st_end[5] == 0 and freed == [(wrap_addr, 0x10)],
-          f'freed={freed}')
+    p_end = struct.unpack('<I', uc.mem_read(state + dltp.ST_ACTIVE_PATH, 4))[0]
+    check('end_use completes deferred release once ST_BUSY reaches 0 & marks SKIP',
+          st_end[0] == 0 and st_end[2] == 0 and st_end[4] == 0 and st_end[5] == 0
+          and freed == [(wrap_addr, 0x10)] and dltp.format_active_path(p_end) == 'SKIP',
+          f'freed={freed} path={dltp.format_active_path(p_end)}')
 
     # 4. Fallback to 0x00 when 0x10 is full
     freed.clear()
@@ -328,6 +333,11 @@ def main() -> int:
     bad_ok, _ = dltp.parse_yf4_header_name(b'BAD!' + bytes(508))
     check('.YF4 DLTP v5 header extracts ASCII name & rejects bad magic',
           ok and name == 'Portra 400 V1' and not bad_ok, f'name={name!r}')
+    check('format_active_path maps 64M / 128K / SKIP & invalid -> SKIP',
+          dltp.format_active_path(dltp.PATH_64M) == '64M'
+          and dltp.format_active_path(dltp.PATH_128K) == '128K'
+          and dltp.format_active_path(dltp.PATH_SKIP) == 'SKIP'
+          and dltp.format_active_path(99) == 'SKIP')
 
     print(f'\nALL {passed} Z50 DLTP v5 UNICORN TESTS PASSED!')
     return 0

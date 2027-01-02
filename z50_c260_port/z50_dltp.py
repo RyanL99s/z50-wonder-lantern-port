@@ -104,6 +104,12 @@ R_FS_READ = 6
 R_BAD_SUM = 7
 R_BUSY = 8
 
+# --- Active LUT path indicator (diagnostic badge: 64M / 128K / SKIP) ---
+PATH_SKIP = 0
+PATH_128K = 1
+PATH_64M = 2
+PATH_LABELS = ('SKIP', '128K', '64M')
+
 # --- State layout (64 bytes, 4-byte aligned) ---
 (
     ST_WRAPPER,       # +0x00 active pool wrapper* (0 = none)
@@ -118,7 +124,8 @@ R_BUSY = 8
     ST_DECODE_MS,     # +0x24 DLT8 decode ms
     ST_APPLY_MS,      # +0x28 last single-shot NV16 apply ms
     ST_WPLANES,       # +0x2C planes decoded by core-1 worker
-) = range(0, 48, 4)
+    ST_ACTIVE_PATH,   # +0x30 active LUT path: 0=SKIP, 1=128K (WL3L), 2=64M (DLTP v5)
+) = range(0, 52, 4)
 ST_BYTES = 64
 
 # --- DLT8 job block (on caller stack or test RAM, 48 bytes) ---
@@ -325,6 +332,7 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
         str r2, [r4, #{ST_TABLE}];
         str r2, [r4, #{ST_LOADED_SLOT}];
         str r2, [r4, #{ST_DEFERRED_REL}];
+        str r2, [r4, #{ST_ACTIVE_PATH}];
         dmb sy;
         mov r0, r5; {n(POOL_FREE)}
         drp_done:
@@ -362,6 +370,7 @@ def build_dltp_module(plan, state_addr: int | None = None, install_teardown_hook
         str r7, [r4, #{ST_POOL_IDX}];
         str r2, [r4, #{ST_TABLE}];
         movs r0, #0; str r0, [r4, #{ST_DEFERRED_REL}]; str r0, [r4, #{ST_LAST_ERR}];
+        movs r0, #{PATH_64M}; str r0, [r4, #{ST_ACTIVE_PATH}];
         dmb sy;
         dap_ok:
         movs r0, #0; pop {{r4-r8, pc}};
@@ -512,3 +521,10 @@ def parse_yf4_header_name(hdr: bytes) -> tuple[bool, str]:
     # Keep printable ASCII only (matching Z30 kind=2 list rendering, zero CJK glyph gaps)
     name = ''.join(chr(b) for b in raw_name if 0x20 <= b <= 0x7E).strip()
     return True, name
+
+
+def format_active_path(path_code: int) -> str:
+    """Return short ASCII badge for active LUT path: '64M', '128K', or 'SKIP'."""
+    if 0 <= path_code < len(PATH_LABELS):
+        return PATH_LABELS[path_code]
+    return 'SKIP'
