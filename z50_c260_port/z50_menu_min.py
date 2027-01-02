@@ -87,6 +87,7 @@ HANS_FONT = ma.HANS_FONT            # 2 (0x106F4123, 847 glyphs, zh-Hans)
 RUNTIME_UNICODE_STYLE = TEXT_SLOTS_RAM + 0xE10 + UNICODE_STYLE * 16  # 0xC201EF28
 TITLE_WIDGET_ID = ma.TITLE_WIDGET_ID  # 0x944
 ROW_CTRL_FLAGS = 0x1209             # Keep 0x1209 so value widget is created; root_cb[0] binds kind 3
+PICKER_CTRL_FLAGS = 0x3009          # Native UTF-16 kind 3 (bit 13=1, bit 9=0; Z50 0x1041B76E & Z30 framework.py:658)
 
 # Verified Z50 menu event IDs (from key table 0x1065BD14 via 0x102AFB58, ROUTE_FN @ 0x103843C2..E2 & 0x190 row 0 @ 0x111EE258)
 EV_MENU_BACK = 0x242               # key=0x001C (MENU button)
@@ -363,7 +364,7 @@ def add_menu_min(plan, info: dict) -> dict:
     picker_ctrls = bytearray()
     for i, cid in enumerate(PICKER_CONTROL_IDS):
         si = i & (PICKER_VIS_MAX - 1)
-        picker_ctrls.extend(struct.pack('<7I', PICKER_LABEL_SLOTS[si], 0xFFFF, 0xFFFF, 0, ROW_CTRL_FLAGS, PICKER_MARK_SLOTS[si], cid))
+        picker_ctrls.extend(struct.pack('<7I', PICKER_LABEL_SLOTS[si], 0xFFFF, 0xFFFF, 0, PICKER_CTRL_FLAGS, PICKER_MARK_SLOTS[si], cid))
     picker_ctrls_addr = plan.alloc(bytes(picker_ctrls))
     picker_dispatch = plan.alloc(struct.pack(f'<{PICKER_MAX_CHOICES}I', *([root_ev_tbl] * PICKER_MAX_CHOICES)))
     picker_meta_tpl = plan.alloc(struct.pack(
@@ -384,11 +385,11 @@ def add_menu_min(plan, info: dict) -> dict:
     bind_widget = plan.alloc(bytes(80))
     bind_root_widgets = plan.alloc(bytes(192))
     root_cb0_wrap = plan.alloc(bytes(64))
-    picker_refresh = plan.alloc(bytes(320))
+    picker_refresh = plan.alloc(bytes(352))
     picker_bind_widgets = plan.alloc(bytes(224))
     picker_cb0_wrap = plan.alloc(bytes(64))
     picker_open = plan.alloc(bytes(352))
-    picker_close = plan.alloc(bytes(112))
+    picker_close = plan.alloc(bytes(128))
     set_row_value = plan.alloc(bytes(256))
     refresh_row = plan.alloc(bytes(128))
     refresh_all = plan.alloc(bytes(128))
@@ -804,6 +805,9 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r0", label_ptrs_tbl)} ldr r0, [r0, r5, lsl #2];
         {constant("r1", PICKER_TITLE_SLOT)}
         {constant("r12", put_u16 | 1)} blx r12;
+        {constant("r0", label_ptrs_tbl)} ldr r0, [r0, r5, lsl #2];
+        {constant("r1", TITLE_SLOT)}
+        {constant("r12", put_u16 | 1)} blx r12;
         {constant("r0", val_tbl_ptrs)} ldr r8, [r0, r5, lsl #2];
         {constant("r0", picker_page_obj)} ldrh r9, [r0, #0x18];
         str r9, [r4, #12];
@@ -831,7 +835,7 @@ def add_menu_min(plan, info: dict) -> dict:
         {constant("r12", put_u16 | 1)} blx r12;
         adds r10, r10, #1; b pr_loop;
         pr_done: add sp, #4; pop {{r4-r11, pc}};
-    ''', picker_refresh, 320))
+    ''', picker_refresh, 352))
 
     # picker_bind_widgets(r0=picker_page_obj): bind title + visible labels/marks (min(count,8)) to UTF-16 kind 3 via kind 0.
     # AAPCS: push {r4-r7, lr} = 20 B -> sub sp, #4 = 24 B (8-byte aligned).
@@ -916,12 +920,14 @@ def add_menu_min(plan, info: dict) -> dict:
         po_done: pop {{r4-r8, pc}};
     ''', picker_open, 352))
 
-    # picker_close(): refreshes parent row on ROOT_PAGE, redraws TAB_BAR + ROOT_PAGE & restores focus.
+    # picker_close(): restores ROOT_PAGE title, refreshes parent row, redraws TAB_BAR + ROOT_PAGE & restores focus.
     # AAPCS: push {r4-r6, lr} = 16 B (8-byte aligned).
     plan.put(picker_close, assemble(f'''
         push {{r4-r6, lr}};
         {constant("r0", picker_state)} ldr r4, [r0, #0];
         cmp r4, #{ROW_COUNT}; it hs; movhs r4, #0;
+        {constant("r0", title_str_ptr)} {constant("r1", TITLE_SLOT)}
+        {constant("r12", put_u16 | 1)} blx r12;
         mov r0, r4; {constant("r12", refresh_row | 1)} blx r12;
         movs r0, #2; movs r1, #{ma.TAB_BAR_PAGE_INDEX}; {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
         movs r0, #2; {constant("r1", ROOT_PAGE)} {constant("r12", PAGE_SHOW_REDRAW | 1)} blx r12;
@@ -931,7 +937,7 @@ def add_menu_min(plan, info: dict) -> dict:
         mov r0, r5;
         {constant("r12", CTRL_FOCUS_DRAW | 1)} blx r12;
         pop {{r4-r6, pc}};
-    ''', picker_close, 112))
+    ''', picker_close, 128))
 
     # --- 6. Root open handler & hooks on PAGE_GET, STORE_SITE, RESTORE_SITE, ROUTE_FN ---
     plan.put(open_root, assemble(f'''
